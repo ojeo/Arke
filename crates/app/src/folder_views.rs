@@ -1,5 +1,7 @@
-//! Per-folder view memory, like Windows File Explorer: the view mode, icon size and sort the user
-//! picked in a folder come back whenever that folder is opened again, in any tab and after a restart.
+//! Per-folder view memory, like Windows File Explorer: the view mode, icon size, sort, where
+//! folders go and whether the list is grouped the user picked in a folder come back whenever that
+//! folder is opened again, in any tab and after a restart. The grouping basis is the sort column,
+//! so it comes back with the sort.
 //!
 //! Stored in its own file, `%APPDATA%\Arke\folder_views.json`, next to `settings.json` rather than
 //! inside it:
@@ -44,6 +46,11 @@ pub(crate) struct FolderView {
     pub(crate) icons: IconSize,
     pub(crate) column: SortColumn,
     pub(crate) ascending: bool,
+    /// Folders mixed with files rather than kept before them. `None` for entries saved before this
+    /// was remembered, which follow the setting.
+    pub(crate) mixed: Option<bool>,
+    /// The list is grouped, and by the sort column (`column`). `None` likewise.
+    pub(crate) group_rows: Option<bool>,
     /// Further sort keys (Shift+click in the header).
     pub(crate) then: [Option<SortKey>; MAX_SORT_KEYS - 1],
 }
@@ -116,6 +123,13 @@ struct StoredFolder {
     sort_by: SortBy,
     #[serde(default)]
     descending: bool,
+    /// Folders mixed with files; left out when it wasn't remembered (files from before this) and
+    /// then the setting decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mixed: Option<bool>,
+    /// Grouped list; likewise left out when not remembered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_rows: Option<bool>,
     /// Secondary and tertiary sort keys; left out when there are none. Older Arke ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     then_by: Vec<StoredKey>,
@@ -284,6 +298,8 @@ impl FolderViews {
                     icons: s.view.icons,
                     sort_by: SortBy::from_column(s.view.column),
                     descending: !s.view.ascending,
+                    mixed: s.view.mixed,
+                    group_rows: s.view.group_rows,
                     then_by: s
                         .view
                         .then
@@ -308,6 +324,8 @@ impl FolderViews {
                     icons: folder.icons,
                     column: folder.sort_by.column(),
                     ascending: !folder.descending,
+                    mixed: folder.mixed,
+                    group_rows: folder.group_rows,
                     then: then_keys(folder.sort_by.column(), &folder.then_by),
                 },
             );
@@ -551,6 +569,8 @@ mod tests {
             icons: IconSize::default(),
             column,
             ascending,
+            mixed: None,
+            group_rows: None,
             then: [None; MAX_SORT_KEYS - 1],
         }
     }

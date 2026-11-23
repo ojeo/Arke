@@ -5,8 +5,10 @@
 //! - the layout (Details, Icons, Columns);
 //! - Icons: the icon size slider, any size from small to 256 px (`explorer_icons.rs`);
 //!   Details: row density (not in split panes, which always use compact rows);
-//! - switches for grouping, the Details tree, hidden items and file name extensions. They are the
-//!   same settings as in Settings, so every tab follows.
+//! - where folders go among files, and grouping; both are remembered per folder, like the layout
+//!   (see `explorer_folder_view.rs`);
+//! - switches for the Details tree, hidden items and file name extensions. They are the same
+//!   settings as in Settings, so every tab follows.
 //!
 //! Clicking outside or Esc closes it. Nothing here takes focus away from the list, so the keyboard
 //! keeps working while it is open.
@@ -209,13 +211,17 @@ impl Explorer {
         };
         let mut toggles: Vec<AnyElement> = Vec::new();
         if mode != ViewMode::Columns {
+            // This folder's switch (remembered), not the setting the folder started from.
+            let grouped = self.group_rows;
             toggles.push(toggle_row(
                 "vo-group-rows",
                 t!("settings.group_rows"),
+                Some(t!("settings.group_rows_desc")),
                 None,
-                None,
-                settings.group_rows,
-                |st| st.group_rows = !st.group_rows,
+                grouped,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pick_group_rows(!grouped, cx);
+                }),
             ));
         }
         if mode == ViewMode::Details {
@@ -225,7 +231,7 @@ impl Explorer {
                 Some(t!("view.tree_desc")),
                 None,
                 settings.details_tree,
-                |st| st.details_tree = !st.details_tree,
+                move |_, _, cx| set(cx, |st| st.details_tree = !st.details_tree),
             ));
         }
         toggles.push(toggle_row(
@@ -234,7 +240,7 @@ impl Explorer {
             None,
             Some("Ctrl+H"),
             settings.show_hidden,
-            |st| st.show_hidden = !st.show_hidden,
+            move |_, _, cx| set(cx, |st| st.show_hidden = !st.show_hidden),
         ));
         toggles.push(toggle_row(
             "vo-show-extensions",
@@ -242,7 +248,7 @@ impl Explorer {
             None,
             None,
             settings.show_extensions,
-            |st| st.show_extensions = !st.show_extensions,
+            move |_, _, cx| set(cx, |st| st.show_extensions = !st.show_extensions),
         ));
         div()
             .id("view-options-panel")
@@ -263,6 +269,47 @@ impl Explorer {
             .children(size_block)
             .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
             .children(toggles)
+            .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
+            .child(self.folder_order_block(cx))
+    }
+
+    /// Where folders go among files: two segments, the way the Settings card offers it, but
+    /// remembered for this folder instead of being one setting for every folder.
+    fn folder_order_block(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mixed = self.sort.mixed;
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_6())
+            .pt(theme::s_4())
+            .child(
+                div()
+                    .px(theme::s_8())
+                    .child(t!("settings.folders").into_owned()),
+            )
+            .child(
+                div()
+                    .mx(theme::s_8())
+                    .flex()
+                    .gap(theme::s_2())
+                    .p(theme::s_2())
+                    .rounded(theme::r_8())
+                    .bg(theme::segment_track())
+                    .child(order_option(
+                        "vo-folder-order-first",
+                        t!("settings.folders_first"),
+                        !mixed,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.pick_folder_order(false, cx);
+                        }),
+                    ))
+                    .child(order_option(
+                        "vo-folder-order-mixed",
+                        t!("settings.folders_mixed"),
+                        mixed,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.pick_folder_order(true, cx)),
+                    )),
+            )
     }
 
     /// Icons: label with the current size, and the slider between a small and a large grid glyph.
@@ -441,14 +488,51 @@ fn density_block(density: Density) -> AnyElement {
         .into_any_element()
 }
 
+/// One segment of a two-way choice (where folders go): its label and whether it is the answer.
+fn order_option(
+    id: &'static str,
+    label: std::borrow::Cow<'static, str>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = label.into_owned();
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .a11y(gpui::Role::RadioButton, label.clone())
+        .aria_toggled(crate::a11y::toggled(active))
+        .flex_1()
+        .min_w_0()
+        .h(segment_h())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::r_4())
+        .cursor_pointer()
+        .text_size(theme::fs_12())
+        .when(active, |d| {
+            d.bg(theme::segment_thumb())
+                .shadow(theme::elev_thumb())
+                .text_color(theme::text())
+        })
+        .when(!active, |d| {
+            d.text_color(theme::text_muted())
+                .hover(|s| s.bg(theme::wash()))
+        })
+        .child(div().truncate().child(label))
+        .on_click(on_click)
+        .into_any_element()
+}
+
 /// A switch row: label (and a one-line description), an optional shortcut, the switch.
+/// `on_click` is the row's own handler, since some of these switches belong to the folder.
 fn toggle_row(
     id: &'static str,
     label: std::borrow::Cow<'static, str>,
     desc: Option<std::borrow::Cow<'static, str>>,
     shortcut: Option<&'static str>,
     on: bool,
-    toggle: impl Fn(&mut Settings) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .flex()
@@ -481,7 +565,7 @@ fn toggle_row(
         .child(
             div()
                 .flex_none()
-                .child(crate::workspace::switch(id, on, toggle)),
+                .child(crate::workspace::switch_with(id, on, on_click)),
         )
         .into_any_element()
 }

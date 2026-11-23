@@ -662,8 +662,11 @@ pub(crate) struct Explorer {
     pub(crate) pending_drop: Option<(Vec<PathBuf>, PathBuf)>,
     /// Right button down on an item, not yet a drag (see `explorer_dnd.rs`).
     pub(crate) right_press: Option<dnd::RightPress>,
-    /// Group details view by sort column (settings), plus the computed sections.
+    /// Items are grouped (Details and Icons), by the sort column. The setting, unless the user
+    /// switched it for this folder (`explorer_folder_view.rs`).
     pub(crate) group_rows: bool,
+    /// `group_rows` as set for this folder; `None` follows `Settings::group_rows`.
+    group_rows_override: Option<bool>,
     group_cache: groups::GroupCache,
     pub(crate) show_thumbnails: bool,
     /// Read images and exe icons on network locations too (settings, off by default).
@@ -1058,6 +1061,7 @@ impl Explorer {
             pending_drop: None,
             right_press: None,
             group_rows: settings.read(cx).settings.group_rows,
+            group_rows_override: None,
             group_cache: groups::GroupCache::default(),
             show_thumbnails: settings.read(cx).settings.show_thumbnails,
             network_thumbnails: settings.read(cx).settings.network_thumbnails,
@@ -2995,7 +2999,8 @@ impl Explorer {
         self.preview_pane = settings.preview_pane;
         self.show_extensions = settings.show_extensions;
         self.show_checkboxes = settings.show_checkboxes;
-        self.group_rows = settings.group_rows;
+        // A folder where grouping was switched by hand keeps that; elsewhere the setting applies.
+        self.group_rows = self.group_rows_override.unwrap_or(settings.group_rows);
         self.show_thumbnails = settings.show_thumbnails;
         self.network_thumbnails = settings.network_thumbnails;
         self.place_names = settings.place_names.clone();
@@ -3009,7 +3014,6 @@ impl Explorer {
         // New default sort/view: with per-folder memory on, folders without a remembered view
         // show the defaults and remembered ones keep theirs. With it off, tabs still on the old
         // defaults follow and tabs changed by hand keep theirs.
-        // Folder placement always follows the setting.
         let policy = self.folder_view_settings(settings.remember_folder_views);
         let defaults = (settings.default_sort(), settings.default_view);
         if defaults != self.seen_defaults {
@@ -3026,7 +3030,11 @@ impl Explorer {
                 DefaultsPolicy::Keep => false,
             };
             let mut sort = if follow_sort { defaults.0 } else { self.sort };
-            sort.mixed = defaults.0.mixed;
+            // Where folders go is remembered with the folder, so the new default only decides it
+            // where the folder has no memory of its own.
+            if !self.folder_view.applied {
+                sort.mixed = defaults.0.mixed;
+            }
             if sort != self.sort {
                 self.apply_sort(sort, cx);
             }

@@ -2,8 +2,10 @@
 //!
 //! Rules, with "Remember view for each folder" on:
 //! - Opening a folder (new tab, back/forward, path bar, sidebar, double-click) shows its remembered
-//!   view, icon size and sort, or the Settings defaults when it has none. Refreshing changes nothing.
-//! - Picking a view or sort records it for the folder shown. Leaving a folder records nothing.
+//!   view, icon size and sort — folders before files or mixed in, and grouping too — or the
+//!   Settings defaults when it has none. Refreshing changes nothing.
+//! - Picking a view, sort, folder order or grouping records it for the folder shown. Leaving a
+//!   folder records nothing. (The grouping basis is the sort column, so it's saved with the sort.)
 //! - Search results neither record nor apply: they aren't a folder.
 //! - Columns view is a way of browsing: moving to the parent, a subfolder or a sibling (what the
 //!   columns themselves do) keeps the columns and the sort instead of switching per folder.
@@ -29,6 +31,8 @@ struct Before {
     sort: SortSpec,
     view: ViewMode,
     icons: IconSize,
+    /// `Explorer::group_rows_override`
+    group_rows_override: Option<bool>,
     applied: bool,
 }
 
@@ -56,7 +60,7 @@ pub(super) struct State {
     /// The setting is on (and this isn't a benchmark, which must not be steered by saved views)
     enabled: bool,
     /// The current sort and view came from, or were saved to, the memory for this folder
-    applied: bool,
+    pub(super) applied: bool,
     /// `FolderViewStore::resets` last seen
     resets: u64,
     /// The memory had finished loading when last seen
@@ -75,12 +79,16 @@ impl State {
 }
 
 impl Explorer {
+    /// The sort a remembered `view` asks for: its column and direction, the folder order it
+    /// remembers (the setting for folders saved before that was remembered), and its own keys.
     const fn spec_of(&self, view: FolderView) -> SortSpec {
         SortSpec {
             column: view.column,
             ascending: view.ascending,
-            // Where folders go is one setting for every folder
-            mixed: self.seen_defaults.0.mixed,
+            mixed: match view.mixed {
+                Some(mixed) => mixed,
+                None => self.seen_defaults.0.mixed,
+            },
             then: view.then,
         }
     }
@@ -116,6 +124,7 @@ impl Explorer {
                 sort: self.sort,
                 view: self.view_mode,
                 icons: self.icon_size,
+                group_rows_override: self.group_rows_override,
                 applied: self.folder_view.applied,
             });
         self.apply_folder_view(path, cx);
@@ -138,6 +147,10 @@ impl Explorer {
         // Only the field: the listing about to be requested comes sorted this way, and the folder
         // being left shouldn't be re-sorted for the moment it stays on screen.
         self.sort = sort;
+        self.set_group_rows(
+            remembered.and_then(|v| v.group_rows),
+            Self::setting_group_rows(cx),
+        );
         self.set_icon_size(remembered.map_or_else(IconSize::default, |v| v.icons));
         self.set_view_mode(view, cx);
     }
@@ -172,6 +185,7 @@ impl Explorer {
         if let Some(before) = pending.before {
             self.folder_view.applied = before.applied;
             self.sort = before.sort;
+            self.set_group_rows(before.group_rows_override, Self::setting_group_rows(cx));
             self.set_icon_size(before.icons);
             self.set_view_mode(before.view, cx);
         }
@@ -197,9 +211,46 @@ impl Explorer {
             icons: self.icon_size,
             column: self.sort.column,
             ascending: self.sort.ascending,
+            mixed: Some(self.sort.mixed),
+            group_rows: Some(self.group_rows),
             then: self.sort.then,
         };
         FolderViewStore::global(cx).update(cx, |s, cx| s.record(&path, view, cx));
+    }
+
+    /// The user picked where folders go: sort that way now and remember it for the folder.
+    pub(crate) fn pick_folder_order(&mut self, mixed: bool, cx: &mut Context<Self>) {
+        if self.sort.mixed == mixed {
+            return;
+        }
+        let mut sort = self.sort;
+        sort.mixed = mixed;
+        self.set_sort(sort, cx);
+    }
+
+    /// The user switched grouping for the folder shown.
+    pub(crate) fn pick_group_rows(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.group_rows == on {
+            return;
+        }
+        self.group_rows_override = Some(on);
+        self.set_group_rows(Some(on), Self::setting_group_rows(cx));
+        self.remember_folder_view(cx);
+        cx.notify();
+    }
+
+    /// Shows `remembered` grouping (`None`: `setting`) without recording it.
+    pub(super) fn set_group_rows(&mut self, remembered: Option<bool>, setting: bool) {
+        self.group_rows_override = remembered;
+        self.group_rows = remembered.unwrap_or(setting);
+    }
+
+    /// `Settings::group_rows`, what a folder without its own grouping shows.
+    pub(super) fn setting_group_rows(cx: &mut gpui::App) -> bool {
+        crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .group_rows
     }
 
     /// Settings changed: follow the switch, and say how new defaults apply to this tab.
@@ -232,7 +283,7 @@ impl Explorer {
             if self.folder_view.applied {
                 self.folder_view.applied = false;
                 let (sort, view) = self.seen_defaults;
-                self.show_view(sort, view, IconSize::default(), cx);
+                self.show_view(sort, view, IconSize::default(), None, cx);
             }
         }
         if loaded && !self.folder_view.loaded {
@@ -247,22 +298,25 @@ impl Explorer {
             {
                 self.folder_view.applied = true;
                 let sort = self.spec_of(view);
-                self.show_view(sort, view.view, view.icons, cx);
+                self.show_view(sort, view.view, view.icons, view.group_rows, cx);
             }
         }
     }
 
-    /// Switch the folder shown to `sort`, `view` and `icons` without recording anything.
+    /// Switch the folder shown to `sort`, `view`, `icons` and `group_rows` (`None`: the
+    /// setting) without recording anything.
     fn show_view(
         &mut self,
         sort: SortSpec,
         view: ViewMode,
         icons: IconSize,
+        group_rows: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         if sort != self.sort {
             self.apply_sort(sort, cx);
         }
+        self.set_group_rows(group_rows, Self::setting_group_rows(cx));
         self.set_icon_size(icons);
         self.set_view_mode(view, cx);
         cx.notify();

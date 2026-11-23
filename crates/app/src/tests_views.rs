@@ -18,6 +18,14 @@ fn icons_of(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> (ViewMode, I
     view.update(cx, |v, _| (v.view_mode, v.icon_size))
 }
 
+fn remembered_flags(
+    cx: &mut VisualTestContext,
+    path: &str,
+) -> Option<(Option<bool>, Option<bool>)> {
+    cx.update(|_, cx| FolderViewStore::global(cx).read(cx).peek(Path::new(path)))
+        .map(|v| (v.group_rows, v.mixed))
+}
+
 fn ctrl_wheel(cx: &mut VisualTestContext, view: &Entity<Explorer>, notches: f32) {
     let list = view.update(cx, |v, _| v.list_bounds_for_test());
     cx.simulate_event(ScrollEvent {
@@ -137,6 +145,25 @@ fn view_options_flyout(cx: &mut TestAppContext) {
     // The tree switch is there in Details, and it is the setting.
     click(cx, "vo-details-tree");
     assert!(cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.details_tree));
+    // Grouping and where folders go belong to the folder, so they are remembered, not settings.
+    assert!(!view.update(cx, |v, _| v.group_rows));
+    click(cx, "vo-group-rows");
+    assert!(view.update(cx, |v, _| v.group_rows));
+    assert_eq!(
+        remembered_flags(cx, r"C:\many"),
+        Some((Some(true), Some(false))),
+        "grouped, folders first"
+    );
+    click(cx, "vo-folder-order-mixed");
+    assert!(view.update(cx, |v, _| v.sort.mixed));
+    assert_eq!(
+        remembered_flags(cx, r"C:\many"),
+        Some((Some(true), Some(true)))
+    );
+    assert!(
+        !cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.group_rows),
+        "the settings are not touched"
+    );
     // Icons from the flyout, then a slider position between two of Explorer's sizes.
     click(cx, "vo-icons");
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::LARGE));

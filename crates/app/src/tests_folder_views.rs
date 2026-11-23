@@ -64,6 +64,8 @@ fn view_and_sort_are_remembered_per_folder(cx: &mut TestAppContext) {
             icons: crate::explorer::IconSize::LARGE,
             column: SortColumn::Size,
             ascending: false,
+            mixed: Some(false),
+            group_rows: Some(false),
             then: [None; 2],
         })
     );
@@ -229,6 +231,8 @@ fn oldest_folder_is_forgotten_past_the_cap(cx: &mut TestAppContext) {
         icons: crate::explorer::IconSize::LARGE,
         column: SortColumn::Name,
         ascending: true,
+        mixed: None,
+        group_rows: None,
         then: [None; 2],
     };
     cx.update(|_, cx| {
@@ -261,6 +265,8 @@ fn folders_match_regardless_of_case_and_trailing_separators(cx: &mut TestAppCont
         icons: crate::explorer::IconSize::LARGE,
         column: SortColumn::Type,
         ascending: true,
+        mixed: None,
+        group_rows: None,
         then: [None; 2],
     };
     cx.update(|_, cx| {
@@ -407,4 +413,84 @@ fn remembered_views_survive_a_restart(cx: &mut TestAppContext) {
     wait_until(cx, &again, "load a after restart", loaded(r"C:\a"));
     assert_eq!(view_mode(&again, cx), ViewMode::Icons);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where folders go is remembered with the folder: picked here, it comes back here, and folders
+/// without a pick of their own follow the setting.
+#[gpui::test]
+fn folder_order_is_remembered_per_folder(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx, two_folders(), Arc::default(), r"C:\a");
+    wait_until(cx, &view, "load a", loaded(r"C:\a"));
+    assert!(
+        !view.update(cx, |v, _| v.sort.mixed),
+        "before files, as set"
+    );
+
+    view.update(cx, |v, cx| v.pick_folder_order(true, cx));
+    assert!(view.update(cx, |v, _| v.sort.mixed));
+    assert_eq!(remembered(cx, r"C:\a").map(|v| v.mixed), Some(Some(true)));
+
+    go(&view, cx, r"C:\b");
+    assert!(
+        !view.update(cx, |v, _| v.sort.mixed),
+        "B has no order of its own"
+    );
+
+    go(&view, cx, r"C:\a");
+    assert!(view.update(cx, |v, _| v.sort.mixed), "A keeps mixed");
+
+    // The setting still decides for folders without a remembered order.
+    change_settings(cx, |s| s.folders = crate::settings::FolderOrder::Mixed);
+    assert!(
+        view.update(cx, |v, _| v.sort.mixed),
+        "A keeps its own order"
+    );
+    go(&view, cx, r"C:\b");
+    assert!(
+        view.update(cx, |v, _| v.sort.mixed),
+        "B follows the setting"
+    );
+    change_settings(cx, |s| s.folders = crate::settings::FolderOrder::First);
+    go(&view, cx, r"C:\a");
+    assert!(
+        view.update(cx, |v, _| v.sort.mixed),
+        "the new setting doesn't reach A"
+    );
+}
+
+/// Grouping, and so the basis (the sort column), is remembered with the folder.
+#[gpui::test]
+fn grouping_is_remembered_per_folder(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx, two_folders(), Arc::default(), r"C:\a");
+    wait_until(cx, &view, "load a", loaded(r"C:\a"));
+    assert!(!view.update(cx, |v, _| v.group_rows));
+
+    view.update(cx, |v, cx| v.pick_group_rows(true, cx));
+    assert!(view.update(cx, |v, _| v.group_rows));
+    let saved = remembered(cx, r"C:\a").expect("A is remembered");
+    assert_eq!(saved.group_rows, Some(true));
+    assert_eq!(saved.column, SortColumn::Name, "grouped by its sort column");
+
+    // The sort is the basis: picking another column regroups A by that column.
+    view.update(cx, |v, cx| {
+        v.set_sort(SortSpec::by(SortColumn::Type, true, false), cx);
+    });
+    let saved = remembered(cx, r"C:\a").expect("A is remembered");
+    assert_eq!(saved.column, SortColumn::Type);
+    assert_eq!(saved.group_rows, Some(true));
+
+    go(&view, cx, r"C:\b");
+    assert!(
+        !view.update(cx, |v, _| v.group_rows),
+        "B follows the setting"
+    );
+    go(&view, cx, r"C:\a");
+    assert!(view.update(cx, |v, _| v.group_rows), "A is grouped again");
+    assert_eq!(sort_of(&view, cx), (SortColumn::Type, true));
+
+    // Turning the setting off leaves A grouped; B, with no pick of its own, follows.
+    change_settings(cx, |s| s.group_rows = false);
+    assert!(view.update(cx, |v, _| v.group_rows), "A keeps its switch");
+    go(&view, cx, r"C:\b");
+    assert!(!view.update(cx, |v, _| v.group_rows));
 }

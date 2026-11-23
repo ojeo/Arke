@@ -3489,6 +3489,16 @@ pub(crate) fn switch(
     on: bool,
     toggle: impl Fn(&mut Settings) + 'static,
 ) -> AnyElement {
+    switch_with(id, on, move |_, _, cx| set(cx, &toggle))
+}
+
+/// The same switch, for the places that switch something on the folder rather than on the
+/// settings (the view options flyout) and so need their own click handler.
+pub(crate) fn switch_with(
+    id: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     // Track inner width is 32 (40 minus border and padding) and the thumb is 14, so it travels 18.
     const TRAVEL: f32 = 18.;
     let track_color = |on: bool| {
@@ -3552,10 +3562,10 @@ pub(crate) fn switch(
             theme::line_strong()
         })
         .child(thumb)
-        .on_click(move |_, _, cx| {
+        .on_click(move |e: &ClickEvent, w: &mut Window, cx: &mut App| {
             let serial = LAST_TOGGLE.get().map_or(0, |(_, serial)| serial + 1);
             LAST_TOGGLE.set(Some((id, serial)));
-            set(cx, &toggle);
+            on_click(e, w, cx);
         });
     match playing {
         Some(serial) => track
