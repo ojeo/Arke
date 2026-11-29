@@ -37,6 +37,8 @@ mod click_parity;
 mod column_view;
 #[path = "tests_compress.rs"]
 mod compress;
+#[path = "tests_dividers.rs"]
+mod dividers;
 #[path = "tests_drag_threshold.rs"]
 mod drag_threshold;
 #[path = "tests_external.rs"]
@@ -117,6 +119,8 @@ mod sort_options;
 mod stuck_drag;
 #[path = "tests_tab_drag.rs"]
 mod tab_drag;
+#[path = "tests_tab_strip.rs"]
+mod tab_strip;
 #[path = "tests_tabs.rs"]
 mod tabs;
 #[path = "tests_columns.rs"]
@@ -173,6 +177,8 @@ struct FakeShell {
     opened_sorts: Mutex<Vec<Option<SortSpec>>>,
     ops: Mutex<Vec<FileOp>>,
     clipboard: Mutex<Option<(ClipboardFiles, u32)>>,
+    /// Remote items Arke put on the clipboard as virtual files, and the sequence number then.
+    remote_clipboard: Mutex<Option<(Arc<crate::remote_shell::RemoteItems>, u32)>>,
     /// Virtual files on the clipboard (a Remote Desktop copy), read when there are no files.
     virtual_clipboard: Mutex<Option<FakeClipboardData>>,
     seq: AtomicU32,
@@ -276,6 +282,8 @@ struct FakeShell {
     /// What `cloud_scan` reports, and the folders and items it was asked about.
     cloud: Mutex<crate::shell::CloudScan>,
     cloud_scans: Mutex<Vec<(PathBuf, Vec<Arc<str>>)>>,
+    /// Items `cloud_verify` finds to be placeholders although they listed as plain ones.
+    cloud_placeholders: Mutex<Vec<Arc<str>>>,
     /// What panes told the shell they show (`None`: left), and the last visit's callbacks.
     folder_visits: Mutex<Vec<(u64, Option<PathBuf>)>>,
     visit_changed: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -656,7 +664,30 @@ impl Shell for FakeShell {
         );
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         *self.clipboard.lock() = Some((files.clone(), seq));
+        *self.remote_clipboard.lock() = None;
         Ok(seq)
+    }
+
+    fn set_clipboard_remote(
+        &self,
+        items: &Arc<crate::remote_shell::RemoteItems>,
+    ) -> Result<u32, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Virtual files only: no paths on the clipboard.
+        *self.clipboard.lock() = None;
+        *self.remote_clipboard.lock() = Some((Arc::clone(items), seq));
+        Ok(seq)
+    }
+
+    fn clipboard_is_remote(&self, seq: u32) -> bool {
+        self.remote_clipboard
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, s)| *s == seq)
     }
 
     fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError> {
@@ -681,9 +712,13 @@ impl Shell for FakeShell {
 
     fn clear_clipboard_if(&self, seq: u32) {
         let mut clip = self.clipboard.lock();
-        if clip.as_ref().is_some_and(|(_, s)| *s == seq) {
+        let mut remote = self.remote_clipboard.lock();
+        let files = clip.as_ref().is_some_and(|(_, s)| *s == seq);
+        let items = remote.as_ref().is_some_and(|(_, s)| *s == seq);
+        if files || items {
             *clip = None;
-            drop(clip);
+            *remote = None;
+            drop((clip, remote));
             // Bumped outside the lock, like `set_clipboard_files`.
             self.seq.fetch_add(1, Ordering::SeqCst);
         }
@@ -694,7 +729,9 @@ impl Shell for FakeShell {
     }
 
     fn clipboard_has_files(&self) -> bool {
-        self.clipboard.lock().is_some() || self.virtual_clipboard.lock().is_some()
+        self.clipboard.lock().is_some()
+            || self.remote_clipboard.lock().is_some()
+            || self.virtual_clipboard.lock().is_some()
     }
 
     fn is_local_disk(&self, path: &Path) -> bool {
@@ -1112,6 +1149,16 @@ impl Shell for FakeShell {
         self.net_probe.lock().clone()
     }
 
+    /// Items `cloud_placeholders` names are placeholders whatever their attributes say.
+    fn cloud_verify(&self, _: &Path, plain: Vec<Arc<str>>) -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+        let placeholders = self.cloud_placeholders.lock();
+        let not_synced = plain
+            .into_iter()
+            .filter(|name| !placeholders.contains(name))
+            .collect();
+        (not_synced, Vec::new())
+    }
+
     fn cloud_scan(&self, dir: &Path, items: &[Arc<str>]) -> crate::shell::CloudScan {
         assert!(
             !arke_core::fs::is_ui_thread(),
@@ -1413,7 +1460,12 @@ fn hung_network_share_never_blocks_ui(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| {
         assert_eq!(v.current_path(), Some(Path::new(r"C:\other")));
-        assert_eq!(v.history.back_target(), Some(Path::new(r"C:\home")));
+        assert_eq!(
+            v.history
+                .back_target()
+                .and_then(arke_core::Location::as_folder),
+            Some(Path::new(r"C:\home"))
+        );
     });
 }
 
@@ -2454,12 +2506,11 @@ fn restores_home_from_the_last_session(cx: &mut TestAppContext) {
     assert_eq!(ws.update(cx, |ws, cx| ws.session_snapshot(cx)), session);
     // Back (the mouse button, over the sidebar) shows the folder under it, which the session no
     // longer marks as Home.
-    cx.simulate_event(gpui::MouseDownEvent {
+    cx.simulate_event(gpui::MouseUpEvent {
         button: gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
         position: gpui::point(gpui::px(8.), gpui::px(300.)),
         modifiers: gpui::Modifiers::none(),
         click_count: 1,
-        first_mouse: false,
     });
     cx.run_until_parked();
     assert_eq!(ws.update(cx, |ws, _| ws.shown_page_for_test()), None);
@@ -4865,17 +4916,28 @@ fn sorting_by_size_uses_folder_sizes(cx: &mut TestAppContext) {
         Some("c-mid")
     );
 
-    // Largest first: folders still lead a descending sort.
+    // Largest first: folders trail a descending sort, like File Explorer.
     let mut spec = SortSpec::by(SortColumn::Size, false, false);
     view.update(cx, |v, cx| v.set_sort(spec, cx));
     wait_until(cx, &view, "sort by size", |v| {
-        names(v) == ["b-big", "c-mid", "a-small", "f.bin"]
+        names(v) == ["f.bin", "b-big", "c-mid", "a-small"]
     });
     assert_eq!(
         view.update(cx, |v, _| selected_name(v)).as_deref(),
         Some("c-mid"),
         "selection should follow the item"
     );
+    // Always first (#499): the folders lead the descending sort too.
+    spec.always_first = true;
+    view.update(cx, |v, cx| v.set_sort(spec, cx));
+    wait_until(cx, &view, "folders always first", |v| {
+        names(v) == ["b-big", "c-mid", "a-small", "f.bin"]
+    });
+    spec.always_first = false;
+    view.update(cx, |v, cx| v.set_sort(spec, cx));
+    wait_until(cx, &view, "folders before files again", |v| {
+        names(v) == ["f.bin", "b-big", "c-mid", "a-small"]
+    });
     spec.ascending = true;
     view.update(cx, |v, cx| v.set_sort(spec, cx));
     wait_until(cx, &view, "smallest first", |v| {
@@ -8743,7 +8805,12 @@ fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
             shell.ran.lock().is_empty(),
             "a quoted path is not a command"
         );
-        assert_eq!(v.history.back_target(), Some(Path::new(r"C:\home")));
+        assert_eq!(
+            v.history
+                .back_target()
+                .and_then(arke_core::Location::as_folder),
+            Some(Path::new(r"C:\home"))
+        );
     });
 }
 

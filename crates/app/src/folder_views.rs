@@ -49,6 +49,9 @@ pub(crate) struct FolderView {
     /// Folders mixed with files rather than kept before them. `None` for entries saved before this
     /// was remembered, which follow the setting.
     pub(crate) mixed: Option<bool>,
+    /// Folders kept apart lead in both directions (`FolderOrder::AlwaysFirst`); likewise `None` for
+    /// entries saved before it was remembered.
+    pub(crate) always_first: Option<bool>,
     /// The list is grouped, and by the sort column (`column`). `None` likewise.
     pub(crate) group_rows: Option<bool>,
     /// Further sort keys (Shift+click in the header).
@@ -127,6 +130,9 @@ struct StoredFolder {
     /// then the setting decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mixed: Option<bool>,
+    /// Folders kept apart lead in both directions (#499); likewise left out when not remembered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    always_first: Option<bool>,
     /// Grouped list; likewise left out when not remembered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group_rows: Option<bool>,
@@ -299,6 +305,7 @@ impl FolderViews {
                     sort_by: SortBy::from_column(s.view.column),
                     descending: !s.view.ascending,
                     mixed: s.view.mixed,
+                    always_first: s.view.always_first,
                     group_rows: s.view.group_rows,
                     then_by: s
                         .view
@@ -325,6 +332,7 @@ impl FolderViews {
                     column: folder.sort_by.column(),
                     ascending: !folder.descending,
                     mixed: folder.mixed,
+                    always_first: folder.always_first,
                     group_rows: folder.group_rows,
                     then: then_keys(folder.sort_by.column(), &folder.then_by),
                 },
@@ -569,6 +577,7 @@ mod tests {
             column,
             ascending,
             mixed: None,
+            always_first: None,
             group_rows: None,
             then: [None; MAX_SORT_KEYS - 1],
         }

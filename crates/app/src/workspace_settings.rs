@@ -1744,10 +1744,7 @@ impl Workspace {
                 None,
                 choice(
                     "folders",
-                    &[
-                        (FolderOrder::First, t!("settings.folders_first")),
-                        (FolderOrder::Mixed, t!("settings.folders_mixed")),
-                    ],
+                    &folder_order_options(),
                     s.folders,
                     |st, v| st.folders = v,
                     ui,
@@ -1903,7 +1900,8 @@ impl Workspace {
                     "setup-guide-open",
                     t!("onboarding.settings_open"),
                     cx.listener(|_, _: &ClickEvent, window, cx| {
-                        super::welcome::open_guide(window, cx);
+                        // Closing it puts the focus back on this button (#322).
+                        super::welcome::open_guide(window.focused(cx), window, cx);
                     }),
                 ),
             ),
@@ -2577,6 +2575,18 @@ pub(super) fn row_desc(text: Cow<'static, str>) -> AnyElement {
         .text_color(theme::text_subtle())
         .child(SharedString::from(text.into_owned()))
         .into_any_element()
+}
+
+/// The "Folders" dropdown's options (#499): before files (File Explorer), always first, mixed.
+fn folder_order_options() -> [(FolderOrder, Cow<'static, str>); 3] {
+    [
+        (FolderOrder::First, t!("settings.folders_first")),
+        (
+            FolderOrder::AlwaysFirst,
+            t!("settings.folders_always_first"),
+        ),
+        (FolderOrder::Mixed, t!("settings.folders_mixed")),
+    ]
 }
 
 /// Dropdown for picking one of a few options. The button shows the current value; the list checks the selected one.
@@ -4056,25 +4066,28 @@ pub(crate) fn switch(
     on: bool,
     toggle: impl Fn(&mut Settings) + 'static,
 ) -> AnyElement {
-    with_switch(id, on, true, move |_, _, cx| set(cx, &toggle))
+    switch_with(id, on, move |_, _, cx| set(cx, &toggle), (true, false))
 }
 
 /// [`switch`] that Tab doesn't stop at and a click doesn't focus, for a flyout over the folder:
-/// the keys stay with the folder (the view options' rows, #401). `on_click` is the row's own
-/// handler, since some of these switches belong to the folder rather than to the settings.
+/// the keys stay with the folder (the view options' rows, #401). `claim`: read as focused, the
+/// flyout having the keyboard on it (#322). `on_click` is the row's own handler, since some of
+/// these switches belong to the folder rather than to the settings.
 pub(crate) fn flyout_switch(
     id: &'static str,
     on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(&mut App) + 'static,
+    claim: bool,
 ) -> AnyElement {
-    with_switch(id, on, false, on_click)
+    switch_with(id, on, move |_, _, cx| on_click(cx), (false, claim))
 }
 
-fn with_switch(
+/// `stop`: a Tab stop; `claim`: read as focused (see [`flyout_switch`]).
+fn switch_with(
     id: &'static str,
     on: bool,
-    stop: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    (stop, claim): (bool, bool),
 ) -> AnyElement {
     // Track inner width is 32 (40 minus border and padding) and the thumb is 14, so it travels 18.
     const TRAVEL: f32 = 18.;
@@ -4125,6 +4138,10 @@ fn with_switch(
         .id(id)
         .a11y_switch(on)
         .when(stop, KeyStop::key_stop)
+        .when(
+            claim,
+            gpui::StatefulInteractiveElement::aria_active_descendant,
+        )
         .debug_selector(|| id.to_owned())
         .w(crate::theme::scaled_px(40.))
         .h(crate::theme::scaled_px(20.))
@@ -4651,4 +4668,29 @@ fn network_row(
         )
         .child(div().flex_none().child(button))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod folder_order_tests {
+    use super::*;
+
+    /// #499: the Folders dropdown has three choices, each with its own words and value.
+    #[test]
+    fn the_folders_dropdown_has_three_options() {
+        let options = folder_order_options();
+        let values: Vec<FolderOrder> = options.iter().map(|(v, _)| *v).collect();
+        assert_eq!(
+            values,
+            [
+                FolderOrder::First,
+                FolderOrder::AlwaysFirst,
+                FolderOrder::Mixed
+            ]
+        );
+        let mut labels: Vec<String> = options.iter().map(|(_, l)| l.to_string()).collect();
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), 3, "three different labels");
+    }
 }

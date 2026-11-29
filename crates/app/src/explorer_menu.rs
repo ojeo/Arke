@@ -36,7 +36,9 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 
-use super::ops::{CopyFiles, CutFiles, DeleteFiles, NewFolder, PasteFiles, RenameFile};
+use super::ops::{
+    CopyFiles, CutFiles, DeleteFiles, DeletePermanently, NewFolder, PasteFiles, RenameFile,
+};
 use super::{AppEvent, Explorer, ExplorerEvent, Refresh, ViewDetails, ViewMode, spawn_thread};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -58,6 +60,8 @@ actions!(
         OpenContextMenu,
         MenuUp,
         MenuDown,
+        MenuHome,
+        MenuEnd,
         MenuLeft,
         MenuRight,
         MenuConfirm,
@@ -73,6 +77,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("menu", OpenContextMenu, Some("FileList")),
         KeyBinding::new("up", MenuUp, menu),
         KeyBinding::new("down", MenuDown, menu),
+        KeyBinding::new("home", MenuHome, menu),
+        KeyBinding::new("end", MenuEnd, menu),
         KeyBinding::new("left", MenuLeft, menu),
         KeyBinding::new("right", MenuRight, menu),
         KeyBinding::new("enter", MenuConfirm, menu),
@@ -103,6 +109,8 @@ pub(crate) enum MenuCommand {
     Paste,
     Rename,
     Delete,
+    /// Delete's key with Shift: no Recycle Bin, after asking (Shift+Delete).
+    DeleteForever,
     CopyPath,
     /// Details tree: the item's path below the folder shown (`src\ui\view.rs`).
     CopyRelativePath,
@@ -188,6 +196,10 @@ pub(crate) enum MenuCommand {
     FreeUpSpace,
     /// Put the targets on the shelf.
     AddToShelf,
+    /// Split view, from the pane row's "⋯": synchronized browsing on or off.
+    ToggleSync,
+    /// Split view, from the pane row's "⋯": compare the two folders, or stop.
+    ToggleCompare,
 }
 
 /// An app listed under "Open with": one the user added in Settings › Context menu.
@@ -227,7 +239,7 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::Copy | C::CopyAddress | C::DropCopy | C::CopyToPeer => Icon::Copy,
         C::Paste => Icon::Paste,
         C::Rename | C::EditAddress => Icon::Rename,
-        C::Delete | C::ClearHistory => Icon::Trash,
+        C::Delete | C::DeleteForever | C::ClearHistory => Icon::Trash,
         C::CopyPath | C::CopyRelativePath => Icon::CopyPath,
         C::NewFolder | C::NewFolderIn | C::MoveToNewFolder => Icon::FolderPlus,
         C::Undo => Icon::Undo,
@@ -250,12 +262,44 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::ToggleSearchNetwork | C::SearchInFolder => Icon::Search,
         C::FreeUpSpace => Icon::Cloud,
         C::AddToShelf => Icon::Shelf,
+        C::ToggleSync => Icon::Link,
+        C::ToggleCompare => Icon::Compare,
         _ => return None,
     })
 }
 
 /// Adds icons to Arke's own items; items read from Windows bring their own.
+/// A top-row button whose letter an enabled row of the same menu has keeps no letter: the key only
+/// highlights the row (`access_hit`), so underlining it on the button would promise too much.
+fn drop_shadowed_button_keys(entries: &mut [MenuEntry]) {
+    let rows: Vec<Access> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            MenuEntry::Item(i) if i.enabled => i.access,
+            MenuEntry::Submenu {
+                enabled: true,
+                access,
+                ..
+            } => *access,
+            _ => None,
+        })
+        .collect();
+    for entry in entries {
+        if let MenuEntry::Actions(items) = entry {
+            for item in items {
+                if item
+                    .access
+                    .is_some_and(|a| rows.iter().any(|r| r.matches(a.key)))
+                {
+                    item.access = None;
+                }
+            }
+        }
+    }
+}
+
 fn decorate(entries: &mut [MenuEntry]) {
+    drop_shadowed_button_keys(entries);
     for entry in entries {
         match entry {
             MenuEntry::Item(item) if item.icon.is_none() => item.glyph = glyph_for(item.command),
@@ -683,18 +727,53 @@ pub(crate) fn access_hit(
     }
 }
 
+/// `hit` with Shift held: Delete's key then deletes permanently, as Shift+Delete does. Every other
+/// key is the same with or without it.
+const fn shift_hit(hit: AccessHit, shift: bool) -> AccessHit {
+    match hit {
+        AccessHit::Run(MenuCommand::Delete) if shift => AccessHit::Run(MenuCommand::DeleteForever),
+        other => other,
+    }
+}
+
+/// Adds rows to a menu already made (what the pane row folded into "⋯", #474). A row keeps its
+/// access key only if no row already there has it, as two rows never share one (#422); "Sort by"
+/// beside a folder's Open loses its O. Sharing with a top-row button is fine, as everywhere.
+fn add_rows(entries: &mut Vec<MenuEntry>, added: Vec<MenuEntry>) {
+    let key = |entry: &MenuEntry| match entry {
+        MenuEntry::Item(row) => row.access.map(|a| a.key.to_ascii_lowercase()),
+        MenuEntry::Submenu { access, .. } => access.map(|a| a.key.to_ascii_lowercase()),
+        MenuEntry::Actions(_) | MenuEntry::Separator => None,
+    };
+    for mut entry in added {
+        if let Some(mine) = key(&entry)
+            && entries.iter().any(|row| key(row) == Some(mine))
+        {
+            match &mut entry {
+                MenuEntry::Item(row) => row.access = None,
+                MenuEntry::Submenu { access, .. } => *access = None,
+                MenuEntry::Actions(_) | MenuEntry::Separator => {}
+            }
+        }
+        entries.push(entry);
+    }
+}
+
+/// The command a click runs: Shift+click on Delete deletes permanently, as in File Explorer.
+const fn click_command(command: MenuCommand, shift: bool) -> MenuCommand {
+    match command {
+        MenuCommand::Delete if shift => MenuCommand::DeleteForever,
+        other => other,
+    }
+}
+
 /// A row's text with its access key underlined, when the underlines are shown. The CJK form
 /// writes the key after the text, as `(O)`, which is there whether underlined or not.
 fn access_text(label: SharedString, access: Option<Access>, cues: Cues) -> AnyElement {
     let Some(access) = access else {
         return label.into_any_element();
     };
-    let (text, at): (SharedString, usize) = if let Some(at) = access.at {
-        (label, at)
-    } else {
-        let at = label.len() + 1;
-        (format!("{label}({})", access.key).into(), at)
-    };
+    let (text, at) = drawn_text(label, access);
     let end = at + access.key.len_utf8();
     if !cues.shown() || text.get(at..end).is_none() {
         return text.into_any_element();
@@ -709,6 +788,58 @@ fn access_text(label: SharedString, access: Option<Access>, cues: Cues) -> AnyEl
     };
     StyledText::new(text)
         .with_highlights([(at..end, underline)])
+        .into_any_element()
+}
+
+/// The text a row with `access` draws, and where the key is in it: the label, with the key
+/// after it as `(O)` in the CJK form.
+fn drawn_text(label: SharedString, access: Access) -> (SharedString, usize) {
+    if let Some(at) = access.at {
+        (label, at)
+    } else {
+        let at = label.len() + 1;
+        (format!("{label}({})", access.key).into(), at)
+    }
+}
+
+/// The key an icon button underlines in its label: only one that is a letter of it. The CJK form,
+/// `(N)` after the text, would crowd the small buttons, so [`button_key`] shows that one instead
+/// (#422).
+const fn button_text_access(access: Option<Access>) -> Option<Access> {
+    match access {
+        Some(Access { at: Some(_), .. }) => access,
+        _ => None,
+    }
+}
+
+/// The key an icon button shows beside its icon: one that isn't a letter of its label, and only
+/// while the underlines are shown.
+const fn button_key(access: Option<Access>, cues: Cues) -> Option<char> {
+    match access {
+        Some(Access { key, at: None }) if cues.shown() => Some(key),
+        _ => None,
+    }
+}
+
+/// [`button_key`] drawn as a small muted letter beside the top of the icon button's icon, like a
+/// superscript, with no box. It is laid over the button, so the button keeps its size and nothing
+/// moves when it comes and goes. Its place is set against the icon (a box the icon's size): the
+/// gap after it plus the widest letter (about 10 px) fit in the space beside the icon even in the
+/// narrowest button, about 45 px with five in a 240 px menu, so it never reaches the next button.
+fn key_badge(key: char, enabled: bool, command: MenuCommand) -> AnyElement {
+    div()
+        .debug_selector(move || format!("menu-action-key-{command:?}"))
+        .absolute()
+        .top(-theme::s_2())
+        .left(theme::icon() + theme::s_4())
+        .text_size(theme::fs_11())
+        .line_height(gpui::relative(theme::LH_TIGHT))
+        .text_color(if enabled {
+            theme::text_muted()
+        } else {
+            theme::text_disabled()
+        })
+        .child(key.to_string())
         .into_any_element()
 }
 
@@ -870,6 +1001,23 @@ impl ContextMenu {
             scrolls.resize_with(level + 1, gpui::ScrollHandle::new);
         }
         scrolls[level].clone()
+    }
+
+    /// Scrolls row `ix` of `level` into view when next drawn. The rows of the pinned footer
+    /// ([`footer_start`]) are always in view; the others are the children of the level's scroll
+    /// area, one per entry.
+    fn scroll_row_into_view(&self, level: usize, ix: usize) {
+        if ix < footer_start(self.level(level)) {
+            self.scroll(level).scroll_to_item(ix);
+        }
+    }
+
+    /// Row `ix` of the innermost level highlighted from the keyboard, scrolled into view.
+    fn highlight_by_key(&mut self, ix: usize) {
+        self.highlighted = Some(ix);
+        self.keyboard = true;
+        self.cues.pressed();
+        self.scroll_row_into_view(self.open.len(), ix);
     }
 
     /// Entries at `level` (0 is the top level).
@@ -1055,6 +1203,19 @@ impl ContextMenu {
             .collect()
     }
 
+    /// Test helper: the access key of the top-level row `label` (upper case), and its text as
+    /// drawn (the CJK form with the key after it, as `(N)`).
+    #[cfg(test)]
+    pub(crate) fn key_of(&self, label: &str) -> Option<(char, String)> {
+        self.level(0).iter().find_map(|entry| match entry {
+            MenuEntry::Item(row) if row.label.as_ref() == label => row.access.map(|access| {
+                let text = drawn_text(row.label.clone(), access).0;
+                (access.key.to_ascii_uppercase(), text.to_string())
+            }),
+            _ => None,
+        })
+    }
+
     /// Test helper: labels at the top level (separators as `—`).
     #[cfg(test)]
     pub(crate) fn labels(&self) -> Vec<String> {
@@ -1146,6 +1307,25 @@ impl ContextMenu {
         self.cues.shown()
     }
 
+    /// Test helper: the icon buttons of the innermost level, each with the text it draws and the
+    /// key shown beside its icon.
+    #[cfg(test)]
+    pub(crate) fn icon_row_for_test(&self) -> Vec<(String, Option<char>)> {
+        self.level(self.open.len())
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Actions(items) => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .map(|i| {
+                let text = button_text_access(i.access)
+                    .map_or_else(|| i.label.clone(), |a| drawn_text(i.label.clone(), a).0);
+                (text.to_string(), button_key(i.access, self.cues))
+            })
+            .collect()
+    }
+
     /// Test helper: where `level` was drawn, and how far it is scrolled.
     #[cfg(test)]
     pub(crate) fn panel_for_test(&self, level: usize) -> (Option<Bounds<Pixels>>, Pixels) {
@@ -1153,6 +1333,44 @@ impl ContextMenu {
             self.geometry.borrow().panels.get(&level).copied(),
             self.scroll(level).offset().y,
         )
+    }
+
+    /// Test helper: how far the rows of `level` are scrolled, how far they can be, and the box
+    /// they scroll in (in that level's window).
+    #[cfg(test)]
+    pub(crate) fn rows_scroll_for_test(&self, level: usize) -> (Pixels, Pixels, Bounds<Pixels>) {
+        let scroll = self.scroll(level);
+        (scroll.offset().y, scroll.max_offset().y, scroll.bounds())
+    }
+
+    /// Test helper: where row `ix` of `level` is drawn now, as scrolled (in that level's window).
+    /// `None` for the buttons kept below the rows, or before it is drawn.
+    #[cfg(test)]
+    pub(crate) fn row_drawn_for_test(&self, level: usize, ix: usize) -> Option<Bounds<Pixels>> {
+        let scroll = self.scroll(level);
+        let mut bounds = scroll.bounds_for_item(ix)?;
+        bounds.origin.y += scroll.offset().y;
+        Some(bounds)
+    }
+
+    /// Test helper: the rows of `level` the keys can highlight, and the first entry of the part
+    /// kept in view below the rows.
+    #[cfg(test)]
+    pub(crate) fn rows_for_test(&self, level: usize) -> (Vec<usize>, usize) {
+        let entries = self.level(level);
+        let selectable = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.selectable())
+            .map(|(ix, _)| ix)
+            .collect();
+        (selectable, footer_start(entries))
+    }
+
+    /// Test helper: the highlighted row of the innermost level.
+    #[cfg(test)]
+    pub(crate) const fn highlighted_for_test(&self) -> Option<usize> {
+        self.highlighted
     }
 
     /// Test helper: where submenu row `ix` of `level` was drawn (in that level's window).
@@ -1523,11 +1741,27 @@ impl Explorer {
             || self.on_remote(),
             |(p, _)| arke_core::remote::is_remote(p),
         );
-        let entries = if on_server {
+        let mut entries = if on_server {
             remote_menu(entries)
         } else {
             entries
         };
+        // Opened from the pane row's "⋯" with Sort folded into it (#474): its choices come along.
+        // The background menu has them anyway.
+        // The background menu has "Sort by" anyway, and while searching there is no Sort.
+        let from_more = std::mem::take(&mut self.row_fold.menu_from_more);
+        let row = self.row_fold.row.filter(|_| from_more);
+        if row.is_some_and(|row| row.sort_folded()) && !self.search_mode && !targets.is_empty() {
+            add_rows(
+                &mut entries,
+                vec![MenuEntry::Separator, self.sort_submenu()],
+            );
+        }
+        // With synchronized browsing and compare folded into it: they come along, checked while
+        // on, as the buttons show them (#474).
+        if row.is_some_and(|row| row.toggles_folded()) && self.pane.pair_toggles {
+            add_rows(&mut entries, self.dual_toggle_items());
+        }
         let mut menu = ContextMenu::new(position, entries, cx.focus_handle(), targets);
         // Shift held, as File Explorer: the Windows menu includes commands registered to show
         // only then (#272).
@@ -1598,6 +1832,29 @@ impl Explorer {
             key: Some("view"),
             pin: None,
         }
+    }
+
+    /// Split view's synchronized browsing and compare as menu rows, checked while on, after a
+    /// separator. A pinned tab has no synchronized browsing.
+    fn dual_toggle_items(&self) -> Vec<MenuEntry> {
+        use MenuCommand as C;
+        let mut items = vec![MenuEntry::Separator];
+        if !self.locked {
+            items.push(checked_item(
+                lab("sync", t!("compare.sync_tip")),
+                Some("Ctrl+Shift+S"),
+                C::ToggleSync,
+                self.pane.synced,
+            ));
+        }
+        items.push(checked_item(
+            lab("compare", t!("compare.compare_tip")),
+            Some("Ctrl+Shift+D"),
+            C::ToggleCompare,
+            self.pane.comparing,
+        ));
+        decorate(&mut items);
+        items
     }
 
     /// "New": a folder and a file, as in Windows' own New submenu, instead of two rows of their
@@ -2016,12 +2273,25 @@ impl Explorer {
             (Some(p), true) => (p + 1) % selectable.len(),
             (Some(p), false) => (p + selectable.len() - 1) % selectable.len(),
         };
-        menu.highlighted = Some(selectable[next]);
-        menu.keyboard = true;
-        menu.cues.pressed();
-        // Keep it in view when the level scrolls (its first child is the measuring canvas).
-        menu.scroll(menu.open.len())
-            .scroll_to_item(selectable[next] + 1);
+        menu.highlight_by_key(selectable[next]);
+        cx.notify();
+    }
+
+    /// Home and End: the first or last row that can be picked, as in a Windows menu.
+    fn highlight_edge(&mut self, last: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        let entries = menu.level(menu.open.len());
+        let found = if last {
+            entries.iter().rposition(MenuEntry::selectable)
+        } else {
+            entries.iter().position(MenuEntry::selectable)
+        };
+        let Some(ix) = found else {
+            return;
+        };
+        menu.highlight_by_key(ix);
         cx.notify();
     }
 
@@ -2031,6 +2301,14 @@ impl Explorer {
 
     pub(super) fn menu_down(&mut self, _: &MenuDown, _: &mut Window, cx: &mut Context<Self>) {
         self.move_highlight(true, cx);
+    }
+
+    pub(super) fn menu_home(&mut self, _: &MenuHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.highlight_edge(false, cx);
+    }
+
+    pub(super) fn menu_end(&mut self, _: &MenuEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.highlight_edge(true, cx);
     }
 
     /// A letter or digit: picks the row with that access key (`access_hit`), as Windows does.
@@ -2060,19 +2338,19 @@ impl Explorer {
             return;
         }
         cx.stop_propagation();
-        let hit = access_hit(menu.level(menu.open.len()), menu.highlighted, typed);
+        let hit = shift_hit(
+            access_hit(menu.level(menu.open.len()), menu.highlighted, typed),
+            mods.shift,
+        );
         match hit {
             AccessHit::Nothing => {}
             AccessHit::Run(command) => self.run_menu_command(command, window, cx),
             AccessHit::Open(ix) => {
                 menu.highlighted = Some(ix);
+                menu.scroll_row_into_view(menu.open.len(), ix);
                 self.enter_submenu(cx);
             }
-            AccessHit::Move(ix) => {
-                menu.highlighted = Some(ix);
-                menu.keyboard = true;
-                menu.scroll(menu.open.len()).scroll_to_item(ix + 1);
-            }
+            AccessHit::Move(ix) => menu.highlight_by_key(ix),
         }
     }
 
@@ -2324,6 +2602,7 @@ impl Explorer {
             C::Paste => self.paste_files(&PasteFiles, window, cx),
             C::Rename => self.rename_file(&RenameFile, window, cx),
             C::Delete => self.delete_files(&DeleteFiles, window, cx),
+            C::DeleteForever => self.delete_permanently(&DeletePermanently, window, cx),
             C::NewFolder => self.new_folder(&NewFolder, window, cx),
             C::NewTextFile => self.new_text_file(cx),
             C::NewFolderIn | C::NewFileIn => {
@@ -2483,6 +2762,9 @@ impl Explorer {
                     cx.emit(ExplorerEvent::ImportSettings(path));
                 }
             }
+            // The same as the buttons in the pane row.
+            C::ToggleSync => cx.emit(ExplorerEvent::ToggleSync),
+            C::ToggleCompare => cx.emit(ExplorerEvent::ToggleCompare),
             C::SetBackground => {
                 if let Some((path, false)) = targets.first().cloned() {
                     crate::settings::SettingsStore::global(cx).update(cx, |store, cx| {
@@ -3314,6 +3596,10 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         if let Some(job) = self.take_extract_job(id) {
+            // The count the job ends with, not the last progress tick the writer got to.
+            if let Ok(s) = &result {
+                job.ops.done.store(s.files, Ordering::Relaxed);
+            }
             let state = outcome(result.as_ref().map(|s| s.cancelled));
             crate::op_center::OpCenter::finish(cx, job.job, "op.compress", &state);
         }
@@ -3401,6 +3687,10 @@ impl Explorer {
             .and_then(|j| j.archive.as_ref().map(|(path, _)| path.clone()));
         let name = match job {
             Some(job) => {
+                // The count the job ends with, not the last progress tick the writer got to.
+                if let Ok(s) = &result {
+                    job.ops.done.store(s.files, Ordering::Relaxed);
+                }
                 let state = outcome(result.as_ref().map(|s| s.cancelled));
                 crate::op_center::OpCenter::finish(cx, job.job, "op.extract", &state);
                 job.name
@@ -3489,6 +3779,8 @@ impl Explorer {
                 .track_focus(&menu.focus)
                 .on_action(cx.listener(Self::menu_up))
                 .on_action(cx.listener(Self::menu_down))
+                .on_action(cx.listener(Self::menu_home))
+                .on_action(cx.listener(Self::menu_end))
                 .on_action(cx.listener(Self::menu_left))
                 .on_action(cx.listener(Self::menu_right))
                 .on_action(cx.listener(Self::menu_confirm))
@@ -3688,7 +3980,7 @@ impl Explorer {
         let current = level == menu.open.len();
         let open_here = menu.open.get(level).copied();
         let marks = entries.iter().any(MenuEntry::has_mark);
-        let rows: Vec<AnyElement> = entries
+        let mut rows: Vec<AnyElement> = entries
             .iter()
             .enumerate()
             .map(|(ix, entry)| {
@@ -3697,7 +3989,10 @@ impl Explorer {
                 Self::render_menu_row(menu, level, ix, entry, highlighted, marks, pinned, cx)
             })
             .collect();
+        let footer = rows.split_off(footer_start(entries));
         let geometry = Rc::clone(&menu.geometry);
+        // A level taller than the screen is capped at `max_h`: its rows scroll, and the buttons
+        // at its bottom stay in view under them. One that fits lays out as a plain stack.
         div()
             .id(("context-menu", level))
             .role(gpui::Role::Menu)
@@ -3706,8 +4001,8 @@ impl Explorer {
             .min_w(crate::theme::scaled_px(240.))
             .max_w(crate::theme::scaled_px(420.))
             .max_h(max_h)
-            .overflow_y_scroll()
-            .track_scroll(&menu.scroll(level))
+            .flex()
+            .flex_col()
             .py(theme::s_4())
             .rounded(theme::r_12())
             .bg(theme::overlay())
@@ -3724,14 +4019,29 @@ impl Explorer {
                     |_, (), _, _| {},
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
-            .children(rows)
+            // Only rows in here, one child per entry, so `scroll_to_item` takes an entry's index.
+            // The measuring canvas stays outside: inside, set off by the padding, it made a level
+            // that fits scroll by that much.
+            .child(
+                div()
+                    .id(("context-menu-rows", level))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&menu.scroll(level))
+                    .children(rows),
+            )
+            .when(!footer.is_empty(), |d| d.child(div().flex_none().children(footer)))
     }
 
-    /// Bottom row of icon buttons: icon above label, equal widths.
+    /// Bottom row of icon buttons: icon above label, equal widths. Resting on one closes a
+    /// submenu left open by the row above, as resting on any row without a submenu does (#549).
     fn render_action_row(
         menu: &ContextMenu,
+        level: usize,
         items: &[MenuItem],
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3761,23 +4071,45 @@ impl Explorer {
                             .on_click(crate::popup::listener_in(
                                 menu.owner,
                                 cx,
-                                move |this, _: &ClickEvent, window, cx| {
-                                    this.run_menu_command(command, window, cx);
+                                move |this, event: &ClickEvent, window, cx| {
+                                    this.run_menu_command(
+                                        click_command(command, event.modifiers().shift),
+                                        window,
+                                        cx,
+                                    );
                                 },
                             ))
                     })
                     .when(!enabled, |d| d.text_color(theme::text_disabled()))
-                    .children(item.glyph.map(|glyph| {
-                        svg()
-                            .path(glyph.path())
-                            .size(theme::icon())
-                            .text_color(if enabled {
-                                theme::text()
-                            } else {
-                                theme::text_disabled()
-                            })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hover_row(level, ix, false, cx);
+                        }
                     }))
-                    .child(access_text(item.label.clone(), item.access, menu.cues))
+                    // The icon in a box of its size, which the key is placed against. Every
+                    // icon button has one (`decorate`).
+                    .children(item.glyph.map(|glyph| {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(theme::icon())
+                            .child(svg().path(glyph.path()).size(theme::icon()).text_color(
+                                if enabled {
+                                    theme::text()
+                                } else {
+                                    theme::text_disabled()
+                                },
+                            ))
+                            .children(
+                                button_key(item.access, menu.cues)
+                                    .map(|key| key_badge(key, enabled, command)),
+                            )
+                    }))
+                    .child(access_text(
+                        item.label.clone(),
+                        button_text_access(item.access),
+                        menu.cues,
+                    ))
             }))
             .into_any_element()
     }
@@ -3845,7 +4177,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let MenuEntry::Actions(items) = entry {
-            return Self::render_action_row(menu, items, cx);
+            return Self::render_action_row(menu, level, items, cx);
         }
         let Some(RowParts {
             label,
@@ -3930,8 +4262,12 @@ impl Explorer {
                     .on_click(crate::popup::listener_in(
                         menu.owner,
                         cx,
-                        move |this, _: &ClickEvent, window, cx| match command {
-                            Some(command) => this.run_menu_command(command, window, cx),
+                        move |this, event: &ClickEvent, window, cx| match command {
+                            Some(command) => this.run_menu_command(
+                                click_command(command, event.modifiers().shift),
+                                window,
+                                cx,
+                            ),
                             None => this.click_submenu(level, ix, cx),
                         },
                     ))
@@ -3962,6 +4298,16 @@ impl Explorer {
             // Chevron points left when the submenu opens to the left.
             .when(submenu, |d| d.child(submenu_chevron(chevron_left)))
             .into_any_element()
+    }
+}
+
+/// Where the part of a level that stays in view while its rows scroll begins: the row of icon
+/// buttons at its end and the separator above it. `entries.len()` when it has none.
+const fn footer_start(entries: &[MenuEntry]) -> usize {
+    match entries {
+        [.., MenuEntry::Separator, MenuEntry::Actions(_)] => entries.len() - 2,
+        [.., MenuEntry::Actions(_)] => entries.len() - 1,
+        _ => entries.len(),
     }
 }
 
@@ -4606,13 +4952,22 @@ mod access_tests {
 
     const LOCALES: [&str; 7] = ["en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja"];
 
-    /// Spanish has no key for these: every letter of their words was taken by something they
-    /// share a menu with.
-    const NO_SPANISH_KEY: [&str; 4] = ["copy_rel", "link", "keep", "free"];
+    /// No key for these: every letter of their words was taken by something they share a menu
+    /// with.
+    const NO_KEY: [(&str, &str); 6] = [
+        ("es", "copy_rel"),
+        ("es", "link"),
+        ("es", "keep"),
+        ("es", "free"),
+        ("es", "compare"),
+        ("pt-BR", "compare"),
+    ];
 
     /// The own items each menu can show at once, by their `access.*` key. An item that never shows
     /// with another (a folder's "Add to favorites" and "Remove from favorites") is in its own
     /// copy of the menu. "Open with <app>", the pane items and the PC search ones have no key.
+    const BUTTONS: &[&str] = &["new_folder", "cut", "copy", "rename", "delete"];
+
     const MENUS: &[(&str, &str)] = &[
         (
             "folder",
@@ -4704,7 +5059,36 @@ mod access_tests {
          copy_as_path=menu.copy_as_path edit_address=menu.edit_address \
          clear_history=menu.clear_history reset_cols=menu.reset_column_order \
          drop_move=dnd.menu_move drop_copy=dnd.menu_copy drop_shortcut=dnd.menu_shortcut \
-         drop_cancel=dnd.menu_cancel";
+         drop_cancel=dnd.menu_cancel sync=compare.sync_tip compare=compare.compare_tip";
+
+    /// The pane row's "⋯" adds to a menu (#474): "Sort by" to the selection's, and in a split
+    /// tab synchronized browsing and compare to it or to the folder's.
+    fn more_menus() -> Vec<(String, String)> {
+        const SELECTION: [&str; 7] = [
+            "folder",
+            "folder_rm",
+            "file_archive",
+            "files_archives",
+            "file_image",
+            "file_json",
+            "file_lnk",
+        ];
+        MENUS
+            .iter()
+            .filter_map(|(menu, names)| {
+                let added = if menu.starts_with("background") {
+                    "sync compare"
+                } else if SELECTION.contains(menu) {
+                    // "Sort by" comes too, but keeps its key only where no row has it
+                    // (`add_rows`): beside Open, every language's is taken.
+                    "sync compare"
+                } else {
+                    return None;
+                };
+                Some((format!("{menu}, from ⋯"), format!("{names} {added}")))
+            })
+            .collect()
+    }
 
     fn letter(locale: &str, name: &str) -> Option<char> {
         let key = format!("access.{name}");
@@ -4715,19 +5099,32 @@ mod access_tests {
 
     #[test]
     fn no_two_items_of_a_menu_share_an_access_key() {
+        let menus: Vec<(String, String)> = MENUS
+            .iter()
+            .map(|(menu, names)| ((*menu).to_owned(), (*names).to_owned()))
+            .chain(more_menus())
+            .collect();
         for locale in LOCALES {
-            for (menu, names) in MENUS {
+            for (menu, names) in &menus {
                 let mut seen: Vec<(char, &str)> = Vec::new();
                 for name in names.split_whitespace() {
                     let Some(letter) = letter(locale, name) else {
                         assert!(
-                            locale == "es" && NO_SPANISH_KEY.contains(&name),
+                            NO_KEY.iter().any(|&(l, n)| l == locale && n == name),
                             "{locale}: access.{name} has no letter"
                         );
                         continue;
                     };
                     let letter = letter.to_ascii_lowercase();
-                    if let Some((_, other)) = seen.iter().find(|(l, _)| *l == letter) {
+                    // A row may share its letter with a top-row button: the letter only
+                    // highlights the row (`access_hit`). Two rows or two buttons may not.
+                    // ("New folder" is a row in the "New" menu.)
+                    let is_button = |n: &str| BUTTONS.contains(&n) && menu != "new_bg";
+                    let button = is_button(name);
+                    if let Some((_, other)) = seen
+                        .iter()
+                        .find(|(l, o)| *l == letter && is_button(o) == button)
+                    {
                         panic!("{locale}, {menu}: {other} and {name} share the key {letter}");
                     }
                     seen.push((letter, name));
@@ -4841,6 +5238,36 @@ mod access_tests {
         }
     }
 
+    /// Rows "⋯" adds keep their key only where no row has it yet (#474).
+    #[test]
+    fn rows_added_to_a_menu_give_up_a_key_a_row_has() {
+        use MenuCommand as C;
+        let mut entries = vec![
+            keyed("Open", 'o', C::Open),
+            MenuEntry::Actions(vec![button("Rename", 'm', C::Rename, true)]),
+        ];
+        add_rows(
+            &mut entries,
+            vec![
+                MenuEntry::Separator,
+                submenu("Sort by", 'o', true),
+                keyed("Synchronized browsing", 'n', C::ToggleSync),
+                keyed("Compare folders", 'm', C::ToggleCompare),
+            ],
+        );
+        let keys: Vec<Option<char>> = entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(row) => row.access.map(|a| a.key),
+                MenuEntry::Submenu { access, .. } => access.map(|a| a.key),
+                _ => None,
+            })
+            .collect();
+        // Sort by loses the O Open has; Compare keeps the M it shares with a button.
+        assert_eq!(keys, [Some('O'), None, None, None, Some('n'), Some('m')]);
+        assert_eq!(access_hit(&entries, None, 'o'), AccessHit::Run(C::Open));
+    }
+
     #[test]
     fn a_letter_with_one_match_runs_it_shift_or_not() {
         use MenuCommand as C;
@@ -4852,6 +5279,66 @@ mod access_tests {
         assert_eq!(access_hit(&entries, None, 'c'), AccessHit::Run(C::Copy));
         assert_eq!(access_hit(&entries, Some(0), 'C'), AccessHit::Run(C::Copy));
         assert_eq!(access_hit(&entries, None, 'T'), AccessHit::Run(C::Cut));
+    }
+
+    #[test]
+    fn open_in_terminal_takes_t_and_shares_it_with_cut() {
+        use MenuCommand as C;
+        let label = t!("menu.open_terminal", locale = "en");
+        let access = access_in("en", "terminal", &label, None).expect("a letter");
+        assert_eq!(access.key, 'T');
+        let entries = [
+            keyed("Cut", 't', C::Cut),
+            keyed("Open in Terminal", 't', C::OpenTerminal),
+        ];
+        // The first T lights one, the next moves to the other, and a third wraps.
+        assert_eq!(access_hit(&entries, None, 't'), AccessHit::Move(0));
+        assert_eq!(access_hit(&entries, Some(0), 't'), AccessHit::Move(1));
+        assert_eq!(access_hit(&entries, Some(1), 't'), AccessHit::Move(0));
+        // Alone, it runs at once.
+        assert_eq!(
+            access_hit(&entries[1..], None, 't'),
+            AccessHit::Run(C::OpenTerminal)
+        );
+    }
+
+    #[test]
+    fn shift_with_deletes_key_deletes_for_good_and_nothing_else_changes() {
+        use MenuCommand as C;
+        let buttons = MenuEntry::Actions(vec![
+            button("Cut", 't', C::Cut, true),
+            button("Delete", 'd', C::Delete, true),
+        ]);
+        let entries = [keyed("Open", 'o', C::Open), buttons];
+        let hit = |typed, shift| shift_hit(access_hit(&entries, None, typed), shift);
+        assert_eq!(hit('D', true), AccessHit::Run(C::DeleteForever));
+        assert_eq!(hit('d', false), AccessHit::Run(C::Delete));
+        assert_eq!(hit('T', true), AccessHit::Run(C::Cut));
+        assert_eq!(hit('O', true), AccessHit::Run(C::Open));
+        assert_eq!(hit('Z', true), AccessHit::Nothing);
+    }
+
+    #[test]
+    fn a_button_sharing_a_rows_key_is_not_underlined() {
+        use MenuCommand as C;
+        let mut entries = [
+            keyed("Open in Terminal", 't', C::OpenTerminal),
+            MenuEntry::Actions(vec![
+                button("Cut", 't', C::Cut, true),
+                button("Copy", 'c', C::Copy, true),
+            ]),
+        ];
+        decorate(&mut entries);
+        let MenuEntry::Actions(items) = &entries[1] else {
+            return;
+        };
+        assert_eq!(items[0].access, None);
+        assert!(items[1].access.is_some());
+        // The row is now the only T, so it runs at once.
+        assert_eq!(
+            access_hit(&entries, None, 't'),
+            AccessHit::Run(C::OpenTerminal)
+        );
     }
 
     #[test]
@@ -4934,5 +5421,30 @@ mod access_tests {
         assert!(Cues::opened(true, false).shown());
         assert!(Cues::opened(false, true).shown());
         assert!(!Cues::default().shown());
+    }
+
+    #[test]
+    fn icon_buttons_never_write_their_key_after_the_text() {
+        let off = Cues::opened(false, false);
+        let on = Cues::opened(true, false);
+        // The CJK form: no "(N)" in the text; N shows beside the icon, with the underlines only.
+        let cjk = Some(derive_access('n', "新增資料夾", None, true));
+        assert_eq!(button_text_access(cjk), None);
+        assert_eq!(
+            (button_key(cjk, off), button_key(cjk, on)),
+            (None, Some('N'))
+        );
+        // A letter of the label: underlined in it, as in the rows, and nothing beside the icon.
+        let latin = Some(derive_access('n', "New folder", None, false));
+        assert_eq!(button_text_access(latin), latin);
+        assert_eq!(button_key(latin, on), None);
+        // A Latin label without the letter shows it beside the icon too.
+        let missing = Some(derive_access('x', "Delete", None, false));
+        assert_eq!(button_text_access(missing), None);
+        assert_eq!(button_key(missing, on), Some('X'));
+        assert_eq!(
+            (button_text_access(None), button_key(None, on)),
+            (None, None)
+        );
     }
 }

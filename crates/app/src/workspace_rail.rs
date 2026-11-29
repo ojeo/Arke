@@ -41,6 +41,9 @@ pub(super) struct SidebarUi {
     /// scrolled into view there (the active one, once each time it changes).
     pub(super) strip_scroll: gpui::ScrollHandle,
     pub(super) strip_revealed: std::cell::Cell<Option<(usize, gpui::Pixels)>>,
+    /// The tab on top the pointer rests on (its place), as the strip was last laid out: its
+    /// close button shows and takes its room from the title (`workspace_tabstrip.rs`).
+    pub(super) strip_hovered: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     /// The open-over-the-content sidebar just closed and fades out (serial, for the animation id).
     peek_ghost: Option<u64>,
     peek_ghost_task: Option<gpui::Task<()>>,
@@ -428,14 +431,11 @@ impl Workspace {
     }
 
     /// The quick access folders, the current one lit. Those the full sidebar draws as tiles go
-    /// with Home when it is hidden, the others with Favorites (#323).
+    /// with Favorites when it is hidden (#323, #463); hiding Home leaves them.
     fn rail_tiles(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let current = self.rail_here(cx);
-        let (home_hidden, list_hidden) = (
-            super::sidebar::section_hidden(SidebarSection::Home, cx),
-            super::sidebar::section_hidden(SidebarSection::Favorites, cx),
-        );
-        let favorites = if home_hidden && list_hidden {
+        let list_hidden = super::sidebar::section_hidden(SidebarSection::Favorites, cx);
+        let favorites = if list_hidden {
             Vec::new()
         } else {
             self.favorites(cx)
@@ -443,7 +443,6 @@ impl Workspace {
         favorites
             .into_iter()
             .enumerate()
-            .filter(|_| !home_hidden)
             .map(|(ix, (path, label, kf_icon))| {
                 let here = current.as_deref() == Some(path.as_path());
                 let tint = crate::assets::tinted(

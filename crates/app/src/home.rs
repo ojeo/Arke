@@ -30,7 +30,7 @@ use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::{kind_icon, spawn_thread};
 use crate::press_guard::is_double_click;
-use crate::settings::SettingsStore;
+use crate::settings::{SettingsStore, SidebarSection};
 use crate::shell::{Place, PlaceKind, Shell};
 use crate::text_input::TextInput;
 use crate::theme::{self, UiFont as _};
@@ -1379,6 +1379,18 @@ impl HomePage {
     /// section (favorites, drives, network, recent files). `false` at the last or first section,
     /// where the keyboard goes on to the rest of the window.
     pub(crate) fn tab_section(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        // The ring isn't on screen (the mouse moved after Tab brought the keyboard here): the
+        // first card was never seen as the stop, so Tab shows it instead of walking past it.
+        // Any UIA client counts, not only screen readers: the ring is what a sighted user goes by.
+        if forward && !self.has_pick() && self.ring != Ring::Shown {
+            let first = self.spots.borrow().first().map(|s| s.spot.clone());
+            if let Some(spot) = first {
+                self.pick(&spot);
+                self.reveal.set(true);
+                cx.notify();
+                return true;
+            }
+        }
         // Nothing picked, ring showing or not: the keyboard is on the first card (the one a
         // screen reader reports as focused), so Tab goes on from there.
         let at = self.acting_ix().unwrap_or(0);
@@ -1523,12 +1535,20 @@ impl Render for HomePage {
             self.reveal.set(true);
         }
         self.spots.borrow_mut().clear();
-        let quick: Vec<AnyElement> = self
-            .favorites
-            .iter()
-            .enumerate()
-            .map(|(ix, (path, label, icon))| self.quick_card(ix, path, label, *icon, cx))
-            .collect();
+        // Favorites hidden in the sidebar (#323) are hidden here too (#539); collapsed is not.
+        let favorites_hidden = SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .is_hidden(SidebarSection::Favorites);
+        let quick: Vec<AnyElement> = if favorites_hidden {
+            Vec::new()
+        } else {
+            self.favorites
+                .iter()
+                .enumerate()
+                .map(|(ix, (path, label, icon))| self.quick_card(ix, path, label, *icon, cx))
+                .collect()
+        };
         // Cards still sliding into their cells after a reorder.
         let now = std::time::Instant::now();
         self.card_shift.retain(|_, s| s.live(now));

@@ -5,7 +5,8 @@
 //! by themselves and close again once it moves elsewhere.
 //! Favorites, This PC, Network and Tabs each collapse to their heading (remembered); Home and its
 //! tiles don't. Home, Favorites and This PC can be hidden from their heading's menu (Home's from
-//! its row's) and shown again from the menu of the sidebar's empty space (#323). Tiles drag like
+//! its row's) and shown again from the menu of the sidebar's empty space (#323). The tiles belong
+//! to Favorites: hiding Home leaves them, hiding Favorites takes them too (#463). Tiles drag like
 //! app icons on a phone (`workspace_tabdrag.rs`). A favorite (tile or list entry) dragged out of
 //! the sidebar and let go there leaves the favorites, like an app dragged off the macOS Dock, with
 //! Undo on a toast.
@@ -35,6 +36,7 @@ use crate::explorer::{DraggedFiles, Explorer, drop_external_into, drop_into, kin
 use crate::place_names::share_label;
 use crate::settings::{FAVORITES_MAX, PinSlot, SettingsStore, SidebarSection};
 use crate::shell::{KnownFolder, Place, PlaceKind};
+use crate::splitter::{DragEnd, Splitter};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, UiFont as _};
 use crate::workspace::{Tooltip, TooltipBelowExt as _};
@@ -73,19 +75,19 @@ pub(super) enum SidebarAction {
     /// Move a pinned list entry up to the tiles.
     MoveToTiles(PathBuf),
     /// A folder picked in the back or forward button's menu: `steps` down that pane's history,
-    /// where `path` was when the menu opened.
+    /// where `loc` was when the menu opened.
     HistoryJump {
         pane: gpui::EntityId,
         back: bool,
         steps: usize,
-        path: PathBuf,
+        loc: arke_core::Location,
     },
     /// The top row of a back or forward menu when the button goes to another tab first: one
-    /// step across tabs, to pane `to` (showing `path`).
+    /// step across tabs, to pane `to` (showing `loc`).
     TimelineStep {
         back: bool,
         to: gpui::EntityId,
-        path: PathBuf,
+        loc: arke_core::Location,
     },
     CloseTab(usize),
     DuplicateTab(usize),
@@ -300,8 +302,10 @@ const fn menu_group(action: &SidebarAction) -> u8 {
         A::ShelfClear | A::ShelfRemove(_) => 10,
         A::HistoryJump { .. } | A::TimelineStep { .. } => 11,
         A::SetSidebarPeek(_) => 12,
-        A::HideSection(_) | A::ShowSection(..) => 13,
+        A::ShowSection(..) => 13,
         A::ToggleFollow(_) => 14,
+        // A heading's own Hide, kept apart from the sections list under it (#465).
+        A::HideSection(_) => 15,
     }
 }
 
@@ -647,6 +651,18 @@ fn pin_outside(sidebar: Bounds<Pixels>, at: Point<Pixels>, window: gpui::Size<Pi
     at.x < sidebar.left() || at.x > sidebar.right() || at.y < px(0.) || at.y > window.height
 }
 
+/// Whether letting go of a dragged favorite at `at` removes it: outside the sidebar, but not over
+/// the tab area (`tabs`), which takes no favorite and where the drag ends as dropped nowhere, so
+/// the favorite goes back (#548).
+fn pin_removed(
+    sidebar: Bounds<Pixels>,
+    tabs: Option<Bounds<Pixels>>,
+    at: Point<Pixels>,
+    window: gpui::Size<Pixels>,
+) -> bool {
+    pin_outside(sidebar, at, window) && !tabs.is_some_and(|tabs| tabs.contains(&at))
+}
+
 /// A favorite dragged out of the sidebar and let go: what Undo puts back.
 #[derive(Clone)]
 pub(super) struct RemovedFavorite {
@@ -865,12 +881,26 @@ pub(super) fn display_name(path: &Path) -> String {
     )
 }
 
+/// Name of a history entry: its folder's name, or the page's title.
+pub(super) fn location_name(loc: &arke_core::Location) -> String {
+    match loc {
+        arke_core::Location::Folder(path) => display_name(path),
+        arke_core::Location::Page(arke_core::NavPage::Home) => {
+            rust_i18n::t!("home.title").into_owned()
+        }
+        arke_core::Location::Page(arke_core::NavPage::RecycleBin) => {
+            rust_i18n::t!("recycle.title").into_owned()
+        }
+    }
+}
+
 /// The second, dimmer text of a menu row: the folder a history entry is in.
 fn menu_detail(action: &SidebarAction) -> Option<SharedString> {
     match action {
-        SidebarAction::HistoryJump { path, .. } | SidebarAction::TimelineStep { path, .. } => {
-            arke_core::path::parent(path).map(|p| p.display().to_string().into())
-        }
+        SidebarAction::HistoryJump { loc, .. } | SidebarAction::TimelineStep { loc, .. } => loc
+            .as_folder()
+            .and_then(arke_core::path::parent)
+            .map(|p| p.display().to_string().into()),
         _ => None,
     }
 }
@@ -1022,12 +1052,15 @@ const HIDEABLE: [SidebarSection; 4] = [
     SidebarSection::Network,
 ];
 
-/// The menu of a hideable section's heading (or Home's row): Hide.
-pub(super) fn section_menu(section: SidebarSection) -> Vec<SidebarRow> {
-    vec![row(
+/// The menu of a hideable section's heading (or Home's row): Hide, then the menu of the
+/// sidebar's empty space, so a hidden section can be brought back from any heading (#465).
+pub(super) fn section_menu(section: SidebarSection, cx: &App) -> Vec<SidebarRow> {
+    let mut items = vec![row(
         t!("sidebar.hide_section"),
         SidebarAction::HideSection(section),
-    )]
+    )];
+    items.extend(Workspace::sidebar_space_menu(cx));
+    items
 }
 
 /// Whether a section of the sidebar is hidden (#323).
@@ -1245,7 +1278,7 @@ impl FileDropTarget for gpui::Stateful<gpui::Div> {
                 }),
             )
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                if !this.drop_external_to_pin(paths, window, cx) {
+                if !this.drop_external_to_pin(paths, Some(external.clone()), window, cx) {
                     let target = this.active_view().clone();
                     drop_external_into(paths, external.clone(), &target, window, cx);
                 }
@@ -1453,18 +1486,17 @@ impl Workspace {
         let recycle_pinned = settings.recycle_pinned;
         let own_names = settings.favorite_names.clone();
         let collapsed = settings.is_collapsed(SidebarSection::Favorites);
-        // Hidden (#323): Home takes its tiles with it, Favorites its list (with the favorites too
-        // long for a tile, listed there) and the Recycle Bin. The Shelf stays.
-        let home_hidden = settings.is_hidden(SidebarSection::Home);
+        // Hidden (#323, #463): Favorites takes its tiles and its list (with the Recycle Bin) with
+        // it; hiding Home only removes the Home row. The Shelf stays.
         let list_hidden = settings.is_hidden(SidebarSection::Favorites);
-        let favorites = if home_hidden && list_hidden {
+        let favorites = if list_hidden {
             Vec::new()
         } else {
             self.favorites(cx)
         };
         // The current folder is a favorite on show: its own row or tile is the selected one (#424).
         let at_favorite = current.is_some_and(|here| {
-            (!home_hidden && favorites.iter().any(|(p, ..)| p.as_path() == here))
+            (!list_hidden && favorites.iter().any(|(p, ..)| p.as_path() == here))
                 || (!list_hidden && !collapsed && pinned.iter().any(|p| p.as_path() == here))
         });
         self.sidebar_ui.fav_here.set(at_favorite);
@@ -1473,9 +1505,6 @@ impl Workspace {
         let layout = self.tile_layout(tile_count);
         let mut tiles: Vec<AnyElement> = Vec::new();
         for (ix, (path, label, icon)) in favorites.into_iter().enumerate() {
-            if home_hidden {
-                continue;
-            }
             let here = current == Some(path.as_path());
             let tile = self.render_tile(ix, &path, label, icon, here, layout, cx);
             let cell = tiles.len();
@@ -1531,7 +1560,7 @@ impl Workspace {
             && self.tab_drag.started_on_tile();
         let wants_list_drop = tile_dragged;
         let mut out = Vec::new();
-        if home_hidden {
+        if list_hidden {
             // No grid to keep still or snap to; drawn again, it starts afresh.
             self.sidebar_ui.tile_rows.set(0);
             self.sidebar_ui.grid_height.set(None);
@@ -1580,7 +1609,7 @@ impl Workspace {
         // No pins, no section. "Pin to sidebar" makes it appear; no placeholder text.
         let heading = !pinned_rows.is_empty() || wants_list_drop;
         if heading {
-            // Under the tiles (with Home hidden, nothing is above it): a rule sets it apart.
+            // Under the tiles (with Favorites hidden there is no heading; with no tiles, nothing is above it): a rule sets it apart.
             if !out.is_empty() {
                 out.push(section_rule(section_id(SidebarSection::Favorites).0));
             }
@@ -1960,6 +1989,7 @@ impl Workspace {
             return None;
         }
         let workspace = cx.entity().downgrade();
+        let layout = Rc::clone(&self.tab_layout);
         Some(
             canvas(
                 |_, _, _| (),
@@ -1969,11 +1999,13 @@ impl Workspace {
                     // under the pointer could keep the event to itself.
                     let mover = workspace.clone();
                     let ender = workspace.clone();
+                    let tabs = Rc::clone(&layout);
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture {
                             return;
                         }
-                        let out = pin_outside(sidebar, e.position, window.viewport_size());
+                        let area = layout.borrow().area();
+                        let out = pin_removed(sidebar, area, e.position, window.viewport_size());
                         let _ = mover.update(cx, |ws, cx| {
                             if ws.tab_drag.set_pin_out(out) {
                                 cx.notify();
@@ -1985,7 +2017,12 @@ impl Workspace {
                         if phase != DispatchPhase::Capture
                             || e.button != MouseButton::Left
                             || crate::press_guard::is_cancel(e)
-                            || !pin_outside(sidebar, e.position, window.viewport_size())
+                            || !pin_removed(
+                                sidebar,
+                                tabs.borrow().area(),
+                                e.position,
+                                window.viewport_size(),
+                            )
                         {
                             return;
                         }
@@ -2564,42 +2601,37 @@ impl Workspace {
     /// places are, as the pinned tabs' line in Firefox does; double-clicked, the room is shared
     /// by itself again. Always a faint line, so it can be found; brighter under the mouse.
     fn render_places_split(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.split_drag.is_some();
-        div()
-            .id("sidebar-split")
-            .debug_selector(|| "sidebar-split".to_owned())
-            .group("sidebar-split")
-            .flex_none()
-            // Easy to take hold of: the whole strip, not only the line drawn in it.
-            .h(px(9.))
-            .flex()
-            .items_center()
-            .cursor_row_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 {
-                        this.split_drag = None;
-                        SettingsStore::global(cx)
-                            .update(cx, |s, cx| s.update(|st| st.sidebar_split = 0., cx));
-                    } else {
-                        let height = this.sidebar_ui.places_scroll.bounds().size.height;
-                        this.split_drag = Some((event.position.y, height, height));
-                    }
-                    cx.stop_propagation();
+        // Easy to take hold of: the whole strip, not only the line drawn in it.
+        let hit = div().flex_none().h(px(9.)).flex().items_center();
+        let line = div()
+            .w_full()
+            .mx(theme::s_8())
+            .h(px(2.))
+            .rounded(theme::R_FULL)
+            .bg(theme::line());
+        Splitter::new("sidebar-split", gpui::CursorStyle::ResizeRow)
+            .round(true)
+            .dragging(self.split_drag.is_some())
+            .on_start(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                let height = this.sidebar_ui.places_scroll.bounds().size.height;
+                this.split_drag = Some((e.position.y, height, height));
+                cx.notify();
+            }))
+            .on_double_click(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.split_drag = None;
+                SettingsStore::global(cx)
+                    .update(cx, |s, cx| s.update(|st| st.sidebar_split = 0., cx));
+                cx.notify();
+            }))
+            .on_drag(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if let Some((from_y, from_h, _)) = this.split_drag {
+                    let height = (from_h + e.position.y - from_y).max(px(0.));
+                    this.split_drag = Some((from_y, from_h, height));
                     cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .mx(theme::s_8())
-                    .h(px(2.))
-                    .rounded(theme::R_FULL)
-                    .when(!active, |d| d.bg(theme::line()))
-                    .when(active, |d| d.bg(theme::signal()))
-                    .group_hover("sidebar-split", |s| s.bg(theme::signal_line())),
-            )
+                }
+            }))
+            .on_end(cx.listener(|this, _: &DragEnd, _, cx| this.finish_split_drag(cx)))
+            .render(hit, line)
             .into_any_element()
     }
 
@@ -3481,13 +3513,14 @@ impl Workspace {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.toggle_section(section, cx);
             }))
-            // Home, Favorites, This PC and Network can be hidden (#323, #387); a right click elsewhere on the
-            // sidebar brings them back.
+            // Home, Favorites, This PC and Network can be hidden (#323, #387); the menu also
+            // brings them back (#465), as a right click elsewhere on the sidebar does.
             .when(HIDEABLE.contains(&section), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.open_sidebar_menu(e.position, section_menu(section), cx);
+                        let items = section_menu(section, cx);
+                        this.open_sidebar_menu(e.position, items, cx);
                     }),
                 )
             });
@@ -3958,9 +3991,9 @@ impl Workspace {
                 pane,
                 back,
                 steps,
-                path,
+                loc,
             } => {
-                self.jump_in_history(pane, back, steps, &path, window, cx);
+                self.jump_in_history(pane, back, steps, &loc, window, cx);
             }
             SidebarAction::TimelineStep { back, to, .. } => {
                 self.timeline_step_to(back, to, window, cx);
@@ -4573,6 +4606,13 @@ impl Workspace {
             }))
     }
 
+    /// A tab row's element id, keyed by the tab's identity rather than its place: GPUI keeps the
+    /// hover and tooltip state per id, so a place-based id left a moved tab with the tooltip of
+    /// the tab that used to sit there.
+    pub(crate) fn tab_row_id(&self, ix: usize) -> gpui::ElementId {
+        ("tab", self.tabs.get(ix).map_or(u64::MAX, |t| t.id)).into()
+    }
+
     /// What a tab shows on hover: the full path of its folder (one line per side of a split
     /// tab); a page's own name for Home, Settings and the like.
     pub(crate) fn tab_tip(&self, ix: usize, cx: &App) -> Option<String> {
@@ -4618,15 +4658,21 @@ impl Workspace {
             })
             .collect();
         let close_button = Self::tab_close_button(ix, cx);
+        let horizontal = Self::horizontal_tabs(cx);
+        // Tabs on top: the close button sits over the end of the tab and takes its room from the
+        // title only where it shows (the active tab, the one under the pointer), so the other
+        // titles keep it (#533). The title doesn't move, its end is cut sooner.
+        let floating_close = horizontal && !tab.pinned;
+        let close_shown = floating_close && self.strip_close_shown(ix);
         // Sidebar tabs follow the density like the other sidebar rows (#438); the top strip's
         // tabs fill its bar and keep their height.
-        let row_h = if Self::horizontal_tabs(cx) {
+        let row_h = if horizontal {
             theme::h_row()
         } else {
             theme::h_row_side()
         };
         let row = div()
-            .id(("tab", ix))
+            .id(self.tab_row_id(ix))
             .debug_selector(|| format!("tab-{ix}"))
             .group(group.clone())
             .h(if split {
@@ -4643,7 +4689,11 @@ impl Workspace {
             .items_center()
             .gap(theme::s_4())
             .pl(if split { theme::s_4() } else { theme::s_8() })
-            .pr(theme::s_6())
+            .pr(if close_shown {
+                theme::s_6() + super::tabstrip::close_room()
+            } else {
+                theme::s_6()
+            })
             .rounded(theme::r_8())
             .cursor_pointer()
             // Slides from the old position after a reorder (the offset is relative).
@@ -4710,7 +4760,7 @@ impl Workspace {
             .aria_selected(active)
             // The sidebar's tab titles are only the folder's name: the full path is on hover.
             .when_some(
-                (!Self::horizontal_tabs(cx))
+                (!horizontal)
                     .then(|| self.tab_tip(ix, cx))
                     .flatten(),
                 |d, tip| d.aria_description(tip.clone()).tooltip(tooltip_text(tip)),
@@ -4747,13 +4797,34 @@ impl Workspace {
                     .into_any_element(),
                 None => kind_icon(FileKind::Folder, theme::icon()),
             };
-            row.gap(theme::s_8())
-                .child(icon)
-                .child(div().flex_1().min_w_0().truncate().child(title))
+            row.gap(theme::s_8()).child(icon).child(
+                div()
+                    .debug_selector(move || format!("tab-title-{ix}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(title),
+            )
         };
         let row = if tab.pinned {
             // Pinned: a pin instead of the close button, always shown; clicking it unpins.
             row.child(Self::tab_pin_button(ix, cx))
+        } else if floating_close {
+            row.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(theme::s_6())
+                    .flex()
+                    .items_center()
+                    // Shown at once where hover styles see the pointer; the title gives way from
+                    // the next frame, once the strip saw the pointer there too (`strip_watch`).
+                    .when(!close_shown, |d| {
+                        d.invisible().group_hover(group, gpui::Styled::visible)
+                    })
+                    .child(close_button),
+            )
         } else {
             row.child(
                 // Close button only on the active tab or on hover.
@@ -4767,7 +4838,7 @@ impl Workspace {
         };
         let last_pinned = tab.pinned && self.tabs.get(ix + 1).is_none_or(|t| !t.pinned);
         let shell = self.tab_drag_shell(ix, row, cx);
-        if last_pinned && !Self::horizontal_tabs(cx) && ix + 1 < self.tabs.len() {
+        if last_pinned && !horizontal && ix + 1 < self.tabs.len() {
             // A hairline under the pinned group sets it apart from the other tabs.
             div()
                 .flex()
@@ -5071,6 +5142,16 @@ pub(crate) fn reload_places_everywhere(cx: &mut App) {
     for window in cx.windows() {
         if let Some(workspace) = window.downcast::<Workspace>() {
             let _ = workspace.update(cx, |ws, _, cx| ws.reload_all_places(cx));
+        }
+    }
+}
+
+/// A remote folder changed outside Arke's own operations (a program moved cut items out of it,
+/// #529): the panes showing it, in every window, relist.
+pub(crate) fn reload_remote_everywhere(folder: &Path, cx: &mut App) {
+    for window in cx.windows() {
+        if let Some(workspace) = window.downcast::<Workspace>() {
+            let _ = workspace.update(cx, |ws, _, cx| ws.reload_remote(folder, cx));
         }
     }
 }

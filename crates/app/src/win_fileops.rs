@@ -16,7 +16,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{
+    ERROR_CANCELLED, GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RPC_E_CHANGED_MODE,
+};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -42,6 +44,12 @@ use windows::core::{HRESULT, PCWSTR, w};
 use crate::shell::{ClipboardFiles, FileOp, ItemFailure, OpOutcome, PutBack, ShellError, Undo};
 
 mod lazy_clipboard;
+mod remote_clip;
+
+pub(crate) use remote_clip::{
+    clipboard_is as clipboard_is_remote, drag_out as drag_out_remote,
+    set_clipboard as set_clipboard_remote,
+};
 
 /// Cancel pressed in a copy engine dialog.
 const COPYENGINE_E_USER_CANCELLED: HRESULT = HRESULT(0x8027_0000_u32.cast_signed());
@@ -64,22 +72,50 @@ pub(crate) fn message(err: &windows::core::Error) -> String {
 }
 
 /// COM (STA) on the current thread, uninitialized on drop.
-pub(crate) struct Com;
+pub(crate) struct Com {
+    /// Whether this guard owns an initialization: false when the thread already had COM in
+    /// another mode (`RPC_E_CHANGED_MODE`), which stays as it is.
+    owned: bool,
+}
 
 impl Com {
     pub(crate) fn init() -> Result<Self, ShellError> {
         // SAFETY: initializes an STA on the caller's thread; on success (including S_FALSE)
         // Drop pairs it with CoUninitialize.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
-        Ok(Self)
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr == RPC_E_CHANGED_MODE {
+            // A thread that is already multithreaded (#461): COM is usable, so go on, and
+            // leave it initialized.
+            return Ok(Self { owned: false });
+        }
+        hr.ok()?;
+        Ok(Self { owned: true })
     }
 }
 
 impl Drop for Com {
     fn drop(&mut self) {
-        // SAFETY: pairs with the successful CoInitializeEx in init.
-        unsafe { CoUninitialize() };
+        if self.owned {
+            // SAFETY: pairs with the successful CoInitializeEx in init.
+            unsafe { CoUninitialize() };
+        }
     }
+}
+
+/// Runs `f` on a thread of its own, which COM sets up as a single-threaded apartment on first
+/// use ([`Com::init`]), and waits for it. For work that needs an STA (the copy engine) called
+/// from a worker that is multithreaded for other reasons, which can't change its mode (#461).
+/// Fails only when the thread can't be started.
+pub(crate) fn run_on_sta<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("file op".into())
+            .spawn_scoped(scope, f)?;
+        match handle.join() {
+            Ok(value) => Ok(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 fn shell_item(path: &Path) -> Result<IShellItem, ShellError> {
@@ -177,6 +213,14 @@ mod recorder {
             }
         }
 
+        /// Counts the item as done only when the engine finished it. A conflict the engine has
+        /// deferred to its dialog (pending), or one the user skipped, is not done.
+        pub(super) fn tick_for(&self, hr: HRESULT) {
+            if super::finished(hr) {
+                self.tick();
+            }
+        }
+
         fn relocated(&self, hr: HRESULT, item: Option<&IShellItem>, now: Option<&IShellItem>) {
             let (Some(item), Some(now)) = (item, now) else {
                 return;
@@ -265,7 +309,7 @@ mod recorder {
             hr: HRESULT,
             now: windows::core::Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.tick();
+            self.tick_for(hr);
             self.check(hr, item.as_ref());
             self.relocated(hr, item.as_ref(), now.as_ref());
             Ok(())
@@ -288,7 +332,7 @@ mod recorder {
             hr: HRESULT,
             now: windows::core::Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.tick();
+            self.tick_for(hr);
             self.check(hr, item.as_ref());
             self.add_bytes(hr, item.as_ref(), now.as_ref(), true);
             self.relocated(hr, item.as_ref(), now.as_ref());
@@ -312,7 +356,7 @@ mod recorder {
             hr: HRESULT,
             now: windows::core::Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.tick();
+            self.tick_for(hr);
             self.check(hr, item.as_ref());
             self.add_bytes(hr, item.as_ref(), now.as_ref(), false);
             self.created(hr, now.as_ref());
@@ -369,7 +413,7 @@ mod recorder {
             hr: HRESULT,
             now: windows::core::Ref<IShellItem>,
         ) -> windows::core::Result<()> {
-            self.tick();
+            self.tick_for(hr);
             self.created(hr, now.as_ref());
             Ok(())
         }
@@ -1310,42 +1354,53 @@ pub(crate) fn drag_out(
     after_lost_press: bool,
 ) -> Result<Option<DragOutcome>, ShellError> {
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-    use windows::Win32::UI::Shell::SHDoDragDrop;
 
     if paths.is_empty() {
         return Ok(None);
     }
-    // SAFETY: SHDoDragDrop runs on the UI thread, which is OLE-initialized.
-    unsafe {
-        let data = drag_data_object(paths)?;
-        add_hdrop(&data, paths)?;
-        if let Some(image) = image {
-            crate::win_dragimage::attach(&data, image);
-        }
-        // Custom drop source: cancel when the cursor returns to the Arke window so Arke's
-        // internal drag can take over.
-        let home = drag_home();
-        let source = drag_source::ReturnAware::new(home, after_lost_press);
-        let returned = Rc::clone(&source.returned);
-        let source: windows::Win32::System::Ole::IDropSource = source.into();
-        let _modal = gpui_windows::begin_modal_drag();
-        let effect = SHDoDragDrop(
-            None,
-            &data,
-            &source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-        )?;
-        if returned.get() {
-            return Ok(Some(DragOutcome::Returned));
-        }
-        Ok(if effect.0 & DROPEFFECT_MOVE.0 != 0 {
-            Some(DragOutcome::Moved)
-        } else if effect.0 & (DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0) != 0 {
-            Some(DragOutcome::Copied)
-        } else {
-            None
-        })
+    let data = drag_data_object(paths)?;
+    add_hdrop(&data, paths)?;
+    drag_object_out(
+        &data,
+        image,
+        after_lost_press,
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+    )
+}
+
+/// Runs Windows' drag loop for `data`, offering `effects` to the drop target (see
+/// [`drag_out`]). UI thread.
+fn drag_object_out(
+    data: &windows::Win32::System::Com::IDataObject,
+    image: Option<&crate::shell::DragImage>,
+    after_lost_press: bool,
+    effects: windows::Win32::System::Ole::DROPEFFECT,
+) -> Result<Option<DragOutcome>, ShellError> {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::SHDoDragDrop;
+
+    if let Some(image) = image {
+        crate::win_dragimage::attach(data, image);
     }
+    // Custom drop source: cancel when the cursor returns to the Arke window so Arke's
+    // internal drag can take over.
+    let home = drag_home();
+    let source = drag_source::ReturnAware::new(home, after_lost_press);
+    let returned = Rc::clone(&source.returned);
+    let source: windows::Win32::System::Ole::IDropSource = source.into();
+    let _modal = gpui_windows::begin_modal_drag();
+    // SAFETY: SHDoDragDrop runs on the UI thread, which is OLE-initialized.
+    let effect = unsafe { SHDoDragDrop(None, data, &source, effects) }?;
+    if returned.get() {
+        return Ok(Some(DragOutcome::Returned));
+    }
+    Ok(if effect.0 & DROPEFFECT_MOVE.0 != 0 {
+        Some(DragOutcome::Moved)
+    } else if effect.0 & (DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0) != 0 {
+        Some(DragOutcome::Copied)
+    } else {
+        None
+    })
 }
 
 /// The Arke window the drag started in: the one holding the mouse since the press. A press on a
@@ -1951,8 +2006,10 @@ pub(crate) fn set_clipboard_files(files: &ClipboardFiles) -> Result<u32, ShellEr
 
 /// Before Arke exits: renders the clipboard formats no program has asked for yet, so the files
 /// stay pasteable in full after Arke is gone. Does nothing if Arke put no files on the clipboard.
+/// Remote items (virtual files) can't be read without Arke, so they are taken off instead.
 pub(crate) fn render_clipboard_on_quit() {
     lazy_clipboard::render_all_now();
+    remote_clip::clear_on_quit();
 }
 
 pub(crate) fn set_clipboard_text(text: &str) -> Result<(), ShellError> {
@@ -2646,6 +2703,43 @@ mod tests {
         ));
     }
 
+    /// While the engine's conflict dialog is open its items are pending, and a skipped one is
+    /// ignored: neither is "done" in the toast or the operation center.
+    #[test]
+    fn conflicting_items_count_only_once_settled() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, S_OK};
+        use windows::Win32::UI::Shell::{COPYENGINE_S_PENDING, COPYENGINE_S_USER_IGNORED};
+        let progress = Arc::new(crate::shell::OpProgress::default());
+        let recorder = Recorder {
+            done: std::cell::RefCell::new(Vec::new()),
+            progress: Some(Arc::clone(&progress)),
+            failed: std::cell::RefCell::new(Vec::new()),
+            top: None,
+        };
+        let done = || progress.done.load(Ordering::Relaxed);
+        // Three items wait for the user's choice: nothing is done yet.
+        for _ in 0..3 {
+            recorder.tick_for(COPYENGINE_S_PENDING);
+        }
+        assert_eq!(done(), 0);
+        // Replace one, skip one, the last one is cancelled or fails.
+        recorder.tick_for(S_OK);
+        recorder.tick_for(COPYENGINE_S_USER_IGNORED);
+        recorder.tick_for(ERROR_ACCESS_DENIED.to_hresult());
+        assert_eq!(done(), 1);
+        // "Replace all": the three settle as done.
+        let all = Recorder {
+            done: std::cell::RefCell::new(Vec::new()),
+            progress: Some(Arc::clone(&progress)),
+            failed: std::cell::RefCell::new(Vec::new()),
+            top: None,
+        };
+        for _ in 0..3 {
+            all.tick_for(S_OK);
+        }
+        assert_eq!(done(), 4);
+    }
+
     fn failures_of(result: &Result<OpOutcome, ShellError>) -> Vec<(String, FailReason)> {
         match result {
             Err(ShellError::Items { failed }) => {
@@ -3254,5 +3348,60 @@ mod drag_tests {
         assert_eq!(common_parent(&[p(r"C:\a\x.txt"), p(r"C:\a\sub\y")]), None);
         assert_eq!(common_parent(&[p(r"C:\")]), None, "a drive has no folder");
         assert_eq!(common_parent(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod mta_worker_tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    /// A worker that is multithreaded for another reason (a virtual drop reading the other
+    /// program's data) can't set up an STA itself (#461).
+    #[test]
+    fn com_on_a_multithreaded_thread_goes_on_without_owning_it() {
+        std::thread::spawn(|| {
+            // SAFETY: initializes COM on this test thread, paired below.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            let com = Com::init().expect("RPC_E_CHANGED_MODE is not a failure");
+            assert!(!com.owned);
+            drop(com);
+            // The thread's own COM is still up: a second guard is still refused the STA mode.
+            assert!(!Com::init().unwrap().owned);
+            // SAFETY: pairs with the CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The copy engine runs on its own STA thread when the caller is multithreaded, and the
+    /// moved file arrives.
+    #[test]
+    fn a_move_from_a_multithreaded_thread_runs_on_its_own_sta_thread() {
+        let tmp = crate::win::long_tempdir("arke-mta-");
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let file = from.join("link.url");
+        std::fs::write(&file, "[InternetShortcut]\r\nURL=https://example.com/\r\n").unwrap();
+        let dest = to.clone();
+        std::thread::spawn(move || {
+            // SAFETY: initializes COM on this test thread, paired below.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            let op = FileOp::Move {
+                sources: vec![file],
+                dest,
+            };
+            let result = run_on_sta(|| perform(&op, None, true)).unwrap();
+            assert!(matches!(result, Ok(OpOutcome::Done)), "{result:?}");
+            // SAFETY: pairs with the CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+        assert!(to.join("link.url").is_file());
+        assert!(!from.join("link.url").exists());
     }
 }

@@ -98,9 +98,15 @@ impl Explorer {
         SortSpec {
             column: view.column,
             ascending: view.ascending,
+            // Where folders go is remembered with the folder; the setting decides for folders
+            // saved before it was (`always_first` goes with `mixed`).
             mixed: match view.mixed {
                 Some(mixed) => mixed,
                 None => self.seen_defaults.0.mixed,
+            },
+            always_first: match view.always_first {
+                Some(always_first) => always_first,
+                None => self.seen_defaults.0.always_first,
             },
             then: view.then,
             sections: None,
@@ -186,14 +192,19 @@ impl Explorer {
     fn unremembered_view(&self, path: &Path) -> (SortSpec, ViewMode) {
         let (sort, view) = self.seen_defaults;
         if self.is_downloads(path) {
-            return (SortSpec::by(SortColumn::Modified, false, sort.mixed), view);
+            return (
+                SortSpec::by(SortColumn::Modified, false, sort.mixed)
+                    .with_always_first(sort.always_first),
+                view,
+            );
         }
         (sort, view)
     }
 
-    /// Columns view moving the way the columns do (to the parent, a subfolder, or a folder next to
-    /// this one in the parent column). Switching views on every such step would throw the user out
-    /// of the columns, so these keep the tab's view and sort.
+    /// Columns view moving the way the columns do (to the parent, a subfolder, a folder next to
+    /// this one in the parent column, or another drive from a drive root). Switching views on
+    /// every such step would throw the user out of the columns, so these keep the tab's view and
+    /// sort.
     fn columns_move(&self, target: &Path) -> bool {
         if self.view_mode != ViewMode::Columns {
             return false;
@@ -207,6 +218,8 @@ impl Explorer {
         target_parent.as_ref() == Some(&here_key)
             || here_parent.as_ref() == Some(&target_key)
             || (target_parent.is_some() && target_parent == here_parent)
+            // From one drive to another in the parent column's drives (#523).
+            || (super::columns::is_drive_root(here) && super::columns::is_drive_root(target))
     }
 
     /// The navigation opened its folder.
@@ -250,6 +263,7 @@ impl Explorer {
             column: self.sort.column,
             ascending: self.sort.ascending,
             mixed: Some(self.sort.mixed),
+            always_first: Some(self.sort.always_first),
             group_rows: Some(self.group_rows),
             then: self.sort.then,
         };
@@ -257,13 +271,32 @@ impl Explorer {
     }
 
     /// The user picked where folders go: sort that way now and remember it for the folder.
-    pub(crate) fn pick_folder_order(&mut self, mixed: bool, cx: &mut Context<Self>) {
-        if self.sort.mixed == mixed {
+    pub(crate) fn pick_folder_order(
+        &mut self,
+        order: crate::settings::FolderOrder,
+        cx: &mut Context<Self>,
+    ) {
+        let mixed = order == crate::settings::FolderOrder::Mixed;
+        let always_first = order == crate::settings::FolderOrder::AlwaysFirst;
+        if self.sort.mixed == mixed && self.sort.always_first == always_first {
             return;
         }
         let mut sort = self.sort;
         sort.mixed = mixed;
+        sort.always_first = always_first;
         self.set_sort(sort, cx);
+    }
+
+    /// Where folders go in the folder shown, as the view options offer it.
+    pub(crate) fn folder_order(&self) -> crate::settings::FolderOrder {
+        use crate::settings::FolderOrder;
+        if self.sort.mixed {
+            FolderOrder::Mixed
+        } else if self.sort.always_first {
+            FolderOrder::AlwaysFirst
+        } else {
+            FolderOrder::First
+        }
     }
 
     /// The user switched grouping for the folder shown.

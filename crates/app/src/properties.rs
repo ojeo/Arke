@@ -30,9 +30,9 @@ use arke_core::takeover::Target;
 use arke_core::{Entry, EntryKind};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString, Styled,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions, actions, div, img, prelude::*, px, relative, size, svg,
+    KeyBinding, MouseButton, ObjectFit, ParentElement, Point, Render, RenderImage, SharedString,
+    Size, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowHandle, WindowOptions, actions, div, img, prelude::*, px, relative, size, svg,
 };
 use rust_i18n::t;
 use sha2::{Digest, Sha256};
@@ -240,7 +240,13 @@ pub(crate) fn open(
         return None;
     }
     let title = window_title(&targets);
-    let bounds = start_bounds(cx);
+    // The window this one was opened from: the Properties window goes on its monitor.
+    let source = cx.active_window().and_then(|handle| {
+        handle
+            .update(cx, |_, window, _| (window.bounds(), window.scale_factor()))
+            .ok()
+    });
+    let bounds = start_bounds(source, cx);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -270,8 +276,12 @@ pub(crate) fn open(
     }
 }
 
-/// Where a new window goes: where the last one was if that is still on a screen, else centered.
-pub(crate) fn start_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
+/// Where a new window goes: on the monitor of the window it was opened from (`source`: its bounds
+/// and scale), where the last one was if that is on the same monitor, else centered on the source.
+pub(crate) fn start_bounds(
+    source: Option<(Bounds<gpui::Pixels>, f32)>,
+    cx: &mut App,
+) -> Bounds<gpui::Pixels> {
     let saved = SettingsStore::global(cx)
         .read(cx)
         .settings
@@ -280,21 +290,74 @@ pub(crate) fn start_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
         .and_then(|p| p.height)
         .unwrap_or_else(|| sc(START_HEIGHT));
     // A width saved by the old, narrow window would only give a single column: start afresh.
+    let narrow = saved.is_some_and(|p| p.width < sc(MIN_WIDTH));
     let width = saved
-        .filter(|p| p.width >= sc(MIN_WIDTH))
+        .filter(|p| !narrow && p.width >= sc(MIN_WIDTH))
         .map_or_else(|| sc(WIDTH), |p| p.width.min(sc(1200.)));
-    let fresh = Bounds::centered(None, size(px(width), px(height)), cx);
-    let Some(place) = saved else {
-        return fresh;
-    };
-    let origin = gpui::point(px(place.x), px(place.y));
-    // A corner of the title bar must be on some screen (a monitor may have been unplugged).
-    let grab = origin + gpui::point(px(40.), px(20.));
-    if cx.displays().iter().any(|d| d.bounds().contains(&grab)) {
-        Bounds::new(origin, size(px(width), px(height)))
-    } else {
-        fresh
+    let fresh = size(px(width), px(height));
+    let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+    let saved = saved.map(|p| Saved {
+        origin: gpui::point(px(p.x), px(p.y)),
+        size: fresh,
+        // The fresh width is already at this window's scale.
+        scale: if narrow { None } else { p.scale },
+    });
+    place_window(source, &displays, fresh, saved)
+        .unwrap_or_else(|| Bounds::centered(None, fresh, cx))
+}
+
+/// A saved Properties window: where and how big it was, and the scale of its monitor then.
+pub(crate) struct Saved {
+    pub(crate) origin: Point<gpui::Pixels>,
+    pub(crate) size: Size<gpui::Pixels>,
+    pub(crate) scale: Option<f32>,
+}
+
+/// The pure placement: the result is on the monitor of `source` (else the one the saved place is
+/// on, else the first). The saved place is used only when it is on that monitor; otherwise the
+/// window is centered on `source`, the way a dialog appears over its owner. A saved size is
+/// adjusted to the monitor's scale, keeping its size in real pixels. `None` without monitors.
+pub(crate) fn place_window(
+    source: Option<(Bounds<gpui::Pixels>, f32)>,
+    displays: &[Bounds<gpui::Pixels>],
+    default: Size<gpui::Pixels>,
+    saved: Option<Saved>,
+) -> Option<Bounds<gpui::Pixels>> {
+    // A corner of the title bar must be on a screen (a monitor may have been unplugged).
+    let grab = |s: &Saved| s.origin + gpui::point(px(40.), px(20.));
+    let display = match (&source, &saved) {
+        (Some((b, _)), _) => displays.iter().find(|d| d.contains(&b.center())),
+        (None, Some(s)) => displays.iter().find(|d| d.contains(&grab(s))),
+        (None, None) => None,
     }
+    .or_else(|| displays.first())?;
+    let factor = match (saved.as_ref().and_then(|s| s.scale), &source) {
+        (Some(was), Some((_, now))) if was > 0. && *now > 0. => was / now,
+        _ => 1.,
+    };
+    let (w, h) = saved.as_ref().map_or_else(
+        || (f32::from(default.width), f32::from(default.height)),
+        |s| {
+            (
+                f32::from(s.size.width) * factor,
+                f32::from(s.size.height) * factor,
+            )
+        },
+    );
+    let (dx, dy) = (f32::from(display.origin.x), f32::from(display.origin.y));
+    let (dw, dh) = (
+        f32::from(display.size.width),
+        f32::from(display.size.height),
+    );
+    let (w, h) = (w.min(dw), h.min(dh));
+    let (x, y) = if let Some(s) = saved.as_ref().filter(|s| display.contains(&grab(s))) {
+        (f32::from(s.origin.x), f32::from(s.origin.y))
+    } else {
+        let c = source.map_or_else(|| display.center(), |(b, _)| b.center());
+        (f32::from(c.x) - w / 2., f32::from(c.y) - h / 2.)
+    };
+    let (x, y) = (x.min(dx + dw - w).max(dx), y.min(dy + dh - h).max(dy));
+    Some(Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))))
 }
 
 fn leaf(path: &Path) -> String {
@@ -416,9 +479,15 @@ impl Properties {
             _subscriptions: subscriptions,
         };
         cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv_async().await {
-                if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
-                    break;
+            while let Ok(first) = rx.recv_async().await {
+                // Whatever piled up while the window was busy (or the machine was) is handled
+                // as one: a count's snapshot makes the ones before it worthless.
+                let mut batch = vec![first];
+                batch.extend(rx.try_iter());
+                for msg in coalesce(batch) {
+                    if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
+                        return;
+                    }
                 }
             }
         })
@@ -445,6 +514,7 @@ impl Properties {
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
             height: self.user_sized.then_some(height),
+            scale: Some(window.scale_factor()),
         };
         SettingsStore::global(cx).update(cx, |store, cx| {
             store.update(|s| s.properties_window = Some(place), cx);
@@ -503,12 +573,15 @@ impl Properties {
         let targets = self.targets.clone();
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel);
-        spawn_thread("properties-load", move || {
-            let loaded = read_items(&services, &targets);
-            let cluster = loaded.cluster;
-            let rows: Vec<Row> = loaded.rows.clone();
-            let details = loaded.details;
-            let _ = tx.send(Msg::Loaded(Box::new(loaded)));
+        // The count needs the rows, the details and the cluster size, nothing else: it starts the
+        // moment `read_items` has them, on its own thread, not after the picture, the program and
+        // the places (shell calls that can take seconds on a slow drive or a busy virus scanner).
+        let (ready_tx, ready_rx) = flume::bounded::<(Vec<Row>, FileDetails, u64)>(1);
+        let (count_services, count_tx) = (services.clone(), tx.clone());
+        spawn_thread("properties-count", move || {
+            let Ok((rows, details, cluster)) = ready_rx.recv() else {
+                return;
+            };
             let table = table_reader();
             let profiles = service_profiles();
             // Shared by the folders of this window: what one teaches is used for the next.
@@ -520,7 +593,21 @@ impl Properties {
                 profiles: profiles.as_ref(),
                 seeks: crate::win_eject::seeks,
             };
-            count_space(&services, &fast, &rows, details, cluster, &cancel, &tx);
+            count_space(
+                &count_services,
+                &fast,
+                &rows,
+                details,
+                cluster,
+                &cancel,
+                &count_tx,
+            );
+        });
+        spawn_thread("properties-load", move || {
+            let loaded = read_items(&services, &targets, &mut |rows, details, cluster| {
+                let _ = ready_tx.send((rows.to_vec(), details, cluster));
+            });
+            let _ = tx.send(Msg::Loaded(Box::new(loaded)));
         });
     }
 
@@ -1450,7 +1537,14 @@ fn hash_reader<R: std::io::Read + Send>(
 }
 
 /// Reads what the window shows about `targets`. Background thread.
-fn read_items(services: &Services, targets: &[(PathBuf, bool)]) -> Loaded {
+///
+/// `ready` is called with what counting needs (the rows, their details and the drive's cluster
+/// size) as soon as that is read, before the slower shell calls (picture, program, places).
+fn read_items(
+    services: &Services,
+    targets: &[(PathBuf, bool)],
+    ready: &mut dyn FnMut(&[Row], FileDetails, u64),
+) -> Loaded {
     let shell = &services.shell;
     let root = targets.first().and_then(|(p, _)| root_of(p));
     let volume = root.as_deref().and_then(|r| shell.volume_info(r));
@@ -1480,6 +1574,7 @@ fn read_items(services: &Services, targets: &[(PathBuf, bool)]) -> Loaded {
     let details = single
         .filter(|r| !is_drive_root(&r.path))
         .map_or_default(|r| shell.file_details(&r.path));
+    ready(&rows, details, cluster);
     let target = single
         .filter(|r| r.entry.extension().eq_ignore_ascii_case("lnk"))
         .and_then(|r| shell.shortcut_target(&r.path))
@@ -1671,6 +1766,8 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
 ///
 /// On a spinning disk the table counts alone, from the start: a walk there seeks for every folder,
 /// and the two at once would slow each other down. Only what the table can't count is walked.
+///
+/// Logs which way the count was made and how long it took (info), so a report says it.
 fn count_folder(
     fs: &dyn arke_core::fs::Fs,
     fast: &Fast,
@@ -1680,17 +1777,47 @@ fn count_folder(
     tx: &flume::Sender<Msg>,
     progress: &mut dyn FnMut(&Space),
 ) -> Option<Space> {
+    let began = Instant::now();
+    let (space, how) = count_folder_by(fs, fast, dir, cluster, cancel, tx, progress);
+    let ms = began.elapsed().as_millis();
+    match &space {
+        Some(space) => log::info!(
+            "properties: counted {} from the {how} in {ms} ms: {} files, {} folders, {} bytes{}",
+            dir.display(),
+            space.usage.files,
+            space.usage.folders,
+            space.usage.bytes,
+            if space.usage.partial { ", partial" } else { "" }
+        ),
+        None => log::info!(
+            "properties: counting {} stopped after {ms} ms (the {how} was at it)",
+            dir.display()
+        ),
+    }
+    space
+}
+
+/// [`count_folder`], and which way it was counted (`"index"`, `"file table"`, `"walk"`, ...).
+fn count_folder_by(
+    fs: &dyn arke_core::fs::Fs,
+    fast: &Fast,
+    dir: &Path,
+    cluster: u64,
+    cancel: &AtomicBool,
+    tx: &flume::Sender<Msg>,
+    progress: &mut dyn FnMut(&Space),
+) -> (Option<Space>, &'static str) {
     use crate::settings::TableTime;
     let (times, profiles) = (fast.table_times, fast.profiles);
     if let Some(space) = fast
         .index
-        .and_then(|ix| ix.usage_below(dir, cluster, profiles, cancel))
+        .and_then(|ix| ix.usage_below(dir, cluster, profiles, cancel, progress))
     {
-        return Some(space);
+        return (Some(space), "search index");
     }
     let table = fast.table.zip(drive_root(dir));
     let Some((table, root)) = table else {
-        return dirsize::usage(fs, dir, cluster, cancel, progress);
+        return (dirsize::usage(fs, dir, cluster, cancel, progress), "walk");
     };
     let key = root.to_string_lossy().into_owned();
     // `since`: when the count began. A read stopped early took less than the table takes, and the
@@ -1725,10 +1852,15 @@ fn count_folder(
     // sweep over the drive, a walk seeks for every folder, and the two at once slow each other
     // down. The table alone, a walk only when it can't count it.
     if dir == root || ((fast.seeks)(&root) && table_can_count(fs, &root, dir, profiles)) {
-        return table_else_walk(
+        let how = Cell::new("file table");
+        let space = table_else_walk(
             || read_table(cancel, Instant::now()),
-            || dirsize::usage(fs, dir, cluster, cancel, progress),
+            || {
+                how.set("walk, the file table could not count it");
+                dirsize::usage(fs, dir, cluster, cancel, progress)
+            },
         );
+        return (space, how.get());
     }
     let known = times.lock().get(&key).copied();
     let overtake = known.map(|t| std::time::Duration::from_millis(t.ms));
@@ -1774,10 +1906,54 @@ fn count_folder(
             log::warn!("properties: the file table read panicked");
         }
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return (None, "walk");
         }
-        walked.or(from_table)
+        match walked {
+            Some(space) => (Some(space), "walk"),
+            None => (from_table, "file table, started after the walk had"),
+        }
     })
+}
+
+/// Lets a report through at most once per `every`: a count reports far more often than the window
+/// needs to draw, and every report is a copy of everything counted so far.
+struct Throttle {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    const fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether a report at `now` goes through (the first one always does).
+    fn ready(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.every);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// What a window handles of a batch of messages: of several counts (or checksum percents) only
+/// the last one, which holds all the earlier ones had. Everything else stays, in order.
+fn coalesce(batch: Vec<Msg>) -> Vec<Msg> {
+    let last_space = batch.iter().rposition(|m| matches!(m, Msg::Space(..)));
+    let last_hash = batch.iter().rposition(|m| matches!(m, Msg::Hash(_)));
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(i, msg)| match msg {
+            Msg::Space(..) => Some(*i) == last_space,
+            Msg::Hash(_) => Some(*i) == last_hash,
+            _ => true,
+        })
+        .map(|(_, msg)| msg)
+        .collect()
 }
 
 /// Counts the files and folders under the items and reports as it goes. Background thread.
@@ -1804,7 +1980,7 @@ fn count_space(
         usage: base,
         children: Vec::new(),
     };
-    let mut last_sent: Option<Instant> = None;
+    let mut throttle = Throttle::new(PROGRESS_EVERY);
     for row in rows.iter().filter(|r| r.entry.is_dir_like()) {
         let before = done.clone();
         let walked = count_folder(
@@ -1815,8 +1991,7 @@ fn count_space(
             cancel,
             tx,
             &mut |so_far| {
-                if last_sent.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-                    last_sent = Some(Instant::now());
+                if throttle.ready(Instant::now()) {
                     let mut shown = before.clone();
                     shown.usage += so_far.usage;
                     if single {
@@ -3361,6 +3536,75 @@ mod count_folder_tests {
             assert_eq!(bytes, 1_000_000 + 100, "from the table");
             assert_eq!(fs.read_dir_calls(), 0, "nothing walked");
         }
+    }
+
+    fn space_of(bytes: u64) -> Space {
+        Space {
+            usage: Usage {
+                bytes,
+                ..Usage::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    /// A drive whose table fails is walked, from the first moment (not after a time-out).
+    #[test]
+    fn a_drive_whose_table_fails_is_walked() {
+        let (fs, _) = setup();
+        let started = Instant::now();
+        let (bytes, learned) = count(&fs, &Crashing, &BTreeMap::new(), ssd, r"C:\");
+        assert_eq!(bytes, 107, "C:\\w and C:\\x, as the disk has them");
+        assert!(learned.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Reports go through a few times a second, however often the count makes them.
+    #[test]
+    fn progress_is_let_through_a_few_times_a_second() {
+        let t0 = Instant::now();
+        let mut throttle = Throttle::new(Duration::from_millis(100));
+        assert!(throttle.ready(t0), "the first one");
+        assert!(!throttle.ready(t0 + Duration::from_millis(50)));
+        assert!(!throttle.ready(t0 + Duration::from_millis(99)));
+        assert!(throttle.ready(t0 + Duration::from_millis(100)));
+        assert!(
+            !throttle.ready(t0 + Duration::from_millis(150)),
+            "from the last one let through"
+        );
+        let sent = (0..1000)
+            .filter(|i| throttle.ready(t0 + Duration::from_millis(1000 + i)))
+            .count();
+        assert_eq!(sent, 10, "a thousand reports in a second");
+        assert!(
+            PROGRESS_EVERY >= Duration::from_millis(100),
+            "ten a second at most"
+        );
+    }
+
+    /// Of a pile of messages only the last count and the last checksum percent are handled; the
+    /// rest stay, in order.
+    #[test]
+    fn a_pile_of_progress_is_handled_as_one() {
+        let counted = |bytes, counting| Msg::Space(space_of(bytes), counting);
+        let kept = coalesce(vec![
+            counted(1, Counting::Running),
+            Msg::TableTime(r"C:\".to_owned(), TableTime { ms: 5, done: true }),
+            counted(2, Counting::Running),
+            Msg::Hash(HashState::Running(10)),
+            counted(3, Counting::Done),
+            Msg::Hash(HashState::Done("ab".to_owned())),
+            Msg::Action(Ok(())),
+        ]);
+        assert_eq!(kept.len(), 4);
+        assert!(matches!(kept[0], Msg::TableTime(..)));
+        assert!(
+            matches!(&kept[1], Msg::Space(s, Counting::Done) if s.usage.bytes == 3),
+            "the last count"
+        );
+        assert!(matches!(&kept[2], Msg::Hash(HashState::Done(_))));
+        assert!(matches!(kept[3], Msg::Action(_)));
+        assert!(coalesce(Vec::new()).is_empty());
     }
 
     /// A read to the end replaces what was known; a stopped one only raises a lower bound.

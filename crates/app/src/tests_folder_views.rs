@@ -65,6 +65,7 @@ fn view_and_sort_are_remembered_per_folder(cx: &mut TestAppContext) {
             column: SortColumn::Size,
             ascending: false,
             mixed: Some(false),
+            always_first: Some(false),
             group_rows: Some(false),
             then: [None; 2],
         })
@@ -232,6 +233,7 @@ fn oldest_folder_is_forgotten_past_the_cap(cx: &mut TestAppContext) {
         column: SortColumn::Name,
         ascending: true,
         mixed: None,
+        always_first: None,
         group_rows: None,
         then: [None; 2],
     };
@@ -266,6 +268,7 @@ fn folders_match_regardless_of_case_and_trailing_separators(cx: &mut TestAppCont
         column: SortColumn::Type,
         ascending: true,
         mixed: None,
+        always_first: None,
         group_rows: None,
         then: [None; 2],
     };
@@ -423,9 +426,23 @@ fn folder_order_is_remembered_per_folder(cx: &mut TestAppContext) {
         "before files, as set"
     );
 
-    view.update(cx, |v, cx| v.pick_folder_order(true, cx));
+    use crate::settings::FolderOrder;
+
+    view.update(cx, |v, cx| v.pick_folder_order(FolderOrder::AlwaysFirst, cx));
+    assert!(view.update(cx, |v, _| v.sort.always_first));
+    assert!(!view.update(cx, |v, _| v.sort.mixed));
+    assert_eq!(
+        remembered(cx, r"C:\a").map(|v| (v.mixed, v.always_first)),
+        Some((Some(false), Some(true)))
+    );
+
+    view.update(cx, |v, cx| v.pick_folder_order(FolderOrder::Mixed, cx));
     assert!(view.update(cx, |v, _| v.sort.mixed));
-    assert_eq!(remembered(cx, r"C:\a").map(|v| v.mixed), Some(Some(true)));
+    assert_eq!(
+        remembered(cx, r"C:\a").map(|v| (v.mixed, v.always_first)),
+        Some((Some(true), Some(false))),
+        "one of the three at a time"
+    );
 
     go(&view, cx, r"C:\b");
     assert!(
@@ -437,7 +454,7 @@ fn folder_order_is_remembered_per_folder(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.sort.mixed), "A keeps mixed");
 
     // The setting still decides for folders without a remembered order.
-    change_settings(cx, |s| s.folders = crate::settings::FolderOrder::Mixed);
+    change_settings(cx, |s| s.folders = FolderOrder::Mixed);
     assert!(
         view.update(cx, |v, _| v.sort.mixed),
         "A keeps its own order"
@@ -447,11 +464,20 @@ fn folder_order_is_remembered_per_folder(cx: &mut TestAppContext) {
         view.update(cx, |v, _| v.sort.mixed),
         "B follows the setting"
     );
-    change_settings(cx, |s| s.folders = crate::settings::FolderOrder::First);
+    change_settings(cx, |s| s.folders = FolderOrder::AlwaysFirst);
+    assert!(
+        view.update(cx, |v, _| v.sort.always_first),
+        "B follows the new setting, live"
+    );
+    change_settings(cx, |s| s.folders = FolderOrder::First);
     go(&view, cx, r"C:\a");
     assert!(
         view.update(cx, |v, _| v.sort.mixed),
         "the new setting doesn't reach A"
+    );
+    assert!(
+        !view.update(cx, |v, _| v.sort.always_first),
+        "nor its always-first"
     );
 }
 
