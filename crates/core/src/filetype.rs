@@ -87,6 +87,23 @@ pub fn kind_for_extension(ext: &str) -> FileKind {
     }
 }
 
+/// Longest extension [`ext_lowercase`] keeps. The ones [`kind_for_extension`] and
+/// [`crate::dirsize::Category::of_extension`] know are at most 8 bytes.
+pub(crate) const EXT_MAX: usize = 16;
+
+/// `ext` in ASCII lowercase, written into `buf` instead of a new `String`: searches with a
+/// `type:` filter and indexed size counts do this once per item. An extension longer than
+/// [`EXT_MAX`] comes back empty, which is of no known kind either.
+pub(crate) fn ext_lowercase<'a>(ext: &str, buf: &'a mut [u8; EXT_MAX]) -> &'a str {
+    let Some(out) = buf.get_mut(..ext.len()) else {
+        return "";
+    };
+    out.copy_from_slice(ext.as_bytes());
+    out.make_ascii_lowercase();
+    // Lowercasing ASCII bytes keeps UTF-8 valid, so this never falls back.
+    std::str::from_utf8(out).unwrap_or("")
+}
+
 /// Only these ask the system for an icon (for apps, shortcuts and icon files the icon is the
 /// content).
 pub fn wants_system_icon(entry: &Entry) -> bool {
@@ -124,6 +141,44 @@ pub fn can_video_thumbnail(entry: &Entry) -> bool {
         && !entry.is_cloud_placeholder()
         && entry.size > 0
         && kind_for_extension(entry.extension()) == FileKind::Video
+}
+
+/// Audio files get the cover art they hold as their thumbnail, from Windows like a video's frame
+/// (in the same separate process); one without cover art keeps its icon. Not cloud placeholders:
+/// reading the cover would download the file.
+pub fn can_audio_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && kind_for_extension(entry.extension()) == FileKind::Audio
+}
+
+/// A design file that carries a picture of itself (#365), read by `arke_core::design` without
+/// asking Windows' thumbnail handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DesignFile {
+    /// Photoshop (`.psd`, `.psb`): the thumbnail among its image resources.
+    Photoshop,
+    /// Illustrator (`.ai`): the thumbnail in its XMP metadata.
+    Illustrator,
+}
+
+/// Which design file a lowercase extension is, if it is one that carries a thumbnail.
+pub fn design_file(ext: &str) -> Option<DesignFile> {
+    match ext {
+        "psd" | "psb" => Some(DesignFile::Photoshop),
+        "ai" => Some(DesignFile::Illustrator),
+        _ => None,
+    }
+}
+
+/// Design files get the thumbnail they carry: only the part of the file that holds it is read, so
+/// there is no size limit. Not cloud placeholders: reading would download the file.
+pub fn can_design_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && design_file(entry.extension()).is_some()
 }
 
 /// Largest PDF whose first page is rendered as a thumbnail. Windows' renderer reads the page tree
@@ -168,6 +223,24 @@ mod tests {
         assert!(!default_icon_is_the_file(""));
     }
 
+    #[test]
+    fn lowercases_extensions_without_allocating() {
+        let mut buf = [0; EXT_MAX];
+        assert_eq!(ext_lowercase("JPG", &mut buf), "jpg");
+        assert_eq!(ext_lowercase("Markdown", &mut buf), "markdown");
+        assert_eq!(ext_lowercase("", &mut buf), "");
+        assert_eq!(
+            ext_lowercase("\u{c9}T\u{c9}", &mut buf),
+            "\u{c9}t\u{c9}",
+            "only ASCII changes"
+        );
+        assert_eq!(
+            ext_lowercase(&"X".repeat(EXT_MAX), &mut buf),
+            "x".repeat(EXT_MAX)
+        );
+        assert_eq!(ext_lowercase(&"x".repeat(EXT_MAX + 1), &mut buf), "");
+    }
+
     fn file(name: &str, size: u64) -> Entry {
         Entry::new(name, EntryKind::File, size, None, 0)
     }
@@ -202,6 +275,31 @@ mod tests {
         assert!(!can_video_thumbnail(&online_only));
         let dir = Entry::new("clips.mp4", EntryKind::Dir, 0, None, 0);
         assert!(!can_video_thumbnail(&dir));
+    }
+
+    /// Audio files with content are asked for their cover art; design files for the thumbnail
+    /// they carry, however large they are. Neither when online-only.
+    #[test]
+    fn audio_and_design_files_get_their_own_pictures() {
+        assert!(can_audio_thumbnail(&file("Song.MP3", 1000)));
+        assert!(can_audio_thumbnail(&file("album.flac", 1000)));
+        assert!(!can_audio_thumbnail(&file("song.mp3", 0)));
+        assert!(!can_audio_thumbnail(&file("clip.mp4", 1000)));
+        assert!(can_design_thumbnail(&file("Poster.PSD", 1000)));
+        assert!(can_design_thumbnail(&file("big.psb", 8 << 30)));
+        assert!(can_design_thumbnail(&file("logo.ai", 1000)));
+        assert!(!can_design_thumbnail(&file("logo.ai", 0)));
+        assert!(!can_design_thumbnail(&file("logo.eps", 1000)));
+        assert_eq!(design_file("psb"), Some(DesignFile::Photoshop));
+        assert_eq!(design_file("ai"), Some(DesignFile::Illustrator));
+        assert_eq!(design_file("png"), None);
+        for name in ["song.mp3", "logo.ai"] {
+            let online_only = Entry::new(name, EntryKind::File, 1000, None, 0x40_0000);
+            assert!(!can_audio_thumbnail(&online_only));
+            assert!(!can_design_thumbnail(&online_only));
+        }
+        let dir = Entry::new("covers.psd", EntryKind::Dir, 0, None, 0);
+        assert!(!can_design_thumbnail(&dir));
     }
 
     /// PDFs with content get a first-page thumbnail, unless online-only or huge.

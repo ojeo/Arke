@@ -16,8 +16,9 @@
 ; and a process with it can't follow junctions a standard user made (Scoop's `current`: os error
 ; 448). 6.7.0 to 6.7.3 pass it on to the Arke started by [Run], and so does 6.7.4 when Setup didn't
 ; have to ask for elevation, as in a per-user install; Arke then starts itself again through the
-; desktop shell (redirection_guard.rs). An update is per-user and silent, so the updater turns the
-; mitigation off for it (/NOREDIRECTIONGUARD); an install started by hand keeps it.
+; desktop shell (crates/app/src/platform/windows/redirection_guard.rs). An update is per-user and
+; silent, so the updater turns the mitigation off for it (/NOREDIRECTIONGUARD); an install started
+; by hand keeps it.
 ; Uninstalling runs `arke.exe --uninstall --quiet` first, which undoes what Arke changed itself
 ; (the search service, "Open folders in Arke", saved passwords, its data folders). Settings are
 ; kept or removed as asked; /KEEPSETTINGS or /REMOVESETTINGS answer for the in-app "Remove Arke".
@@ -124,8 +125,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"
-Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; Tasks: desktopicon
+; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
+; these, Arke shares the taskbar button of its windows (#589).
+Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"
+Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\arke.exe"; Description: "{cm:LaunchProgram,Arke}"; Flags: nowait postinstall skipifsilent runasoriginaluser

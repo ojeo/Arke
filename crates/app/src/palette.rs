@@ -8,7 +8,7 @@
 //! Enter opens a new tab (or switches to an already open one); Shift+Enter opens in a split beside
 //! the current tab; Esc closes.
 //!
-//! Finding files (including this PC) is the search box's job (`explorer_scope.rs`); this is
+//! Finding files (including this PC) is the search box's job (`explorer/scope.rs`); this is
 //! locations only.
 //!
 //! Ctrl+Shift+P opens the same box with ">" typed, which makes it search commands (`commands.rs`)
@@ -373,14 +373,7 @@ impl LocationPalette {
                 .flex()
                 .items_center()
                 .gap(theme::s_6())
-                .child(
-                    div()
-                        .px(theme::s_4())
-                        .rounded(theme::r_4())
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .child(key),
-                )
+                .child(crate::components::Keycap::new(key))
                 .child(text)
         };
         div()
@@ -403,7 +396,7 @@ impl LocationPalette {
                 .to_string(),
             ))
             .when(!commands, |d| {
-                d.child(hint("Shift Enter", t!("palette.hint_split").to_string()))
+                d.child(hint("Shift+Enter", t!("palette.hint_split").to_string()))
             })
             .child(hint("Esc", t!("palette.hint_close").to_string()))
             // File search is in the search box at the top right.

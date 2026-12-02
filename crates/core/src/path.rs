@@ -1,6 +1,7 @@
 //! Path string helpers: path bar input, breadcrumbs, file name validation and unique names.
 
 use rust_i18n::t;
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Turns path bar input into an absolute path. String handling only; never touches the
@@ -163,6 +164,24 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The longest name a folder can hold, in UTF-16 units: NTFS, exFAT, FAT32 and SMB all stop at
+/// 255. File Explorer's rename box takes no more.
+pub const NAME_MAX: usize = 255;
+
+/// `MAX_PATH`: Windows functions that don't take `\\?\` paths (the shell, `ShellExecute`, most
+/// programs) stop at a path this long, in UTF-16 units with its closing NUL. A longer path reaches
+/// the file system only as a `\\?\` path ([`verbatim`]) or by its 8.3 short form.
+pub const MAX_PATH: usize = 260;
+
+/// Whether `path` is too long for what [`MAX_PATH`] binds: 260 UTF-16 units or more, since the
+/// closing NUL has to fit too. String work only; stops counting at the limit.
+pub fn over_max_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .encode_utf16()
+        .nth(MAX_PATH - 1)
+        .is_some()
+}
+
 /// UNC path (network share).
 pub fn is_unc(path: &Path) -> bool {
     matches!(
@@ -238,16 +257,33 @@ pub fn unverbatim(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` as Windows compares it, as a string: `/` taken as `\`, no trailing separator (a drive
+/// root `C:\` is `c:`), lowercase. No `\\?\` handling, no `.` or `..`. String work only.
+///
+/// Custom place names are saved under it (`place_names.rs`), so its output must not change.
+pub fn compare_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// `text` without a leading `\\?\` (`\\?\UNC\server` becomes `\\server`); other text as it is.
+/// Expects `\` separators. String work only.
+///
+/// Frecency and the remembered folder views key folders with it, so its output must not change.
+pub fn strip_verbatim_text(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else {
+        Cow::Borrowed(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
+}
+
 /// Whether `path` is `top` or inside it, compared the way Windows does (ignoring case, either
 /// slash, a trailing slash). String handling only.
 pub fn is_same_or_inside(path: &Path, top: &Path) -> bool {
-    let plain = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    let (path, top) = (plain(path), plain(top));
+    let (path, top) = (compare_key(path), compare_key(top));
     path == top
         || path
             .strip_prefix(&top)
@@ -348,7 +384,7 @@ pub enum NameError {
     /// Ends with a period or a space.
     #[error("{}", t!("name.trailing"))]
     Trailing,
-    /// Longer than 255 characters.
+    /// Longer than [`NAME_MAX`] UTF-16 units.
     #[error("{}", t!("name.too_long"))]
     TooLong,
     /// A reserved device name (CON, NUL, COM1...), with or without an extension.
@@ -369,7 +405,9 @@ pub fn validate_file_name(name: &str) -> Result<(), NameError> {
     if name.ends_with(['.', ' ']) {
         return Err(NameError::Trailing);
     }
-    if name.chars().count() > 255 {
+    // Counted as the file system counts: a character outside the Basic Multilingual Plane (most
+    // emoji) takes two units.
+    if name.encode_utf16().nth(NAME_MAX).is_some() {
         return Err(NameError::TooLong);
     }
     // Reserved device names in any case and with any extension, e.g. CON, nul.txt, COM1.
@@ -621,6 +659,15 @@ mod tests {
             validate_file_name(&"x".repeat(256)),
             Err(NameError::TooLong)
         );
+        // The limit is 255 UTF-16 units, as the file system counts (#645).
+        assert!(validate_file_name(&"x".repeat(NAME_MAX)).is_ok());
+        assert!(validate_file_name(&"報".repeat(NAME_MAX)).is_ok());
+        assert!(validate_file_name(&"😀".repeat(127)).is_ok(), "254 units");
+        assert_eq!(
+            validate_file_name(&"😀".repeat(128)),
+            Err(NameError::TooLong),
+            "128 characters, 256 units"
+        );
         for reserved in ["CON", "con.txt", "Nul", "COM1", "lpt9.log"] {
             assert_eq!(
                 validate_file_name(reserved),
@@ -686,6 +733,39 @@ mod tests {
         }
     }
 
+    /// Paths past `MAX_PATH` keep every character through `verbatim` and back, on a drive and on a
+    /// share, and are told apart from those that fit, counted in UTF-16 units (#645).
+    #[test]
+    fn long_paths_survive_verbatim_and_are_told_apart() {
+        let name = "a".repeat(NAME_MAX);
+        for root in [r"C:\Users\me\Desktop", r"\\nas\share\deep"] {
+            let long = PathBuf::from(root).join(&name).join("abcdefg.zip");
+            assert!(over_max_path(&long), "{}", long.display());
+            let there = verbatim(&long);
+            assert!(there.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(unverbatim(&there), long);
+            assert_eq!(
+                unverbatim(&there).extension().and_then(|e| e.to_str()),
+                Some("zip"),
+                "the extension is still there"
+            );
+        }
+        let fits = |units: usize| PathBuf::from(format!(r"C:\{}", "b".repeat(units - 3)));
+        assert!(
+            !over_max_path(&fits(MAX_PATH - 1)),
+            "259 units and the NUL fit"
+        );
+        assert!(over_max_path(&fits(MAX_PATH)));
+        // Counted in UTF-16 units, not bytes: 200 CJK characters are 600 bytes but fit.
+        let cjk = PathBuf::from(format!(r"C:\{}", "報".repeat(200)));
+        assert!(!over_max_path(&cjk));
+        let emoji = PathBuf::from(format!(r"C:\{}", "😀".repeat(129)));
+        assert!(
+            over_max_path(&emoji),
+            "129 emoji are 258 units, past the limit with C:\\"
+        );
+    }
+
     #[test]
     fn inside_compares_like_windows() {
         let inside = |a: &str, b: &str| is_same_or_inside(Path::new(a), Path::new(b));
@@ -694,6 +774,19 @@ mod tests {
         assert!(inside(r"C:\t\a", r"C:\t\a"));
         assert!(!inside(r"C:\t\Folder2\x", r"C:\t\Folder"));
         assert!(!inside(r"C:\t", r"C:\t\Folder"));
+    }
+
+    /// Saved place names and frecency entries are keyed by these: the outputs are pinned.
+    #[test]
+    fn keys_keep_their_form() {
+        let key = |p: &str| compare_key(Path::new(p));
+        assert_eq!(key(r"Z:\"), "z:");
+        assert_eq!(key("C:/Users/Me//"), r"c:\users\me");
+        assert_eq!(key(r"\\NAS\Docs\"), r"\\nas\docs");
+        assert_eq!(key(r"\\?\C:\X"), r"\\?\c:\x");
+        assert_eq!(strip_verbatim_text(r"\\?\C:\X"), r"C:\X");
+        assert_eq!(strip_verbatim_text(r"\\?\UNC\nas\d"), r"\\nas\d");
+        assert_eq!(strip_verbatim_text(r"\\nas\d"), r"\\nas\d");
     }
 
     #[test]

@@ -8,7 +8,6 @@
 //!
 //! Ctrl+T opens the location palette (`palette.rs`): Enter opens a new tab, Shift+Enter opens a split.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,64 +25,45 @@ use rust_i18n::t;
 use crate::a11y::A11yExt as _;
 use crate::bench::Bench;
 use crate::explorer::{Explorer, ExplorerEvent, PaneInfo, Services, StartClock, kind_icon};
-use crate::net_dialog::{NetDialog, NetDialogEvent, NetDialogKind};
+use crate::net_dialog::NetDialogKind;
 use crate::palette::{Candidate, Command, LocationPalette, PaletteEvent, Source, Target};
 use crate::settings::{NewTabAction, SettingsStore, TabLayout};
+use crate::shell::WindowRef;
 use crate::splitter::{DragEnd, Splitter};
 use crate::theme::{self, UiFont as _};
 
-#[path = "workspace_backup.rs"]
 mod backup;
-#[path = "workspace_home.rs"]
+mod dialogs;
 mod home_page;
-#[path = "workspace_menuprefs.rs"]
 pub(crate) mod menuprefs;
-#[path = "workspace_nav.rs"]
 mod nav;
-#[path = "workspace_pages.rs"]
 mod pages;
-#[path = "workspace_pindrop.rs"]
 pub(crate) mod pindrop;
-#[path = "workspace_placename.rs"]
 mod place_rename;
-#[path = "workspace_rail.rs"]
 mod rail;
-#[path = "workspace_recycle.rs"]
 mod recycle_page;
-#[path = "workspace_report.rs"]
 mod report_page;
-#[path = "workspace_saved.rs"]
 mod saved;
-#[path = "workspace_settings.rs"]
+mod session_save;
 mod settings_panel;
-#[path = "workspace_shelf.rs"]
 mod shelf_view;
-#[path = "workspace_shortcuts.rs"]
 mod shortcuts;
-#[path = "workspace_sidebar.rs"]
 mod sidebar;
-#[path = "workspace_sidebar_keys.rs"]
 pub(crate) mod sidebar_keys;
-#[path = "workspace_tabdrag.rs"]
 mod tabdrag;
-#[path = "workspace_tabghost.rs"]
 mod tabghost;
-#[path = "workspace_tabmove.rs"]
 mod tabmove;
-#[path = "workspace_tabstrip.rs"]
 mod tabstrip;
-#[path = "workspace_uninstall.rs"]
+// The uninstaller is Windows-only (`crate::uninstall`).
+#[cfg(windows)]
 mod uninstall_page;
-#[path = "workspace_update.rs"]
 pub(crate) mod update_page;
-#[path = "workspace_welcome.rs"]
 mod welcome;
-#[path = "workspace_whats_new.rs"]
 pub(crate) mod whats_new_page;
 use settings_panel::CloseSettings;
 pub(crate) use settings_panel::{OpenSettings, flyout_switch};
 pub(crate) use sidebar::{
-    leave_drive_everywhere, reload_places_everywhere, reload_remote_everywhere,
+    DraggedPin, leave_drive_everywhere, reload_places_everywhere, reload_remote_everywhere,
 };
 pub(crate) use tabmove::MovedTab;
 
@@ -98,6 +78,11 @@ actions!(
     workspace,
     [
         NewTab,
+        /// Another tab on this tab's folder, next to it (the tab menu's "Duplicate", #632).
+        DuplicateTab,
+        /// A terminal in the current folder, as the menu's "Open in Terminal" with nothing
+        /// selected (#632).
+        OpenTerminal,
         /// Ctrl+N: another Arke window, on the folder of this tab.
         NewWindow,
         OpenPalette,
@@ -117,7 +102,7 @@ actions!(
         OpenWorkspaces,
         /// Collapses the sidebar to a column of icons, or expands it (Ctrl+B, #91).
         ToggleSidebar,
-        /// The setup guide (`workspace_welcome.rs`), again from its first step.
+        /// The setup guide (`workspace/welcome.rs`), again from its first step.
         OpenSetupGuide
     ]
 );
@@ -133,6 +118,16 @@ struct ClosedTab {
     ratio: f32,
     pinned: bool,
     synced: bool,
+    /// The page the tab showed, which it comes back showing (#660).
+    page: Option<ClosedPage>,
+}
+
+/// A page a closed tab was showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosedPage {
+    Home,
+    Settings,
+    Recycle,
 }
 
 /// Minimum width of each side in dual pane.
@@ -142,12 +137,14 @@ fn pane_min() -> gpui::Pixels {
 
 pub(crate) fn bind_keys(cx: &mut App) {
     settings_panel::bind_keys(cx);
+    #[cfg(windows)]
     uninstall_page::bind_keys(cx);
     welcome::bind_keys(cx);
     crate::net_dialog::bind_keys(cx);
     crate::archive_password::bind_keys(cx);
     crate::recycle_bin::bind_keys(cx);
     crate::home::bind_keys(cx);
+    crate::page_filter::bind_keys(cx);
     let ctx = Some("Workspace");
     cx.bind_keys([
         KeyBinding::new("ctrl-t", OpenPalette, ctx),
@@ -415,94 +412,80 @@ enum Startup {
     AroundAsked,
 }
 
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "UI flags are independent (resizing, dragging, shelf open, ...) and don't fit a state machine"
-)]
+/// The window's dividers being dragged. Each drag starts on its divider's press and ends with
+/// the drag; the window shows the resize cursor meanwhile.
+#[derive(Default)]
+pub(crate) struct Dividers {
+    /// Dragging the sidebar edge: the live width is kept in the theme and saved on release.
+    pub(crate) sidebar: bool,
+    /// The line between the sidebar's places and its tabs is dragged: where the pointer took it
+    /// and how tall the places were then (pixels), and how tall they are now.
+    pub(super) places: Option<(gpui::Pixels, gpui::Pixels, gpui::Pixels)>,
+    /// Dragging the divider between the panes.
+    panes: bool,
+}
+
+/// The Ctrl+T palette over the window: the one open (and the window's subscription to it), and
+/// a dismissed one fading out.
+#[derive(Default)]
+pub(crate) struct PaletteOverlay {
+    pub(crate) open: Option<(Entity<LocationPalette>, Subscription)>,
+    /// The dismissed palette fading out (see `motion::Leaving`).
+    closing: Option<crate::motion::Leaving<Entity<LocationPalette>>>,
+}
+
 pub(crate) struct Workspace {
     services: Services,
     tabs: Vec<Tab>,
     pub(crate) active: usize,
     /// Recently closed tabs, newest last (Ctrl+Shift+T).
     closed: Vec<ClosedTab>,
-    /// Sidebar tree: expanded folders and listed children.
-    expanded: HashSet<PathBuf>,
-    /// The folders opened under the favorites list (#424): the same folder under This PC opens on
-    /// its own, and following the current folder never touches these.
-    fav_expanded: HashSet<PathBuf>,
-    /// `tree_cue` is a row under the favorites list, not the same folder under This PC.
-    tree_cue_fav: bool,
-    /// The tree node just expanded or collapsed: its chevron turns and its children fade in.
-    tree_cue: (Option<PathBuf>, crate::motion::Cue),
+    /// The sidebar's folder trees: open folders and listed children (`sidebar.rs` keeps it).
+    tree: sidebar::Tree,
     /// A tab was just split: the new right pane (its view) slides in from the right as it fades in.
     split_cue: (Option<gpui::EntityId>, crate::motion::Cue),
-    tree_children: HashMap<PathBuf, sidebar::TreeChildren>,
-    /// Folders a background check found to have no subfolders (no chevron in the tree).
-    tree_leaf: HashSet<PathBuf>,
     sidebar_menu: Option<sidebar::SidebarMenu>,
     /// The window a settings dropdown's list was drawn in last frame, drawn again after this one.
     dropdown_window: Option<gpui::AnyWindowHandle>,
+    /// The dividers being dragged: the sidebar's edge, the line above its tabs, the one between
+    /// the panes.
+    pub(crate) dividers: Dividers,
     /// A tab that flashes once (its id, and a serial so each flash animates anew): the folder a
     /// middle click asked for is already open there.
-    /// Dragging the sidebar edge: the live width is kept in the theme and saved on release.
-    pub(crate) sidebar_resizing: bool,
-    /// The line between the sidebar's places and its tabs is dragged: where the pointer took it
-    /// and how tall the places were then (pixels), and how tall they are now.
-    pub(super) split_drag: Option<(gpui::Pixels, gpui::Pixels, gpui::Pixels)>,
     tab_flash: Option<(u64, u32)>,
-    pub(crate) palette: Option<(Entity<LocationPalette>, Subscription)>,
-    /// The dismissed palette fading out (see `motion::Leaving`).
-    closing_palette: Option<crate::motion::Leaving<Entity<LocationPalette>>>,
-    /// Network login/connect dialog.
-    net_dialog: Option<NetDialogSlot>,
-    /// An archive's password, asked when extracting it (#346).
-    archive_password: Option<ArchivePasswordSlot>,
-    /// Further archives asking for their password while that dialog is open (several extracted
-    /// at once, #407): asked one after another.
-    archive_password_waiting: Vec<(Entity<Explorer>, crate::archive_password::PasswordAsk)>,
-    /// Saved workspaces panel.
-    workspaces: Option<(Entity<saved::WorkspacesPanel>, Subscription)>,
-    /// The saved workspace this window was opened from or saved as last (#269).
-    saved_shown: Option<saved::ShownWorkspace>,
-    _saved_workspaces: Subscription,
-    /// Open Settings page (holds focus).
-    settings_panel: Option<settings_panel::SettingsPage>,
-    /// Open Recycle Bin page.
-    recycle_page: Option<recycle_page::RecyclePage>,
-    home_pages: Vec<home_page::HomeView>,
-    whats_new: Option<whats_new_page::WhatsNewView>,
-    /// The tab a page tab is being opened from, until the page takes it as its opener.
-    page_opener: Option<gpui::EntityId>,
+    /// Tabs opened in the background from the active tab's content, as a browser's "opener" run:
+    /// the tab they were opened from and the last of them, so the next goes right after it. Cleared
+    /// when another tab is shown.
+    opener_run: Option<(u64, u64)>,
+    /// The Ctrl+T palette, open or fading out.
+    pub(crate) palette: PaletteOverlay,
+    /// The network sign-in dialog and the archive password dialog (`dialogs.rs` keeps them).
+    dialogs: dialogs::Dialogs,
+    /// The Workspaces panel and the saved workspace this window shows (`saved.rs` keeps it).
+    saved: saved::Saved,
+    /// The pages open in this window's tabs: Home, Settings, Recycle Bin, What's new
+    /// (`pages.rs` keeps them).
+    pages: pages::Pages,
     /// What this window does once settings load.
     startup: Startup,
-    /// Dragging the divider between the panes.
-    resizing: bool,
     /// Where the title row above the panes was laid out (the active pane draws it).
     title_layout: crate::explorer::TitleLayout,
     /// Mouse buttons pressed in this window, to end presses whose release went elsewhere.
     held_buttons: crate::press_guard::HeldButtons,
-    /// Tab being dragged; dropping on the right half of the content area splits, like Arc.
-    dragging_tab: Option<usize>,
+    /// A finger pressed and held on a touch screen, working as the mouse (#378).
+    touch_hold: crate::touch_hold::TouchHold,
     /// The dragged tab beside the pointer once it is outside the window.
     tab_ghost: Option<tabghost::TabGhost>,
-    /// Animation and hit testing for tab and favorite tile reordering.
+    /// The tab or favorite being dragged, and the animation and hit testing that reorder them
+    /// (`tabdrag.rs` keeps it).
     tab_drag: tabdrag::TabDrag,
     /// Where the tabs were drawn last, for a tab dropped here from another window.
     tab_layout: Rc<std::cell::RefCell<tabmove::TabLayoutCache>>,
-    /// Dragging a pinned folder; an empty list needs a drop target.
-    dragging_pin: bool,
-    /// Where dragged folders would be added to the sidebar, as of this frame (`pindrop.rs`).
-    pin_shown: Option<crate::settings::PinSlot>,
-    pin_mark: Option<pindrop::Mark>,
-    /// The shelf's items are shown in the sidebar.
-    shelf_open: bool,
-    /// The collapsed sidebar is open over the content (pointer resting on it, or the Shelf
-    /// clicked in it).
-    rail_peek: bool,
-    /// Bumped by every hover change, so a pending open or close that is no longer wanted drops.
-    rail_hover: u64,
-    /// A close is pending (the pointer left the open sidebar).
-    peek_closing: bool,
+    /// Where dragged folders would be added to the sidebar, as of this frame (`pindrop.rs` keeps
+    /// it).
+    pin_target: pindrop::PinTarget,
+    /// The full sidebar open over the collapsed one (`rail.rs` keeps it).
+    peek: rail::Peek,
     sidebar_ui: rail::SidebarUi,
     /// The sidebar has the keyboard (F6, `sidebar_keys`).
     sidebar_focus: gpui::FocusHandle,
@@ -522,175 +505,16 @@ pub(crate) struct Workspace {
     _settings: Subscription,
     /// Back and forward across tabs.
     nav: nav::NavState,
-    /// Last session saved to settings; only saved again when it changes.
-    saved_session: Option<crate::settings::Session>,
-    /// Window position is saved only after moving or resizing settles.
-    _bounds: Subscription,
-    bounds_task: Option<gpui::Task<()>>,
+    /// What this window last saved of its tabs and place (`save_session_if_changed`,
+    /// `remember_bounds`).
+    session: session_save::SessionSave,
     /// Look version this window last rendered ([`theme::look`]).
     look_seen: u32,
     /// How this window's start is timed; handed to the pane its first frame shows.
     start_clock: StartClock,
 }
 
-/// Open archive password dialog, and the pane and archive it extracts.
-struct ArchivePasswordSlot {
-    dialog: Entity<crate::archive_password::ArchivePasswordDialog>,
-    view: Entity<Explorer>,
-    archive: PathBuf,
-    here: bool,
-    _events: Subscription,
-}
-
-/// Open network dialog, plus the tab and path to reopen after a successful login.
-struct NetDialogSlot {
-    dialog: Entity<NetDialog>,
-    after: Option<(Entity<Explorer>, PathBuf)>,
-    _events: Subscription,
-}
-
 impl Workspace {
-    /// Opens Arke's network login/connect dialog.
-    pub(crate) fn open_net_dialog(
-        &mut self,
-        kind: NetDialogKind,
-        after: Option<(Entity<Explorer>, PathBuf)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let shell = Arc::clone(&self.services.shell);
-        let remotes = Arc::clone(&self.services.remotes);
-        let dialog = cx.new(|cx| NetDialog::new(kind, shell, remotes, window, cx));
-        let events = cx.subscribe_in(&dialog, window, Self::on_net_dialog);
-        self.net_dialog = Some(NetDialogSlot {
-            dialog,
-            after,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    /// Asks for the password of the archive `view` is extracting; that pane then extracts with it.
-    fn ask_password(
-        &mut self,
-        view: &Entity<Explorer>,
-        ask: &crate::archive_password::PasswordAsk,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (view, ask) = (view.clone(), ask.clone());
-        if self.archive_password.is_some() {
-            self.archive_password_waiting.push((view, ask));
-            return;
-        }
-        let name = ask.archive.file_name().map_or_else(
-            || ask.archive.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let wrong = ask.wrong;
-        let dialog = cx
-            .new(|cx| crate::archive_password::ArchivePasswordDialog::new(name, wrong, window, cx));
-        let events = cx.subscribe_in(&dialog, window, Self::on_archive_password);
-        self.archive_password = Some(ArchivePasswordSlot {
-            dialog,
-            view,
-            archive: ask.archive,
-            here: ask.here,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    fn on_archive_password(
-        &mut self,
-        _: &Entity<crate::archive_password::ArchivePasswordDialog>,
-        event: &crate::archive_password::ArchivePasswordEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(slot) = self.archive_password.take() else {
-            return;
-        };
-        self.focus_active(window, cx);
-        if let crate::archive_password::ArchivePasswordEvent::Submit(password) = event {
-            let password = password.clone();
-            slot.view.update(cx, |v, cx| {
-                v.extract_archive(slot.archive, slot.here, Some(password), cx);
-            });
-        }
-        if !self.archive_password_waiting.is_empty() {
-            let (view, ask) = self.archive_password_waiting.remove(0);
-            self.ask_password(&view, &ask, window, cx);
-        }
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn archive_password_for_test(
-        &self,
-    ) -> Option<Entity<crate::archive_password::ArchivePasswordDialog>> {
-        self.archive_password
-            .as_ref()
-            .map(|slot| slot.dialog.clone())
-    }
-
-    fn on_net_dialog(
-        &mut self,
-        _: &Entity<NetDialog>,
-        event: &NetDialogEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(slot) = self.net_dialog.take() else {
-            return;
-        };
-        self.focus_active(window, cx);
-        match event {
-            NetDialogEvent::Closed => {}
-            NetDialogEvent::UseSystemDialog => self.system_drive_dialog(true, window, cx),
-            NetDialogEvent::Connected => {
-                // Reload the sidebar drives and reopen the path in the tab that asked to log in.
-                self.reload_all_places(cx);
-                if let Some((view, path)) = slot.after {
-                    view.update(cx, |v, cx| {
-                        v.navigate(path, arke_core::NavKind::New, cx);
-                    });
-                }
-            }
-            NetDialogEvent::RemoteConnected { place, save } => {
-                let url = place.url.clone();
-                if *save {
-                    let place = place.clone();
-                    SettingsStore::global(cx).update(cx, |s, cx| {
-                        s.update(|st| st.save_remote_place(place), cx);
-                    });
-                } else {
-                    // Signed in again: keep the saved location's key file up to date.
-                    SettingsStore::global(cx).update(cx, |s, cx| {
-                        s.update(
-                            |st| {
-                                if let Some(saved) =
-                                    st.remote_places.iter_mut().find(|p| p.url == place.url)
-                                {
-                                    saved.key_file.clone_from(&place.key_file);
-                                }
-                            },
-                            cx,
-                        );
-                    });
-                }
-                // Reopen where sign-in was asked for (that folder, not just the server), or open
-                // the new location in the active tab.
-                let (view, path) = match slot.after {
-                    Some((view, path)) => (view, reopen_path_after_sign_in(path, &place.url)),
-                    None => (self.active_view().clone(), url),
-                };
-                view.update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
-            }
-        }
-        cx.notify();
-    }
-
     /// Rechecks disk space in every tab's sidebar; each tab has its own place list.
     pub(crate) fn refresh_disk_space(&self, cx: &App) {
         for tab in &self.tabs {
@@ -706,11 +530,6 @@ impl Workspace {
                 pane.view.read(cx).reload_places();
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn net_dialog_for_test(&self) -> Option<Entity<NetDialog>> {
-        self.net_dialog.as_ref().map(|slot| slot.dialog.clone())
     }
 }
 
@@ -744,7 +563,7 @@ pub(crate) fn chosen_accent(accent: crate::settings::Accent) -> Option<u32> {
     match accent {
         crate::settings::Accent::Arke => None,
         // Fall back to the default if the system color cannot be read.
-        crate::settings::Accent::Windows => crate::win::system_accent(),
+        crate::settings::Accent::Windows => crate::platform::sys::system_accent(),
         crate::settings::Accent::Color(color) => Some(color),
     }
 }
@@ -766,10 +585,12 @@ pub(crate) fn apply_theme(window: &mut Window, cx: &mut App) {
     theme::set_sidebar_collapsed(look.sidebar_collapsed);
     theme::set_accent(accent);
     theme::set_tint(match look.tint {
-        crate::settings::Tint::None => None,
+        crate::settings::Tint::None | crate::settings::Tint::Paper => None,
         crate::settings::Tint::Accent => Some(accent.unwrap_or(theme::ARKE_ACCENT)),
         crate::settings::Tint::Color(color) => Some(color),
     });
+    // The sidebar and top bar in the file list's color (#576).
+    theme::set_frame_paper(look.tint == crate::settings::Tint::Paper);
     crate::prefs::apply(&look);
     theme::set_font(&look.font);
     theme::set_scale(look.ui_scale);
@@ -781,14 +602,19 @@ pub(crate) fn apply_theme(window: &mut Window, cx: &mut App) {
             f32::from(look.background_opacity.clamp(5, 100)) / 100.,
         )
     }));
-    // Material follows the setting; machines without Mica always get solid.
+    // Material follows the setting; machines without Mica always get solid (Acrylic included).
     theme::set_mica(look.material != crate::settings::Material::Solid);
-    window.set_background_appearance(if !theme::mica() {
-        gpui::WindowBackgroundAppearance::Opaque
-    } else if look.material == crate::settings::Material::MicaAlt {
-        gpui::WindowBackgroundAppearance::MicaAltBackdrop
+    theme::set_acrylic(look.material == crate::settings::Material::Acrylic);
+    window.set_background_appearance(if theme::mica() {
+        match look.material {
+            crate::settings::Material::MicaAlt => gpui::WindowBackgroundAppearance::MicaAltBackdrop,
+            crate::settings::Material::Acrylic => gpui::WindowBackgroundAppearance::AcrylicBackdrop,
+            crate::settings::Material::Mica | crate::settings::Material::Solid => {
+                gpui::WindowBackgroundAppearance::MicaBackdrop
+            }
+        }
     } else {
-        gpui::WindowBackgroundAppearance::MicaBackdrop
+        gpui::WindowBackgroundAppearance::Opaque
     });
     let chosen = match SettingsStore::global(cx).read(cx).settings.theme {
         crate::settings::ThemeMode::Light => Some(false),
@@ -805,7 +631,7 @@ pub(crate) fn apply_theme(window: &mut Window, cx: &mut App) {
     if theme::mica()
         && let Some(hwnd) = Explorer::owner_from(window)
     {
-        crate::win::set_dark_frame(hwnd, dark);
+        crate::platform::sys::set_dark_frame(hwnd, dark);
     }
 }
 
@@ -817,7 +643,7 @@ const fn is_dark(appearance: WindowAppearance) -> bool {
 }
 
 impl Workspace {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one initializer per field of the window's state"
     )]
@@ -856,12 +682,12 @@ impl Workspace {
                 cx.stop_propagation();
                 return;
             }
-            weak.update(cx, |this, cx| {
+            // The window may be closing; then there is no menu to close.
+            let _ = weak.update(cx, |this, cx| {
                 if this.sidebar_menu.take().is_some() {
                     cx.notify();
                 }
-            })
-            .ok();
+            });
         });
         // On window activation, recheck visible network folders once. No polling; watchers cover the rest.
         let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
@@ -869,13 +695,13 @@ impl Workspace {
                 return;
             }
             crate::session::activated(window.window_handle(), cx);
-            crate::motion::sync_app(cx);
+            crate::platform::sys::sync_ui_settings(cx);
             // "Follow Windows" accent: the system color may have just changed.
             this.sync_look(window, cx);
             this.recycle_refresh(cx);
             this.home_refresh(cx);
             // A folder pinned to Quick Access in File Explorer shows up in the favorites (#45).
-            let places = this.active_view().read(cx).places.clone();
+            let places = this.active_view().read(cx).places.to_vec();
             crate::quick_access::refresh(&this.services.shell, places, cx);
             // Another program may have added or deleted files.
             this.refresh_disk_space(cx);
@@ -915,50 +741,30 @@ impl Workspace {
             services,
             tabs: Vec::new(),
             active: 0,
-            expanded: HashSet::new(),
-            fav_expanded: HashSet::new(),
-            tree_cue_fav: false,
-            tree_cue: (None, crate::motion::Cue::default()),
+            tree: sidebar::Tree::default(),
             split_cue: (None, crate::motion::Cue::default()),
-            tree_children: HashMap::new(),
-            tree_leaf: HashSet::new(),
             sidebar_menu: None,
             dropdown_window: None,
             tab_flash: None,
-            palette: None,
-            closing_palette: None,
-            net_dialog: None,
-            archive_password: None,
-            archive_password_waiting: Vec::new(),
-            workspaces: None,
-            saved_shown: None,
-            _saved_workspaces: saved_workspaces,
-            settings_panel: None,
-            recycle_page: None,
-            home_pages: Vec::new(),
-            whats_new: None,
-            page_opener: None,
+            opener_run: None,
+            palette: PaletteOverlay::default(),
+            dialogs: dialogs::Dialogs::default(),
+            saved: saved::Saved::new(saved_workspaces),
+            pages: pages::Pages::default(),
             startup: if start_default {
                 Startup::Default
             } else {
                 Startup::Done
             },
-            sidebar_resizing: false,
-            split_drag: None,
-            resizing: false,
+            dividers: Dividers::default(),
             title_layout: crate::explorer::TitleLayout::default(),
             held_buttons: crate::press_guard::HeldButtons::default(),
-            dragging_tab: None,
+            touch_hold: crate::touch_hold::TouchHold::default(),
             tab_ghost: None,
             tab_drag: tabdrag::TabDrag::default(),
             tab_layout: Rc::default(),
-            dragging_pin: false,
-            pin_shown: None,
-            pin_mark: None,
-            shelf_open: false,
-            rail_peek: false,
-            rail_hover: 0,
-            peek_closing: false,
+            pin_target: pindrop::PinTarget::default(),
+            peek: rail::Peek::default(),
             sidebar_ui: rail::SidebarUi::default(),
             sidebar_focus: cx.focus_handle(),
             _shelf: shelf,
@@ -970,9 +776,7 @@ impl Workspace {
             _menu_keys: menu_keys,
             _settings: settings,
             nav: nav::NavState::default(),
-            saved_session: None,
-            _bounds: bounds,
-            bounds_task: None,
+            session: session_save::SessionSave::new(bounds),
             look_seen: theme::look(),
             start_clock: StartClock::for_window(started_at),
         };
@@ -1092,7 +896,8 @@ impl Workspace {
             .chain(kept)
             .collect();
         if !tabs.is_empty() {
-            self.saved_shown = Some(saved::ShownWorkspace::new(shown.name.clone(), tabs));
+            self.saved
+                .restore_shown(saved::ShownWorkspace::new(shown.name.clone(), tabs));
         }
     }
 
@@ -1137,85 +942,27 @@ impl Workspace {
                 self.active = tab_ix;
                 self.open_home_fresh(false, false, window, cx);
             }
+            // Settings and the Recycle Bin were tabs of their own: they come back as such, in
+            // their place (#598).
+            match saved.page {
+                Some(crate::settings::SessionPage::Settings) => {
+                    self.active = tab_ix;
+                    self.show_settings(window, cx);
+                }
+                Some(crate::settings::SessionPage::Recycle) => {
+                    self.active = tab_ix;
+                    self.show_recycle(true, window, cx);
+                    let view = self.active_view().clone();
+                    if view.update(cx, |e, _| {
+                        e.enter_page(arke_core::NavPage::RecycleBin, true)
+                    }) {
+                        self.note_navigation(view.entity_id(), cx);
+                    }
+                }
+                None => {}
+            }
         }
         ids
-    }
-
-    /// Snapshot of this window's tabs for the last session. Panes without a path are skipped.
-    pub(crate) fn session_snapshot(&self, cx: &App) -> crate::settings::Session {
-        let shown = self.saved_shown.as_ref();
-        let mut tabs: Vec<crate::settings::SessionTab> = Vec::with_capacity(self.tabs.len());
-        let mut shown_tabs = Vec::new();
-        for (ix, tab) in self.tabs.iter().enumerate() {
-            let panes: Vec<PathBuf> = tab
-                .panes
-                .iter()
-                .filter_map(|p| p.view.read(cx).display_path().map(Path::to_path_buf))
-                .collect();
-            if panes.is_empty() {
-                continue;
-            }
-            if shown.is_some_and(|s| s.has(tab.id)) {
-                shown_tabs.push(tabs.len());
-            }
-            tabs.push(crate::settings::SessionTab {
-                active_pane: tab.active_pane.min(panes.len() - 1),
-                ratio: tab.ratio,
-                pinned: tab.pinned,
-                synced: tab.synced && panes.len() > 1,
-                home: self.tab_has_home(ix),
-                panes,
-            });
-        }
-        let workspace =
-            shown
-                .filter(|_| !shown_tabs.is_empty())
-                .map(|s| crate::settings::SessionWorkspace {
-                    name: s.name().to_owned(),
-                    tabs: shown_tabs,
-                });
-        crate::settings::Session {
-            active: self.active.min(tabs.len().saturating_sub(1)),
-            tabs,
-            workspace,
-        }
-    }
-
-    /// Saves this window's tabs in the session whenever they change (open, close, reorder,
-    /// navigate), beside every other open window's (`session.rs`). Skipped until settings are
-    /// loaded and the startup switch is done, so the previous session is not overwritten.
-    fn save_session_if_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.startup != Startup::Done || !SettingsStore::global(cx).read(cx).loaded {
-            return;
-        }
-        let snapshot = self.session_snapshot(cx);
-        if snapshot.tabs.is_empty() || self.saved_session.as_ref() == Some(&snapshot) {
-            return;
-        }
-        // Where the window is, the first time; moving it saves it again (`remember_bounds`).
-        let place = self.saved_session.is_none().then(|| window_place(window));
-        self.saved_session = Some(snapshot.clone());
-        let id = window.window_handle().window_id();
-        // Do not update other entities during paint; defer to the end of this cycle.
-        cx.defer(move |cx| crate::session::save_tabs(id, snapshot, place, cx));
-    }
-
-    /// Writes window position and size to settings 400 ms after it stops changing, so a drag does
-    /// not notify every view on each frame.
-    fn remember_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let place = window_place(window);
-        let id = window.window_handle().window_id();
-        self.bounds_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(400))
-                .await;
-            cx.update(|cx| {
-                SettingsStore::global(cx).update(cx, |s, cx| {
-                    s.update(|st| st.window = Some(place), cx);
-                });
-                crate::session::save_place(id, place, cx);
-            });
-        }));
     }
 
     /// Settings loaded: if no path was given and the start location is the last session, switch once.
@@ -1396,7 +1143,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Pane {
         let services = self.services.clone();
-        let view = cx.new(|cx| Explorer::new(services, path, bench, started_at, window, cx));
+        // The sidebar and Home draw the active tab's places: a new tab starts with the ones
+        // already known, not an empty list that shows for the frames until its own load ends
+        // (#588).
+        let known = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .map(|pane| Arc::clone(&pane.view.read(cx).places));
+        let view = cx.new(|cx| {
+            let mut explorer = Explorer::new(services, path, bench, started_at, window, cx);
+            if let Some(known) = known {
+                explorer.places = known;
+            }
+            explorer
+        });
         let events = cx.subscribe_in(&view, window, Self::on_explorer_event);
         // Tab titles and the sidebar follow the current folder.
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
@@ -1550,17 +1311,17 @@ impl Workspace {
         };
         match event {
             ExplorerEvent::OpenInNewTab { path, activate } => {
-                self.open_folder_tab(path.clone(), tab_ix + 1, *activate, window, cx);
+                self.open_child_tab(tab_ix, path.clone(), *activate, window, cx);
             }
             ExplorerEvent::LockedNav { path, select } => {
-                self.open_folder_tab(path.clone(), tab_ix + 1, true, window, cx);
+                self.open_child_tab(tab_ix, path.clone(), true, window, cx);
                 if !select.is_empty() {
                     self.active_view()
                         .update(cx, |e, cx| e.select_in_folder(path, select.clone(), cx));
                 }
             }
             ExplorerEvent::LockedNewItem { dir, kind } => {
-                self.open_folder_tab(dir.clone(), tab_ix + 1, true, window, cx);
+                self.open_child_tab(tab_ix, dir.clone(), true, window, cx);
                 let (dir, kind) = (dir.clone(), *kind);
                 self.active_view()
                     .update(cx, |e, cx| e.create_on_arrival(kind, dir, cx));
@@ -1577,6 +1338,11 @@ impl Workspace {
                 }
             }
             ExplorerEvent::Activated => self.activate_pane(tab_ix, pane_ix, window, cx),
+            // The question is drawn over the pane that asks: its tab comes forward (#642).
+            ExplorerEvent::ConflictAsked if tab_ix != self.active => {
+                self.activate_pane(tab_ix, pane_ix, window, cx);
+            }
+            ExplorerEvent::ConflictAsked => {}
             ExplorerEvent::NetLogin(path) if arke_core::remote::is_remote(path) => {
                 self.remote_login(path, source, window, cx);
             }
@@ -1598,6 +1364,7 @@ impl Workspace {
                 self.on_history_page(source, event, window, cx);
             }
             ExplorerEvent::OpenHome => self.open_home(false, window, cx),
+            ExplorerEvent::PathFromHome(path) => self.path_from_home(source, path, window, cx),
             ExplorerEvent::Navigated {
                 path,
                 stepped,
@@ -1700,6 +1467,47 @@ impl Workspace {
         self.open_tab(path, at, activate, window, cx);
     }
 
+    /// Opens `path` in a new tab from the content of tab `opener`: it goes right after that tab,
+    /// and later ones opened in the background from it go after the earlier ones, in the order
+    /// they were opened. Anything not opened from a tab's content goes at the end instead.
+    pub(crate) fn open_child_tab(
+        &mut self,
+        opener: usize,
+        path: PathBuf,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(opener_id) = self.tabs.get(opener).map(|t| t.id) else {
+            return;
+        };
+        let at = self.child_slot(opener, opener_id);
+        let before = self.tabs.len();
+        self.open_folder_tab(path, at, activate, window, cx);
+        if self.tabs.len() > before {
+            self.opener_run = if activate {
+                None
+            } else {
+                self.tabs
+                    .get(at.clamp(self.pinned_count(), self.tabs.len() - 1))
+                    .map(|t| (opener_id, t.id))
+            };
+        }
+    }
+
+    /// Where the next tab opened from tab `opener` goes: after the last one of its run.
+    fn child_slot(&self, opener: usize, opener_id: u64) -> usize {
+        if opener == self.active
+            && let Some((run_opener, last)) = self.opener_run
+            && run_opener == opener_id
+            && let Some(last_ix) = self.tabs.iter().position(|t| t.id == last)
+            && last_ix > opener
+        {
+            return last_ix + 1;
+        }
+        opener + 1
+    }
+
     fn flash_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(id) = self.tabs.get(ix).map(|t| t.id) else {
             return;
@@ -1800,7 +1608,7 @@ impl Workspace {
                 }
             }
             Target::RecycleBin => {
-                if let Some(page) = &mut self.recycle_page {
+                if let Some(page) = &mut self.pages.recycle {
                     page.early = Some(mark);
                 }
             }
@@ -1809,13 +1617,14 @@ impl Workspace {
     }
 
     /// The newest mark here ([`Self::mark_early`]) a File Explorer window on `target` would use,
-    /// to compare windows: the newest of all of them wins (`main.rs` `merge_into_early_tab`).
+    /// to compare windows: the newest of all of them wins (`lib.rs` `merge_into_early_tab`).
     pub(crate) fn early_mark(&self, target: &arke_core::takeover::Target, cx: &App) -> Option<u64> {
         use arke_core::takeover::Target;
         match target {
             Target::Folder(path) => self.early_pane(path, cx).map(|(_, _, mark)| mark),
             Target::RecycleBin => self
-                .recycle_page
+                .pages
+                .recycle
                 .as_ref()
                 .filter(|page| self.tab_of(&page.owner).is_some())
                 .and_then(|page| page.early),
@@ -1854,7 +1663,7 @@ impl Workspace {
                 if self.early_mark(target, cx).is_none() {
                     return false;
                 }
-                let Some(page) = self.recycle_page.as_mut() else {
+                let Some(page) = self.pages.recycle.as_mut() else {
                     return false;
                 };
                 page.early = None;
@@ -1919,6 +1728,9 @@ impl Workspace {
 
     pub(crate) fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            if ix != self.active {
+                self.opener_run = None;
+            }
             self.active = ix;
             self.focus_active(window, cx);
             cx.notify();
@@ -1999,10 +1811,16 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
+        let page = match self.tab_page(ix) {
+            Some(crate::settings::SessionPage::Settings) => Some(ClosedPage::Settings),
+            Some(crate::settings::SessionPage::Recycle) => Some(ClosedPage::Recycle),
+            None => self.tab_has_home(ix).then_some(ClosedPage::Home),
+        };
         if self.closed.len() >= CLOSED_TABS_MAX {
             self.closed.remove(0);
         }
         self.closed.push(ClosedTab {
+            page,
             active_pane: tab.active_pane.min(paths.len() - 1),
             ratio: tab.ratio,
             pinned: tab.pinned,
@@ -2022,6 +1840,16 @@ impl Workspace {
         let Some(closed) = self.closed.pop() else {
             return;
         };
+        // Settings and the Recycle Bin exist once: when one is open in another tab, that tab
+        // comes forward instead of a second copy.
+        let existing = match closed.page {
+            Some(ClosedPage::Settings) => self.pages.settings.as_ref().map(|p| p.owner.clone()),
+            Some(ClosedPage::Recycle) => self.pages.recycle.as_ref().map(|p| p.owner.clone()),
+            _ => None,
+        };
+        if self.go_to_page(existing.as_ref(), window, cx) {
+            return;
+        }
         let mut paths = closed.paths.into_iter();
         let Some(first) = paths.next() else {
             return;
@@ -2040,6 +1868,22 @@ impl Workspace {
                 tab.synced = closed.synced;
             }
             self.activate_pane(at, closed.active_pane, window, cx);
+        }
+        // A page tab comes back as that page (#660), in its place.
+        self.active = at;
+        match closed.page {
+            Some(ClosedPage::Home) => self.open_home_fresh(false, false, window, cx),
+            Some(ClosedPage::Settings) => self.show_settings(window, cx),
+            Some(ClosedPage::Recycle) => {
+                self.show_recycle(true, window, cx);
+                let view = self.active_view().clone();
+                if view.update(cx, |e, _| {
+                    e.enter_page(arke_core::NavPage::RecycleBin, true)
+                }) {
+                    self.note_navigation(view.entity_id(), cx);
+                }
+            }
+            None => {}
         }
     }
 
@@ -2162,7 +2006,7 @@ impl Workspace {
     /// Opens a new tab on the current folder without going through Ctrl+T.
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.current_dir(cx);
-        let at = self.active + 1;
+        let at = self.tabs.len();
         self.open_tab(path, at, true, window, cx);
     }
 
@@ -2228,6 +2072,7 @@ impl Workspace {
                 ratio: 0.5,
                 pinned: false,
                 synced: false,
+                page: None,
             });
         }
         let tab = &mut self.tabs[tab_ix];
@@ -2277,8 +2122,7 @@ impl Workspace {
     fn navigate_active(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // A pinned tab keeps what it shows, a page over it included: another folder opens beside it.
         if self.active_pinned_elsewhere(&path, cx) {
-            let at = self.active + 1;
-            self.open_folder_tab(path, at, true, window, cx);
+            self.open_child_tab(self.active, path, true, window, cx);
             return;
         }
         // A page over the tab gives way, even when the folder clicked is the one under it (#98);
@@ -2292,7 +2136,7 @@ impl Workspace {
     /// Keeps the integration API's picture of this window fresh (`api.rs`). Runs every frame; only
     /// what each pane shows is compared, and selections are listed again only when it changed.
     fn publish_api_state(&self, window: &Window, cx: &App) {
-        let hwnd = Explorer::owner_from(window).unwrap_or(0);
+        let hwnd = Explorer::owner_from(window).map_or(0, WindowRef::raw);
         crate::api::publish(
             window.window_handle().window_id().as_u64(),
             hwnd,
@@ -2307,10 +2151,11 @@ impl Workspace {
         crate::api::window_state(0, self.active, &self.api_tabs(cx))
     }
 
-    /// Tests: publishes this window's state as window `id` with HWND `hwnd`.
+    /// Tests: publishes this window's state as window `id` with HWND `hwnd`; whether it was
+    /// built again (see [`crate::api::publish`]).
     #[cfg(test)]
-    pub(crate) fn api_publish_for_test(&self, id: u64, hwnd: isize, cx: &App) {
-        crate::api::publish(id, hwnd, self.active, &self.api_tabs(cx));
+    pub(crate) fn api_publish_for_test(&self, id: u64, hwnd: isize, cx: &App) -> bool {
+        crate::api::publish(id, hwnd, self.active, &self.api_tabs(cx))
     }
 
     /// What the integration API reads from each tab and pane.
@@ -2326,9 +2171,10 @@ impl Workspace {
                     .iter()
                     .map(|pane| PaneInput {
                         explorer: pane.view.read(cx),
+                        // Every frame, every pane: which page, not its translated name.
                         page: self
-                            .page_title(pane.view.entity_id())
-                            .map(|(_, icon)| match icon {
+                            .page_icon(pane.view.entity_id())
+                            .map(|icon| match icon {
                                 Icon::KfHome => Page::Home,
                                 Icon::Trash => Page::RecycleBin,
                                 _ => Page::Other,
@@ -2350,7 +2196,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if new_tab || self.active_pinned_elsewhere(&path, cx) {
-            let at = self.active + 1;
+            let at = self.tabs.len();
             if new_tab {
                 self.open_tab(path.clone(), at, true, window, cx);
             } else {
@@ -2410,6 +2256,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The global hotkey (#293): the active pane's search box, set to "Search this PC", with the
+    /// text it has.
+    pub(crate) fn focus_computer_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_shown_page();
+        let view = self.active_view().clone();
+        view.update(cx, |e, cx| {
+            e.focus_computer_search(&crate::explorer::FocusComputerSearch, window, cx);
+        });
+        cx.notify();
+    }
+
     /// The active tab is pinned and `path` isn't its folder (a pinned tab whose folder failed to
     /// open can go elsewhere in place, see [`Explorer::keeps_folder`]).
     pub(super) fn active_pinned_elsewhere(&self, path: &Path, cx: &App) -> bool {
@@ -2422,9 +2279,17 @@ impl Workspace {
                 .is_none_or(|here| !crate::explorer::same_folder(here, path))
     }
 
-    fn open_in_background(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.active + 1;
-        self.open_folder_tab(path, at, false, window, cx);
+    /// Middle click on a folder in the sidebar: a new tab in the background, in front with Ctrl
+    /// (#591).
+    fn open_middle_clicked(
+        &mut self,
+        path: PathBuf,
+        modifiers: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.tabs.len();
+        self.open_folder_tab(path, at, modifiers.control, window, cx);
     }
 
     /// A click on a folder in the sidebar: opens it here, or with Ctrl in a new tab, in the
@@ -2437,7 +2302,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if modifiers.control {
-            let at = self.active + 1;
+            let at = self.tabs.len();
             self.open_folder_tab(path, at, modifiers.shift, window, cx);
         } else {
             self.navigate_active(path, window, cx);
@@ -2565,7 +2430,7 @@ impl Workspace {
         let tab = &self.tabs[self.active];
         let split = tab.is_split();
         // Split view shows one preview for the tab, at its right end, following the active side.
-        let shared = if split && tab.view().read(cx).preview_pane {
+        let shared = if split && tab.view().read(cx).display.preview_pane {
             let mins = [0, 1].map(|i| tab.panes[i].view.read(cx).bare_list_width());
             crate::explorer::shared_preview(
                 self.last_viewport_width,
@@ -2612,7 +2477,7 @@ impl Workspace {
 
     /// Saves the sidebar width the drag ended on (if one was under way).
     pub(crate) fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.sidebar_resizing) {
+        if !std::mem::take(&mut self.dividers.sidebar) {
             log::debug!(target: "arke::splitter", "sidebar-edge: no drag under way");
             return;
         }
@@ -2626,7 +2491,7 @@ impl Workspace {
     /// tall as they were drawn: a drag past what the tabs leave stops where they stopped. A press
     /// that didn't move saves nothing.
     pub(crate) fn finish_split_drag(&mut self, cx: &mut Context<Self>) {
-        let Some((_, from, to)) = self.split_drag.take() else {
+        let Some((_, from, to)) = self.dividers.places.take() else {
             return;
         };
         if from == to {
@@ -2661,9 +2526,9 @@ impl Workspace {
         let line = div().h_full().w(px(2.)).mx_auto();
         Some(
             Splitter::new("sidebar-edge", gpui::CursorStyle::ResizeColumn)
-                .dragging(self.sidebar_resizing)
+                .dragging(self.dividers.sidebar)
                 .on_start(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.sidebar_resizing = true;
+                    this.dividers.sidebar = true;
                     log::debug!(target: "arke::splitter", "sidebar-edge: dragging");
                     cx.notify();
                 }))
@@ -2714,7 +2579,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &self.palette {
+        match &self.palette.open {
             Some((palette, _)) => palette.update(cx, LocationPalette::enter_commands),
             None => self.show_palette(true, window, cx),
         }
@@ -2737,7 +2602,7 @@ impl Workspace {
     }
 
     fn show_palette(&mut self, commands: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
+        if self.palette.open.is_some() {
             return;
         }
         let current = self.current_dir(cx);
@@ -2776,7 +2641,7 @@ impl Workspace {
                 Source::Recent,
             );
         }
-        for place in &self.active_view().read(cx).places {
+        for place in self.active_view().read(cx).places.iter() {
             push(
                 place.path.display().to_string(),
                 Some(sidebar::place_icon(place.kind)),
@@ -2784,7 +2649,7 @@ impl Workspace {
                 Source::Place,
             );
         }
-        // Saved workspaces last: they show once their name is typed (workspace_saved.rs).
+        // Saved workspaces last: they show once their name is typed (workspace/saved.rs).
         let saved: Vec<String> = crate::saved_workspaces::WorkspaceStore::global(cx)
             .read(cx)
             .workspaces()
@@ -2819,21 +2684,21 @@ impl Workspace {
             palette
         });
         let subscription = cx.subscribe_in(&palette, window, Self::on_palette_event);
-        self.palette = Some((palette, subscription));
+        self.palette.open = Some((palette, subscription));
         cx.notify();
     }
 
     /// Close the palette at once (a choice was made).
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
+        self.palette.open = None;
         self.focus_active(window, cx);
         cx.notify();
     }
 
     /// Dismissed (Escape, clicking outside): the palette fades out.
     fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((palette, _)) = self.palette.take() {
-            crate::motion::Leaving::start(self, palette, |this| &mut this.closing_palette, cx);
+        if let Some((palette, _)) = self.palette.open.take() {
+            crate::motion::Leaving::start(self, palette, |this| &mut this.palette.closing, cx);
         }
         self.close_palette(window, cx);
     }
@@ -2886,7 +2751,7 @@ impl Workspace {
                 self.split(tab_ix, path, window, cx);
             }
         } else {
-            let at = self.active + 1;
+            let at = self.tabs.len();
             if crate::explorer::same_folder(&path, &self.current_dir(cx)) {
                 // "New tab here" asks for a second tab on this folder.
                 self.open_tab(path, at, true, window, cx);
@@ -2945,9 +2810,9 @@ impl Workspace {
             .bg(theme::line_strong());
         let handle = Splitter::new("pane-gutter", gpui::CursorStyle::ResizeColumn)
             .round(true)
-            .dragging(self.resizing)
+            .dragging(self.dividers.panes)
             .on_start(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.resizing = true;
+                this.dividers.panes = true;
                 cx.notify();
             }))
             // Double click resets to 50/50.
@@ -2959,7 +2824,7 @@ impl Workspace {
                 this.drag_pane_gutter(e.position.x, window, cx);
             }))
             .on_end(cx.listener(|this, _: &DragEnd, _, cx| {
-                if std::mem::take(&mut this.resizing) {
+                if std::mem::take(&mut this.dividers.panes) {
                     cx.notify();
                 }
             }))
@@ -3023,7 +2888,7 @@ impl Workspace {
 impl Workspace {
     /// While dragging a tab over the content area, the right half is a drop zone for split view (Arc's split gesture).
     fn render_split_drop_zone(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let from = self.dragging_tab?;
+        let from = self.tab_drag.tab?;
         let into = self.active;
         if from == into
             || self.tabs.get(from).is_none_or(Tab::is_split)
@@ -3057,7 +2922,7 @@ impl Workspace {
                 .drag_over::<DraggedTab>(|s, _, _, _| s.border_color(theme::signal()))
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                     // The tab may already have moved during the drag; use its current index.
-                    let from = this.dragging_tab.take().unwrap_or(dragged.ix);
+                    let from = this.tab_drag.tab.take().unwrap_or(dragged.ix);
                     this.merge_tabs(from, into, window, cx);
                 }))
                 .into_any_element(),
@@ -3085,8 +2950,11 @@ impl Workspace {
                     let shell = Arc::clone(&shell);
                     let moved = Arc::clone(&shell);
                     window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, window, cx| {
+                        // A finger's drag stays in Arke: Windows' drag loop reads the mouse
+                        // button, which a finger doesn't hold, and would drop at once (#378).
                         if phase != gpui::DispatchPhase::Bubble
                             || e.pressed_button != Some(MouseButton::Left)
+                            || cx.has_global::<crate::touch_hold::TouchPress>()
                         {
                             return;
                         }
@@ -3115,12 +2983,45 @@ impl Workspace {
                             && lost
                             && e.button == MouseButton::Left
                             && cx.has_global::<crate::explorer::PendingDragOut>()
+                            && !cx.has_global::<crate::touch_hold::TouchPress>()
                         {
                             log::info!(
                                 "press lost mid-drag: the files go to Windows drag and drop"
                             );
                             hand_drag_to_windows(&shell, window, cx, true);
                         }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+
+    /// While a drag runs, any release ends it whatever the drop did, and clears what the drag's
+    /// card and the sidebar's marks were showing. A target that turns the drop down (a folder
+    /// dropped on itself) still has GPUI take the drag, but without a redraw: the card stayed on
+    /// screen (#578). Once the release has been handled, the window is drawn again.
+    fn render_drag_end_watch(cx: &App) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            return None;
+        }
+        Some(
+            gpui::canvas(
+                |_, _, _| (),
+                |_, (), window, _| {
+                    window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        window.defer(cx, |window, cx| {
+                            if !cx.has_active_drag() {
+                                crate::explorer::clear_drop_hover(cx);
+                                pindrop::clear(cx);
+                                window.refresh();
+                            }
+                        });
                     });
                 },
             )
@@ -3181,21 +3082,6 @@ fn hand_drag_to_windows(
     .detach();
 }
 
-/// Where `window` is, in logical pixels; when maximized, the size it restores to.
-fn window_place(window: &Window) -> crate::settings::WindowPlace {
-    let (bounds, maximized) = match window.window_bounds() {
-        gpui::WindowBounds::Windowed(b) => (b, false),
-        gpui::WindowBounds::Maximized(b) | gpui::WindowBounds::Fullscreen(b) => (b, true),
-    };
-    crate::settings::WindowPlace {
-        x: f32::from(bounds.origin.x),
-        y: f32::from(bounds.origin.y),
-        width: f32::from(bounds.size.width),
-        height: f32::from(bounds.size.height),
-        maximized,
-    }
-}
-
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from)
 }
@@ -3206,14 +3092,17 @@ impl Workspace {
         if crate::spring::needs_settle(cx) {
             cx.defer(crate::spring::settle);
         }
+        if crate::explorer::list_drag_ended(cx) {
+            cx.defer(crate::explorer::end_list_drag);
+        }
         if !cx.has_active_drag() {
             // A favorite drag that ended with no drop (Esc, or the window losing the mouse): the
             // favorites go back the way they were.
-            if self.dragging_pin {
+            if self.tab_drag.pin_dragging {
                 self.restore_pins(cx);
             }
-            self.dragging_pin = false;
-            self.dragging_tab = None;
+            self.tab_drag.pin_dragging = false;
+            self.tab_drag.tab = None;
             self.close_tab_ghost(cx);
             self.tab_drag.end_tile();
             self.tab_drag.end_spring();
@@ -3223,7 +3112,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the window's element tree reads top to bottom"
     )]
@@ -3247,8 +3136,7 @@ impl Render for Workspace {
         self.after_drag(cx);
         self.tab_drag.frame();
         self.tab_layout.borrow_mut().clear();
-        self.pin_shown = pindrop::current(window, cx);
-        self.pin_mark = pindrop::current_mark(window, cx);
+        self.pin_target.update(window, cx);
         self.sync_locks(cx);
         self.sync_panes(cx);
         self.settings_follow_navigation(cx);
@@ -3323,12 +3211,20 @@ impl Render for Workspace {
             .text_size(theme::fs_14())
             // First, so it hears every mouse event before the elements do.
             .child(self.held_buttons.watch())
+            .child(self.touch_hold.watch())
             .when(
-                self.resizing || self.sidebar_resizing,
+                self.dividers.panes || self.dividers.sidebar,
                 gpui::Styled::cursor_col_resize,
             )
-            .when(self.split_drag.is_some(), gpui::Styled::cursor_row_resize)
+            .when(self.dividers.places.is_some(), gpui::Styled::cursor_row_resize)
             .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(|this, _: &DuplicateTab, window, cx| {
+                this.duplicate_tab(this.active, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
+                let view = this.active_view().clone();
+                view.update(cx, |e, _| e.open_terminal(&[]));
+            }))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::focus_next_region))
@@ -3366,9 +3262,19 @@ impl Render for Workspace {
                 this.page_key(window, cx, |e, window, cx| e.focus_search(a, window, cx));
             }))
             .on_action(cx.listener(|this, a: &crate::explorer::FocusFilter, window, cx| {
-                this.page_key(window, cx, |e, window, cx| e.focus_filter(a, window, cx));
+                // A page with a search box of its own (the Recycle Bin, Home) keeps the key
+                // (#559); otherwise the page steps aside for the folder under it (#77).
+                if !this.focus_page_search(window, cx) {
+                    this.page_key(window, cx, |e, window, cx| e.focus_filter(a, window, cx));
+                }
             }))
             .on_action(cx.listener(|this, a: &crate::explorer::FocusPathBar, window, cx| {
+                // Home has the path bar too (#479): the key edits it there, and Home stays.
+                if let Some(home) = this.home_focus(cx) {
+                    let view = this.active_view().clone();
+                    view.update(cx, |e, cx| e.edit_path_on_home(home, window, cx));
+                    return;
+                }
                 this.page_key(window, cx, |e, window, cx| e.focus_path_bar(a, window, cx));
             }))
             .on_action(cx.listener(|this, a: &crate::explorer::GoUp, window, cx| {
@@ -3458,18 +3364,15 @@ impl Render for Workspace {
                 }))
             })
             .children(self.render_drag_out_watch(cx))
+            .children(Self::render_drag_end_watch(cx))
             .children(self.render_tab_drop_watch(cx))
             .children(sidebar_menu)
             .children(welcome::welcome_card(window, cx))
             .children(update_page::update_notice(cx))
-            .children(self.net_dialog.as_ref().map(|slot| slot.dialog.clone()))
-            .children(
-                self.archive_password
-                    .as_ref()
-                    .map(|slot| slot.dialog.clone()),
-            )
-            .children(self.workspaces.as_ref().map(|(panel, _)| panel.clone()))
-            .children(self.palette.as_ref().map(|(palette, _)| {
+            .children(self.dialogs.net())
+            .children(self.dialogs.archive_password())
+            .children(self.saved.panel())
+            .children(self.palette.open.as_ref().map(|(palette, _)| {
                 // Ctrl+T: clicking the backdrop closes it.
                 let veil = div()
                     .id("palette-veil")
@@ -3500,9 +3403,9 @@ impl Render for Workspace {
             }))
             // Dismissed: the veil and panel fade out together, inert.
             .children(
-                self.closing_palette
+                self.palette.closing
                     .as_ref()
-                    .filter(|_| self.palette.is_none())
+                    .filter(|_| self.palette.open.is_none())
                     .map(|ghost| {
                         gpui::AnimationExt::with_animation(
                             div()
@@ -3553,8 +3456,10 @@ impl Workspace {
     /// column; no name, since the taskbar and Alt+Tab already show it.
     fn render_brand_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::assets::Icon;
-        use crate::explorer::{GoBack, GoForward, Refresh, ghost_button};
+        use crate::explorer::{GoBack, GoForward, Refresh, ghost_button, ghost_button_signal};
         let (can_back, can_forward, can_refresh) = self.active_view().read(cx).nav_state();
+        // With animations off, a refresh that just landed tints the button instead (#612).
+        let refreshed = self.active_view().read(cx).refresh_tinted();
         let view = self.active_view().clone();
         let nav = move |run: fn(&mut Explorer, &mut Window, &mut Context<Explorer>)| {
             let view = view.clone();
@@ -3622,9 +3527,10 @@ impl Workspace {
                         nav(|e, w, cx| e.go_forward(&GoForward, w, cx)),
                     )),
             )
-            .child(ghost_button(
+            .child(ghost_button_signal(
                 "refresh",
                 Icon::Refresh,
+                refreshed,
                 can_refresh,
                 t!("nav.refresh"),
                 nav(|e, w, cx| e.refresh(&Refresh, w, cx)),
@@ -3644,6 +3550,9 @@ impl Workspace {
     }
 
     fn render_tab_strip(&self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The active tab's highlight travels to the new one when it changes (#605).
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        self.sidebar_ui.tabs_glide.target(active.as_ref());
         let tabs: Vec<AnyElement> = (0..self.tabs.len())
             .map(|ix| {
                 // Pinned tabs are narrow and don't shrink, like a browser's.
@@ -3695,6 +3604,8 @@ impl Workspace {
             .when(edges.overflow, |d| {
                 d.child(Self::strip_scroll_button(false, edges.back, cx))
             })
+            // Under the tabs: where the active tab's highlight travels.
+            .child(self.sidebar_ui.tabs_glide.layer(scroll.clone()))
             // Too many tabs to fit: they scroll sideways (the wheel scrolls them too) instead of
             // the last ones being cut off.
             .child(

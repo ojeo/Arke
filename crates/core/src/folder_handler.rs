@@ -39,8 +39,8 @@ pub const REG_SZ: u32 = 1;
 const WIN_E_CLSID: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 /// Arke's own folder-open COM class: the folder verbs' `DelegateExecute` when it works (#340).
 /// The shell then calls the running Arke over COM, or COM starts `arke.exe -Embedding`, instead of
-/// the caller starting `arke.exe "%1"` itself, which some programs can't (WPS Office blocks every
-/// program it would start).
+/// the caller starting `arke.exe "%1"` itself, which some programs can't (they block every
+/// program they would start).
 pub const ARKE_CLSID: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
 /// Verbs of the `Folder` class that open a folder.
 const FOLDER_VERBS: [&str; 2] = ["open", "explore"];
@@ -112,25 +112,14 @@ impl RegValue {
 /// Raw data as a hex string in the JSON backup.
 mod hex {
     use serde::{Deserialize, Deserializer, Serializer};
-    use std::fmt::Write as _;
 
     pub(super) fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        let mut text = String::with_capacity(data.len() * 2);
-        for b in data {
-            let _ = write!(text, "{b:02x}");
-        }
-        s.serialize_str(&text)
+        s.serialize_str(&crate::format::hex(data))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(d)?;
-        if !text.len().is_multiple_of(2) || !text.is_ascii() {
-            return Err(serde::de::Error::custom("bad hex"));
-        }
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(serde::de::Error::custom))
-            .collect()
+        crate::format::from_hex(&text).ok_or_else(|| serde::de::Error::custom("bad hex"))
     }
 }
 

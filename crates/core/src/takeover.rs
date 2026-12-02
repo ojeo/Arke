@@ -1,8 +1,9 @@
 //! "Open folders in Arke": which File Explorer windows Arke takes over, and the bookkeeping for the
 //! ones it must leave alone.
 //!
-//! The shell side (watching new Explorer windows, reading where they are, closing them) lives in the
-//! app's `win_takeover.rs`; this module only decides from strings, so it can be tested anywhere:
+//! The shell side (watching new Explorer windows, reading where they are, closing them) lives in
+//! arke-platform's `windows/takeover.rs`; this module only decides from strings, so it can be
+//! tested anywhere:
 //! from the folder a window shows ([`classify`]) and, before any window exists, from the command
 //! line of File Explorer's launcher ([`parse_explorer_args`], [`launch_target`]), with the same
 //! answers.
@@ -113,8 +114,16 @@ pub fn route_argument(arg: &str) -> Route {
             filesystem: true,
             stream: false,
         };
-        return classify(parsing, attrs)
-            .map_or_else(|| Route::Explorer(parsing.to_owned()), Route::Arke);
+        // Git Bash and friends pass `E:/notes`; the rest of Arke (and Explorer) want backslashes.
+        // UNC paths are left alone.
+        let drive = !parsing.starts_with(r"\\");
+        let parsing = if drive && parsing.contains('/') {
+            std::borrow::Cow::Owned(parsing.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(parsing)
+        };
+        return classify(&parsing, attrs)
+            .map_or_else(|| Route::Explorer(parsing.to_string()), Route::Arke);
     }
     // `search-ms:...`, `ftp://...`, `ms-settings:`: a scheme, not a relative path.
     let scheme = parsing.split_once(':').is_some_and(|(s, _)| {
@@ -796,6 +805,25 @@ mod tests {
     }
 
     #[test]
+    fn forward_slash_drive_paths_are_routed_as_backslash_paths() {
+        let folder = |p: &str| Route::Arke(Target::Folder(PathBuf::from(p)));
+        assert_eq!(route_argument("E:/notes"), folder(r"E:\notes"));
+        assert_eq!(route_argument("E:/a/b c/"), folder(r"E:\a\b c\"));
+        assert_eq!(route_argument(r"E:\a/b"), folder(r"E:\a\b"));
+        assert_eq!(route_argument("E:/"), folder(r"E:\"));
+        // UNC paths keep their shape.
+        assert_eq!(
+            route_argument(r"\server\share\x"),
+            folder(r"\server\share\x")
+        );
+        // Explorer is never handed a forward-slash path.
+        let Route::Explorer(target) = route_argument("E:/a.zip/inner") else {
+            panic!("a path inside an archive goes to Explorer");
+        };
+        assert_eq!(target, r"E:\a.zip\inner");
+    }
+
+    #[test]
     fn what_goes_to_explorer_is_never_taken_back_by_the_watcher() {
         // The Explorer window for these shows the same location; classify (the watcher's rule)
         // leaves it alone.
@@ -898,7 +926,7 @@ mod tests {
         ));
     }
 
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         reason = "compared with what the parser gives, an Option"
     )]

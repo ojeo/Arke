@@ -148,6 +148,44 @@ pub fn decode_photo(bytes: &[u8], max_side: u32) -> Result<Photo, DecodeError> {
     })
 }
 
+/// How much of the start of an Illustrator file is searched for its XMP thumbnail: Illustrator
+/// writes the metadata among the first objects, and most files are smaller than this anyway.
+pub const DESIGN_HEAD: u64 = 8 * 1024 * 1024;
+
+/// The thumbnail a design file carries (#365), fitted within `max_side`: Photoshop's from its
+/// image resources (a few small reads at the start, whatever the file's size), Illustrator's from
+/// the XMP in the first [`DESIGN_HEAD`] bytes. `None` when it carries none or it doesn't decode.
+/// Background thread.
+pub fn design_thumbnail(
+    fs: &dyn crate::Fs,
+    path: &std::path::Path,
+    design: crate::filetype::DesignFile,
+    max_side: u32,
+) -> Option<Thumbnail> {
+    let embedded = match design {
+        crate::filetype::DesignFile::Photoshop => {
+            let mut reader = fs.open(path).ok()?;
+            crate::design::psd_thumbnail(&mut reader)?
+        }
+        crate::filetype::DesignFile::Illustrator => {
+            crate::design::xmp_thumbnail(&fs.read_head(path, DESIGN_HEAD).ok()?)?
+        }
+    };
+    embedded_thumbnail(&embedded, max_side)
+}
+
+/// An embedded JPEG decoded and fitted within `max_side`, red and blue put back where they were
+/// swapped.
+fn embedded_thumbnail(embedded: &crate::design::Embedded, max_side: u32) -> Option<Thumbnail> {
+    let mut thumb = decode_thumbnail(&embedded.jpeg, max_side).ok()?;
+    if embedded.bgr {
+        for p in thumb.rgba.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+    }
+    Some(thumb)
+}
+
 /// `image` shrunk to fit in `max_side` × `max_side`; never enlarged.
 fn fit(image: DynamicImage, max_side: u32) -> DynamicImage {
     // thumbnail() uses a faster downscaler than resize(), better for many thumbnails.
@@ -365,7 +403,7 @@ mod tests {
             .encode_image(&DynamicImage::ImageRgba8(img).to_rgb8())
             .unwrap();
         // Insert APP1 (Exif) after SOI: orientation 6 = rotate 90 clockwise, plus camera info.
-        let mut exif = crate::exif::tests::sample();
+        let mut exif = crate::exif::fixtures::sample();
         let tiff = exif.split_off(6);
         let mut tiff = with_orientation(&tiff, 6);
         let mut app1 = b"Exif\0\0".to_vec();
@@ -431,6 +469,37 @@ mod tests {
         out
     }
 
+    /// A design file's embedded JPEG decodes like any thumbnail; Photoshop 4's has red and blue
+    /// the other way round, and is put right.
+    #[test]
+    fn embedded_pictures_decode_and_bgr_ones_are_put_right() {
+        let red = image::RgbImage::from_pixel(160, 90, image::Rgb([230, 20, 20]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&red)
+            .unwrap();
+        let rgb = crate::design::Embedded {
+            jpeg: jpeg.clone(),
+            bgr: false,
+        };
+        let t = embedded_thumbnail(&rgb, 96).unwrap();
+        assert_eq!((t.width, t.height), (96, 54));
+        assert!(t.rgba[0] > 200 && t.rgba[2] < 60, "red: {:?}", &t.rgba[..4]);
+        let bgr = crate::design::Embedded { jpeg, bgr: true };
+        let t = embedded_thumbnail(&bgr, 256).unwrap();
+        assert_eq!((t.width, t.height), (160, 90), "never enlarged");
+        assert!(
+            t.rgba[2] > 200 && t.rgba[0] < 60,
+            "swapped: {:?}",
+            &t.rgba[..4]
+        );
+        let broken = crate::design::Embedded {
+            jpeg: vec![0xFF, 0xD8, 0xFF],
+            bgr: false,
+        };
+        assert!(embedded_thumbnail(&broken, 96).is_none());
+    }
+
     #[test]
     fn source_size_covers_the_physical_size() {
         assert_eq!(source_size(48., 1.), 96, "never below the smallest step");
@@ -469,7 +538,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     #[ignore = "benchmark: decodes a folder of photos of your own"]
-    #[allow(
+    #[expect(
         clippy::print_stderr,
         reason = "a benchmark run by hand prints its numbers"
     )]
@@ -521,8 +590,10 @@ mod tests {
             cb,
             ..Default::default()
         };
-        // SAFETY: a pseudo handle that needs no closing; `counters` has the size given.
-        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) }.unwrap();
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is this process's pseudo handle; `counters` has the size given.
+        unsafe { GetProcessMemoryInfo(process, &raw mut counters, cb) }.unwrap();
         (
             counters.PeakPagefileUsage as u64,
             counters.PagefileUsage as u64,

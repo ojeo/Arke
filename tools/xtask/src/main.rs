@@ -3,7 +3,7 @@
 //! ```text
 //! cargo xtask change <patch|minor|major> <text> --zh-TW <text> --zh-CN <text>
 //!                                                 record a change (.changeset/*.md, knope format,
-//!                                                 with the translations; see notes.rs)
+//!                                                 with the translations; see crates/notes)
 //! cargo xtask status                              next version and pending changes
 //! cargo xtask version                             bump version from changesets, write the three
 //!                                                 changelogs (CHANGELOG.md, .zh-TW.md, .zh-CN.md)
@@ -11,10 +11,12 @@
 //!                                                 print the version a build would get
 //! cargo xtask i18n <status|missing|merge> ...     translation helper for the locale files (i18n.rs)
 //! cargo xtask licenses                            regenerate THIRD_PARTY_LICENSES.md (cargo-about)
-//! cargo xtask build <stable|rc|nightly> [--number N] [--arch x64|arm64]
+//! cargo xtask build <stable|rc|nightly> [--number N] [--arch x64|arm64] [--fast]
 //!                                                 package the exes into dist/ (exe, installer,
 //!                                                 each with a .sha256, notes,
-//!                                                 THIRD_PARTY_LICENSES.md)
+//!                                                 THIRD_PARTY_LICENSES.md); --fast builds the
+//!                                                 `release-fast` profile into dist-fast/, for
+//!                                                 trying a build on a device, never published
 //! cargo xtask publish <stable|rc|nightly> [--number N] [--arch x64|arm64] [--prebuilt]
 //!                                                 build (or with --prebuilt take what is in dist/),
 //!                                                 then upload to GitHub Releases (repo from
@@ -23,6 +25,10 @@
 //!                                                 MINISIGN_SECRET_KEY (.minisig)
 //! cargo xtask sign-check                          check that MINISIGN_SECRET_KEY is the key whose
 //!                                                 public half Arke has, without releasing
+//! cargo xtask gpui-patches <export|apply|check> ...
+//!                                                 keep the GPUI changes in third_party as patch
+//!                                                 files against the crates.io packages
+//!                                                 (gpui_patches.rs)
 //! ```
 //!
 //! Both architectures are built unless `--arch` picks one: `arke-<version>.exe` (x64) and
@@ -35,7 +41,7 @@
 //! plus `-rc.N`; nightly is that version plus `-nightly.YYYYMMDD`. So 0.2.0-nightly < 0.2.0-rc.1
 //! < 0.2.0, which is how the update check compares them.
 
-#![allow(
+#![expect(
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "command-line tool: prints its output"
@@ -50,12 +56,9 @@ use sha2::{Digest, Sha256};
 
 use notes::{Bump, ChangeText, LANGS};
 
+mod gpui_patches;
 mod i18n;
-#[allow(
-    dead_code,
-    reason = "the reading half is for Arke's What's new page (whats_new.rs)"
-)]
-mod notes;
+use arke_notes as notes;
 
 fn root() -> PathBuf {
     // tools/xtask -> workspace root
@@ -695,9 +698,22 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
     println!("building Arke {version} ({channel})...");
     let arches = arches(args)?;
     let target_dir = root().join("target").join("dist");
+    // `--fast`: thin LTO and 16 codegen units (`release-fast` in Cargo.toml), many minutes less
+    // than the fat-LTO release. Its exes go to dist-fast/, so `publish --prebuilt` never finds
+    // them; release builds, size budgets and performance numbers stay on `release`.
+    let fast = args.iter().any(|a| a == "--fast");
+    let profile = if fast { "release-fast" } else { "release" };
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(&cargo);
-    command.args(["build", "--release", "-p", "arke-app", "--bin", "arke"]);
+    command.args([
+        "build",
+        "--profile",
+        profile,
+        "-p",
+        "arke-app",
+        "--bin",
+        "arke",
+    ]);
     for arch in &arches {
         command.args(["--target", arch.target]);
     }
@@ -711,16 +727,13 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         .status()
         .with_context(|| format!("running {cargo} build"))?;
     ensure!(status.success(), "build failed");
-    let dist = root().join("dist");
+    let dist = root().join(if fast { "dist-fast" } else { "dist" });
     std::fs::create_dir_all(&dist).with_context(|| format!("creating {}", dist.display()))?;
     let mut packaged = Vec::new();
     for arch in arches {
         let file_name = exe_name(&version, arch);
         let exe = dist.join(&file_name);
-        let built = target_dir
-            .join(arch.target)
-            .join("release")
-            .join("arke.exe");
+        let built = target_dir.join(arch.target).join(profile).join("arke.exe");
         std::fs::copy(&built, &exe)
             .with_context(|| format!("copying {} to {}", built.display(), exe.display()))?;
         let (hash, len) = write_sha256(&exe)?;
@@ -804,6 +817,10 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         .ok()
         .context("GITHUB_TOKEN must be set (with write access to that repo)")?;
     let channel = args.first().cloned().unwrap_or_default();
+    ensure!(
+        !args.iter().any(|a| a == "--fast"),
+        "--fast builds are for trying on a device; publish builds the release profile"
+    );
     // Before creating the release: nothing goes out unsigned.
     let key = signing_key()?;
     let (version, packaged) = if args.iter().any(|a| a == "--prebuilt") {
@@ -918,8 +935,9 @@ fn main() -> ExitCode {
         Some("build") => cmd_build(rest).map(|_| ()),
         Some("publish") => cmd_publish(rest),
         Some("sign-check") => cmd_sign_check(),
+        Some("gpui-patches") => gpui_patches::run(&root(), rest),
         _ => Err(anyhow!(
-            "usage: cargo xtask <change|status|version|release-version|i18n|licenses|build|publish|sign-check> ..."
+            "usage: cargo xtask <change|status|version|release-version|i18n|licenses|build|publish|sign-check|gpui-patches> ..."
         )),
     };
     match result {
@@ -932,7 +950,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "a failing test should stop right there")]
+#[expect(clippy::unwrap_used, reason = "a failing test should stop right there")]
 mod tests {
     use super::*;
 

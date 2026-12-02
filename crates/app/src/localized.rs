@@ -1,9 +1,11 @@
-//! Folders' localized names (#370): what File Explorer shows for a folder whose `desktop.ini`
-//! names it, such as the user folder's Desktop, Documents and Downloads in a language other than
-//! English (`LocalizedResourceName=@%SystemRoot%\system32\shell32.dll,-21769`). Windows reads
-//! `desktop.ini` only for folders with the read-only or system attribute, and so does Arke.
+//! Folders' localized names (#370) and custom icons (#274): what File Explorer shows for a folder
+//! whose `desktop.ini` names it, such as the user folder's Desktop, Documents and Downloads in a
+//! language other than English (`LocalizedResourceName=@%SystemRoot%\system32\shell32.dll,-21769`),
+//! or gives it an icon (`IconResource=cover.ico,0`). Windows reads `desktop.ini` only for folders
+//! with the read-only or system attribute, and so does Arke. Icons are only read: Arke never
+//! writes a `desktop.ini` for one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Windows `FILE_ATTRIBUTE_READONLY` and `FILE_ATTRIBUTE_SYSTEM`: a folder with either may have a
 /// `desktop.ini` Windows reads.
@@ -25,6 +27,93 @@ pub(crate) fn read(fs: &dyn arke_core::Fs, dir: &Path) -> Option<String> {
     let name = resolve(&value);
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A folder's custom icon as its `desktop.ini` names it: the file as written (relative to the
+/// folder, environment variables unexpanded) and the index in it (negative: a resource id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IconSpec {
+    pub(crate) file: String,
+    pub(crate) index: i32,
+}
+
+/// The custom icon the `desktop.ini` of the folder `dir` names; `None` without one. Reads the
+/// disk: background thread.
+pub(crate) fn read_icon(fs: &dyn arke_core::Fs, dir: &Path) -> Option<IconSpec> {
+    let bytes = fs.read(&dir.join("desktop.ini"), MAX_INI).ok()?;
+    icon_in(&decode(&bytes, ANSI).0)
+}
+
+/// The icon file of `spec_file` for the folder `dir`: environment variables expanded by `expand`
+/// (`%SystemRoot%`), and a relative name taken from the folder, as Windows does.
+pub(crate) fn icon_file(dir: &Path, spec_file: &str, expand: impl Fn(&str) -> String) -> PathBuf {
+    let expanded = expand(spec_file);
+    let file = Path::new(expanded.trim());
+    if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        dir.join(file)
+    }
+}
+
+/// Whether `file` and `index` are an icon Windows itself gives the folders it makes (Documents,
+/// Downloads, Music...: a resource id, negative, in a library under the Windows folder `windows`).
+/// Those keep Arke's own icons; an icon the user picked, even from a Windows library (a positive
+/// index, as the Change Icon dialog writes it), is shown.
+pub(crate) fn is_windows_default(file: &Path, index: i32, windows: &Path) -> bool {
+    let windows = windows
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if index >= 0 || windows.is_empty() {
+        return false;
+    }
+    let file = file.to_string_lossy().to_lowercase();
+    file.strip_prefix(&windows)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// The icon named in the `[.ShellClassInfo]` section: `IconResource=file,index`, else the older
+/// `IconFile=file` with `IconIndex=index`. The file may be quoted.
+fn icon_in(ini: &str) -> Option<IconSpec> {
+    let mut in_section = false;
+    let (mut resource, mut file, mut index) = (None, None, None);
+    for line in ini.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_section = section.trim().eq_ignore_ascii_case(".ShellClassInfo");
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| in_section) else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.eq_ignore_ascii_case("IconResource") {
+            resource.get_or_insert(value);
+        } else if key.eq_ignore_ascii_case("IconFile") {
+            file.get_or_insert(value);
+        } else if key.eq_ignore_ascii_case("IconIndex") {
+            index.get_or_insert(value);
+        }
+    }
+    let unquote = |s: &str| s.trim().trim_matches('"').trim().to_owned();
+    let spec = if let Some(resource) = resource {
+        // The index follows the last comma, when what follows it is a number.
+        let (name, index) = resource
+            .rsplit_once(',')
+            .and_then(|(name, n)| Some((name, n.trim().parse::<i32>().ok()?)))
+            .unwrap_or((resource, 0));
+        IconSpec {
+            file: unquote(name),
+            index,
+        }
+    } else {
+        IconSpec {
+            file: unquote(file?),
+            index: index.and_then(|i| i.parse().ok()).unwrap_or(0),
+        }
+    };
+    (!spec.file.is_empty()).then_some(spec)
 }
 
 /// Renames the folder `dir` as File Explorer does when its name comes from `desktop.ini`: the
@@ -148,56 +237,8 @@ fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
 
 #[cfg(windows)]
 mod ansi {
-    use windows::Win32::Globalization::{
-        MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WideCharToMultiByte,
-    };
-    use windows::core::PCSTR;
-
-    /// `bytes` in code page `page`.
-    pub(super) fn decode(bytes: &[u8], page: u32) -> String {
-        if bytes.is_empty() {
-            return String::new();
-        }
-        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
-        // SAFETY: pure conversion; the first call gets the length, the second fills a buffer of it.
-        let wide = unsafe {
-            let len = MultiByteToWideChar(page, flags, bytes, None);
-            let Ok(len) = usize::try_from(len) else {
-                return String::from_utf8_lossy(bytes).into_owned();
-            };
-            let mut buf = vec![0u16; len];
-            let n = MultiByteToWideChar(page, flags, bytes, Some(&mut buf));
-            buf.truncate(usize::try_from(n).unwrap_or(0));
-            buf
-        };
-        String::from_utf16_lossy(&wide)
-    }
-
-    /// `text` in code page `page`; `None` if a character has no place in it.
-    pub(super) fn encode(text: &str, page: u32) -> Option<Vec<u8>> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
-            return Some(Vec::new());
-        }
-        let mut lossy = windows::core::BOOL(0);
-        // SAFETY: pure conversion; the first call gets the length, the second fills a buffer of
-        // it. The flag pointer is valid for the call.
-        unsafe {
-            let len = WideCharToMultiByte(page, 0, &wide, None, PCSTR::null(), None);
-            let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
-            let mut out = vec![0u8; len];
-            let n = WideCharToMultiByte(
-                page,
-                0,
-                &wide,
-                Some(&mut out),
-                PCSTR::null(),
-                Some(&raw mut lossy),
-            );
-            out.truncate(usize::try_from(n).ok()?);
-            (!lossy.as_bool()).then_some(out)
-        }
-    }
+    // The system's own code page conversions.
+    pub(super) use crate::platform::sys::{decode_code_page as decode, encode_code_page as encode};
 }
 
 #[cfg(not(windows))]
@@ -237,32 +278,7 @@ fn name_in(ini: &str) -> Option<String> {
 /// other value is the name itself.
 #[cfg(windows)]
 fn resolve(value: &str) -> String {
-    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-    use windows::Win32::UI::Shell::SHLoadIndirectString;
-    use windows::core::{HSTRING, PCWSTR};
-    if !value.starts_with('@') {
-        return value.to_owned();
-    }
-    let source = HSTRING::from(value);
-    let mut expanded = vec![0u16; 1024];
-    // SAFETY: source is NUL-terminated; the buffer and its length are passed together.
-    let len = unsafe { ExpandEnvironmentStringsW(&source, Some(&mut expanded)) } as usize;
-    let expanded = if len == 0 || len > expanded.len() {
-        source.to_vec()
-    } else {
-        expanded[..len.saturating_sub(1)].to_vec()
-    };
-    let mut wide = expanded;
-    wide.push(0);
-    let mut out = vec![0u16; 512];
-    // SAFETY: `wide` is NUL-terminated; the output buffer is ours.
-    match unsafe { SHLoadIndirectString(PCWSTR(wide.as_ptr()), &mut out, None) } {
-        Ok(()) => {
-            let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
-            String::from_utf16_lossy(&out[..end])
-        }
-        Err(_) => String::new(),
-    }
+    crate::platform::sys::resolve_indirect_string(value)
 }
 
 #[cfg(not(windows))]
@@ -287,6 +303,102 @@ mod tests {
             name_in("[.ShellClassInfo]\r\nLocalizedResourceName=\r\n"),
             None
         );
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compared with what parsing returns"
+    )]
+    fn spec(file: &str, index: i32) -> Option<IconSpec> {
+        Some(IconSpec {
+            file: file.to_owned(),
+            index,
+        })
+    }
+
+    /// `IconResource` (quoted or not, with or without an index) wins over the older
+    /// `IconFile`/`IconIndex`; only the `[.ShellClassInfo]` section counts.
+    #[test]
+    fn the_icon_is_read_from_the_shell_class_info_section() {
+        assert_eq!(
+            icon_in("[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n"),
+            spec("cover.ico", 0)
+        );
+        assert_eq!(
+            icon_in(
+                "[.ShellClassInfo]\r\niconresource = \"C:\\Icons\\a, b.ico\" , 2\r\nIconFile=x.ico\r\n"
+            ),
+            spec(r"C:\Icons\a, b.ico", 2)
+        );
+        assert_eq!(
+            icon_in(
+                "[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\system32\\imageres.dll,-184\r\n"
+            ),
+            spec(r"%SystemRoot%\system32\imageres.dll", -184)
+        );
+        assert_eq!(
+            icon_in("[.ShellClassInfo]\r\nIconResource=cover.ico\r\n"),
+            spec("cover.ico", 0),
+            "no index"
+        );
+        assert_eq!(
+            icon_in("[.ShellClassInfo]\r\nIconIndex=3\r\nIconFile=app.exe\r\n"),
+            spec("app.exe", 3)
+        );
+        assert_eq!(icon_in("[ViewState]\r\nIconResource=cover.ico,0\r\n"), None);
+        assert_eq!(icon_in("[.ShellClassInfo]\r\nIconResource=\r\n"), None);
+        assert_eq!(
+            icon_in("[.ShellClassInfo]\r\nLocalizedResourceName=Docs\r\n"),
+            None
+        );
+    }
+
+    /// A relative icon file is the folder's; variables are expanded; an absolute one stays.
+    #[cfg(windows)]
+    #[test]
+    fn icon_files_are_found_where_windows_looks() {
+        let dir = Path::new(r"D:\Art\Covers");
+        let expand = |s: &str| s.replace("%SystemRoot%", r"C:\Windows");
+        assert_eq!(
+            icon_file(dir, "cover.ico", expand),
+            PathBuf::from(r"D:\Art\Covers\cover.ico")
+        );
+        assert_eq!(
+            icon_file(dir, r"..\shared\a.ico", expand),
+            PathBuf::from(r"D:\Art\Covers\..\shared\a.ico")
+        );
+        assert_eq!(
+            icon_file(dir, r"%SystemRoot%\system32\shell32.dll", expand),
+            PathBuf::from(r"C:\Windows\system32\shell32.dll")
+        );
+        assert_eq!(
+            icon_file(dir, r"E:\icons\b.ico", expand),
+            PathBuf::from(r"E:\icons\b.ico")
+        );
+    }
+
+    /// The icons Windows gives its own folders (a resource id in a library of its own) are told
+    /// apart from icons the user picked.
+    #[test]
+    fn windows_own_folder_icons_are_told_apart() {
+        let windows = Path::new(r"C:\WINDOWS");
+        let imageres = Path::new(r"C:\Windows\System32\imageres.dll");
+        assert!(is_windows_default(imageres, -184, windows));
+        assert!(
+            !is_windows_default(imageres, 184, windows),
+            "picked in Change Icon"
+        );
+        assert!(!is_windows_default(
+            Path::new(r"D:\Art\cover.ico"),
+            -1,
+            windows
+        ));
+        assert!(!is_windows_default(
+            Path::new(r"C:\WindowsApps\x.dll"),
+            -1,
+            windows
+        ));
+        assert!(!is_windows_default(imageres, -184, Path::new("")));
     }
 
     #[test]
