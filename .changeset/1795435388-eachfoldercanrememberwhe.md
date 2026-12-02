@@ -1,5 +1,5 @@
 ---
-default: minor
+default: patch
 ---
 
 With "Remember view for each folder" on, a folder now also remembers where its folders go (before the files, always before them, or mixed in) and whether the list is grouped, so the sections and the folder order come back with it. The layout menu (the chevron beside the view switcher) offers the same three choices and changes them for the folder shown, like picking a layout does.
