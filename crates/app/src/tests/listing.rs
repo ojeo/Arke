@@ -43,15 +43,15 @@ fn hung_network_share_never_blocks_ui(cx: &mut TestAppContext) {
     // While hung, navigate elsewhere via the path bar using the keyboard.
     cx.dispatch_action(FocusPathBar);
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| v.editing_path_for_test()));
+    assert!(super::path_bar::editing_path(cx));
     cx.simulate_input(r"C:\other");
     cx.simulate_keystrokes("enter");
     wait_until(cx, &view, "load C:\\other", loaded(r"C:\other"));
     view.update(cx, |v, _| {
         assert_eq!(names(v).len(), 5);
         assert!(!v.show_loading);
-        assert!(!v.editing_path_for_test());
     });
+    assert!(!super::path_bar::editing_path(cx));
 
     // Release the hung share: the result is stale and must be dropped.
     fs.release_all();
@@ -616,9 +616,9 @@ fn column_view_moves_with_arrows_and_lists_the_parent(cx: &mut TestAppContext) {
     });
     // Selecting a folder lists its contents in the right column (like Finder's next column).
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "right column lists the folder", |v| {
+    wait_until_app(cx, &view, "right column lists the folder", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(crate::explorer::PreviewBody::Folder { total: 1, .. })
         )
     });
@@ -720,13 +720,11 @@ fn grouped_details_have_clickable_headers(cx: &mut TestAppContext) {
 fn column_chips_wrap_in_a_narrow_window(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(900.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.sorting"), cx);
-    });
+    settings_category(cx, &t!("settings.sorting"));
     for _ in 0..3 {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -786,7 +784,7 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
     // (a 200 px name and the size column) fits beside it.
     assert_eq!(at(cx, 1800.), (true, 380.));
     // A Name column sized wider than the pane has room for: the list scrolls, nothing drops.
-    crate::prefs::set_width(crate::prefs::Col::Name, Some(px(560.)));
+    cx.update(|_, cx| crate::prefs::set_width(crate::prefs::Col::Name, Some(px(560.)), cx));
     assert_eq!(at(cx, 1000.), (true, 280.));
     let (list, row) = view.update(cx, |v, _| {
         (v.list_bounds_for_test(), v.row_width_for_test())
@@ -816,7 +814,7 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
     assert!(!at(cx, 800.).0, "and finally hides");
     assert_eq!(at(cx, 1800.), (true, 380.), "it comes back");
     view.update(cx, |_, cx| {
-        crate::prefs::set_width(crate::prefs::Col::Name, None);
+        crate::prefs::set_width(crate::prefs::Col::Name, None, cx);
         cx.notify();
     });
     cx.run_until_parked();

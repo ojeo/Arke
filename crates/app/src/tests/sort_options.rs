@@ -47,11 +47,7 @@ fn open_sort_submenu(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
         .position(|l| *l == sort_by)
         .unwrap_or_else(|| panic!("no Sort by in {labels:?}"));
     assert_eq!(labels[ix - 1], format!("{} ›", t!("menu.view")));
-    view.update(cx, |v, _| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(ix);
-        }
-    });
+    super::popup_menus::highlight_row(cx, &t!("settings.sort_by"));
     cx.simulate_keystrokes("right");
 }
 
@@ -151,7 +147,13 @@ fn the_sort_flyout_works_in_icons_view(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::Details);
     // The default columns, Size among them (the workspace applies them in the app).
     cx.update(|_, cx| {
-        crate::prefs::apply(&crate::settings::SettingsStore::global(cx).read(cx).settings);
+        crate::prefs::apply(
+            &crate::settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .clone(),
+            cx,
+        );
     });
     let size = view
         .update(cx, |v, _| v.header_for_test())

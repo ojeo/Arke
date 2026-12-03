@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, HBITMAP};
@@ -76,19 +76,47 @@ const INIT_TRIES: u32 = 50;
 /// Retries for a submenu filled as it opens that still has no items at all, not even a
 /// placeholder: about 300 ms, since a command picked meanwhile waits behind it.
 const EMPTY_TRIES: u32 = 10;
+/// A submenu that took at least this long to fill when asked is named in [`ReadTiming`] (#726).
+const SLOW_SUBMENU: Duration = Duration::from_millis(100);
+
+/// How long a whole menu's read took, and where, so a slow one can be named in the log (#726).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReadTiming {
+    /// The whole read, in ms.
+    pub read_ms: u64,
+    /// `QueryContextMenu`: the extensions loading and adding their items, in ms.
+    pub add_ms: u64,
+    /// Submenus that took [`SLOW_SUBMENU`] or more to fill when asked (label, ms), in menu order.
+    pub submenus: Vec<(String, u64)>,
+}
+
+/// `d` in whole ms.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
 
 enum Request {
     Query {
         paths: Vec<PathBuf>,
         background: bool,
         extended: bool,
-        done: flume::Sender<Result<ShellMenu, PlatformError>>,
+        /// Labels of submenus left to fill right after the menu is in, not asked to fill now
+        /// ([`Reader::defer`]).
+        defer: Vec<String>,
+        done: flume::Sender<Result<(ShellMenu, ReadTiming), PlatformError>>,
     },
     /// One extension's menu (on a thread of its own).
     QueryHandler {
         paths: Vec<PathBuf>,
         background: bool,
         extended: bool,
+        handler: MenuHandler,
+        done: flume::Sender<Result<ShellMenu, PlatformError>>,
+    },
+    /// One drag-and-drop handler's menu for `paths` dropped on `folder` (on a thread of its own).
+    QueryDrop {
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
         handler: MenuHandler,
         done: flume::Sender<Result<ShellMenu, PlatformError>>,
     },
@@ -310,16 +338,50 @@ pub fn query_handler(
 ) -> Result<ShellMenu, PlatformError> {
     LATEST_GROUP.fetch_max(group, Ordering::Relaxed);
     release_parts_before(group);
-    let thread =
-        MenuThread::spawn("shell-menu-part", true).ok_or(PlatformError::MenuThreadStart)?;
     let (done, result) = flume::bounded(1);
-    thread.send(Request::QueryHandler {
+    let request = Request::QueryHandler {
         paths: paths.to_vec(),
         background,
         extended,
         handler: handler.clone(),
         done,
-    })?;
+    };
+    read_part(request, &result, group)
+}
+
+/// Reads the menu drag-and-drop handler `handler` (`menu_parts::drop_handlers`) adds for `paths`
+/// let go on `folder`, on a thread of its own, as File Explorer reads it for a drop there with the
+/// right button: an archiver's "Extract here", a link tool's "Drop as hardlink". Its items run in
+/// the folder like any other menu's ([`invoke`]). `group` is Arke's menu asking, as for
+/// [`query_handler`]. Blocks, so call from a background thread.
+pub fn query_drop_handler(
+    paths: &[PathBuf],
+    folder: &Path,
+    handler: &MenuHandler,
+    group: u64,
+) -> Result<ShellMenu, PlatformError> {
+    LATEST_GROUP.fetch_max(group, Ordering::Relaxed);
+    release_parts_before(group);
+    let (done, result) = flume::bounded(1);
+    let request = Request::QueryDrop {
+        paths: paths.to_vec(),
+        folder: folder.to_path_buf(),
+        handler: handler.clone(),
+        done,
+    };
+    read_part(request, &result, group)
+}
+
+/// Sends `request` (a part's menu, answering on `result`) to a menu thread of its own, and keeps
+/// that thread for the menu while Arke's menu `group` is the newest.
+fn read_part(
+    request: Request,
+    result: &flume::Receiver<Result<ShellMenu, PlatformError>>,
+    group: u64,
+) -> Result<ShellMenu, PlatformError> {
+    let thread =
+        MenuThread::spawn("shell-menu-part", true).ok_or(PlatformError::MenuThreadStart)?;
+    thread.send(request)?;
     let menu = result
         .recv()
         .map_err(|_hung_up| PlatformError::MenuThreadNoReply)?;
@@ -382,12 +444,26 @@ pub fn query(
     background: bool,
     extended: bool,
 ) -> Result<ShellMenu, PlatformError> {
+    query_timed(paths, background, extended, &[]).map(|(menu, _)| menu)
+}
+
+/// [`query`], and how long the read took and where. Submenus labelled as in `defer` are not asked
+/// to fill while the menu is read: they come empty and are filled right after it
+/// ([`ShellMenu::filling`]), as one still filling is. The menu host passes the ones that took a
+/// while before (#726). Blocks on the STA thread, so call from a background thread.
+pub fn query_timed(
+    paths: &[PathBuf],
+    background: bool,
+    extended: bool,
+    defer: &[String],
+) -> Result<(ShellMenu, ReadTiming), PlatformError> {
     let thread = menu_thread().ok_or(PlatformError::MenuThreadStart)?;
     let (done, result) = flume::bounded(1);
     thread.send(Request::Query {
         paths: paths.to_vec(),
         background,
         extended,
+        defer: defer.to_vec(),
         done,
     })?;
     result
@@ -525,10 +601,11 @@ fn handle(request: Request, window: HWND) {
             paths,
             background,
             extended,
+            defer,
             done,
         } => {
             CURRENT.with(|c| c.borrow_mut().take());
-            let _ = done.send(build(&paths, background, extended, window));
+            let _ = done.send(build(&paths, background, extended, &defer, window));
         }
         Request::QueryHandler {
             paths,
@@ -541,6 +618,15 @@ fn handle(request: Request, window: HWND) {
             let _ = done.send(build_handler(
                 &paths, background, extended, &handler, window,
             ));
+        }
+        Request::QueryDrop {
+            paths,
+            folder,
+            handler,
+            done,
+        } => {
+            CURRENT.with(|c| c.borrow_mut().take());
+            let _ = done.send(build_drop_handler(&paths, &folder, &handler, window));
         }
         Request::Invoke {
             session,
@@ -721,11 +807,13 @@ fn build(
     paths: &[PathBuf],
     background: bool,
     extended: bool,
+    defer: &[String],
     window: HWND,
-) -> Result<ShellMenu, PlatformError> {
+) -> Result<(ShellMenu, ReadTiming), PlatformError> {
     if paths.is_empty() {
-        return Ok(ShellMenu::default());
+        return Ok((ShellMenu::default(), ReadTiming::default()));
     }
+    let started = Instant::now();
     let pidls = parse_pidls(paths)?;
     // Owner is this thread's hidden window, so messages extensions send while building the
     // menu (e.g. "Send to" finishing its list) are handled here. Arke's window becomes the
@@ -745,13 +833,16 @@ fn build(
     } else {
         items_object(paths, &pidls.0, owner)?
     };
-    fill(
+    let (menu, mut timing) = fill_timed(
         menu,
         owner,
         pidls,
         menu_directory(paths, background),
-        extended,
-    )
+        query_flags(extended),
+        defer,
+    )?;
+    timing.read_ms = millis(started.elapsed());
+    Ok((menu, timing))
 }
 
 /// The items' own UI object (their `IContextMenu` or `IDataObject`). Items of one folder are
@@ -843,15 +934,29 @@ const fn query_flags(extended: bool) -> u32 {
     }
 }
 
-/// Reads `menu` into a [`Session`] that becomes this thread's current menu. `extended`: Shift
-/// was held, so commands registered to show only then are included, as in File Explorer (#272).
+/// Reads `menu` into a [`Session`] that becomes this thread's current menu, asked for with
+/// `flags` ([`query_flags`] for a context menu).
 fn fill(
     menu: IContextMenu,
     owner: HWND,
     pidls: Pidls,
     directory: Vec<u16>,
-    extended: bool,
+    flags: u32,
 ) -> Result<ShellMenu, PlatformError> {
+    fill_timed(menu, owner, pidls, directory, flags, &[]).map(|(menu, _)| menu)
+}
+
+/// [`fill`], leaving the submenus labelled as in `defer` to fill right after
+/// ([`Reader::defer`]), and how long it took (all but [`ReadTiming::read_ms`], which the caller
+/// knows).
+fn fill_timed(
+    menu: IContextMenu,
+    owner: HWND,
+    pidls: Pidls,
+    directory: Vec<u16>,
+    flags: u32,
+    defer: &[String],
+) -> Result<(ShellMenu, ReadTiming), PlatformError> {
     // SAFETY: creates an empty popup menu; Session calls DestroyMenu.
     let hmenu = unsafe { CreatePopupMenu() }?;
     let mut session = Session {
@@ -863,13 +968,15 @@ fn fill(
         directory,
         lazy: Vec::new(),
     };
-    let flags = query_flags(extended);
+    let adding = Instant::now();
     // SAFETY: hmenu is valid; command IDs range over 1..=0x7FFF.
     let hr = unsafe { session.menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags) };
+    let add_ms = millis(adding.elapsed());
     if hr.is_err() {
         return Err(windows::core::Error::from(hr).into());
     }
     let mut reader = Reader::new(&session.menu, 0);
+    reader.defer = defer;
     let entries = reader.read_menu(hmenu, 0);
     session.lazy = reader.lazy;
     let result = ShellMenu {
@@ -878,8 +985,13 @@ fn fill(
         partial: reader.partial,
         filling: reader.filling,
     };
+    let timing = ReadTiming {
+        read_ms: 0,
+        add_ms,
+        submenus: reader.slow,
+    };
     CURRENT.with(|c| *c.borrow_mut() = Some(session));
-    Ok(result)
+    Ok((result, timing))
 }
 
 /// One extension's menu: created and initialized the way File Explorer does it for its own
@@ -923,6 +1035,56 @@ fn build_handler(
         let _ = unsafe { ILRemoveLastID(Some(folder_pidl)) };
         Some(items_object(paths, &pidls.0[..paths.len()], owner)?)
     };
+    let menu: IContextMenu = init_extension(handler, folder_pidl, data.as_ref())?.cast()?;
+    // Send To: listed from its folder, not filled by the extension (`one.rs`, #278).
+    if !background && handler.is_send_to() {
+        let label = one::send_to_label(&menu).unwrap_or_else(|| handler.name.clone());
+        return one::send_to(paths, label, owner);
+    }
+    if background {
+        set_background_site(&menu, &paths[0]);
+    }
+    fill(
+        menu,
+        owner,
+        pidls,
+        menu_directory(paths, background),
+        query_flags(extended),
+    )
+}
+
+/// One drag-and-drop handler's menu for `paths` let go on `folder`: created and initialized the
+/// way File Explorer does it for the menu of a drop with the right button (the folder dropped on,
+/// the dropped items as a data object, the key the handler is registered under), then read like
+/// a whole menu. The data object is made here from the paths, so the handler gets the items
+/// whether Arke dragged them or another program did, after that program's drag is over.
+fn build_drop_handler(
+    paths: &[PathBuf],
+    folder: &Path,
+    handler: &MenuHandler,
+    window: HWND,
+) -> Result<ShellMenu, PlatformError> {
+    if paths.is_empty() {
+        return Ok(ShellMenu::default());
+    }
+    // The items first, then the folder; the session keeps them all until the menu goes.
+    let mut all = paths.to_vec();
+    all.push(folder.to_path_buf());
+    let pidls = parse_pidls(&all)?;
+    let folder_pidl = pidls.0[paths.len()];
+    let data: IDataObject = items_object(paths, &pidls.0[..paths.len()], window)?;
+    let menu: IContextMenu = init_extension(handler, folder_pidl, Some(&data))?.cast()?;
+    // A drop menu is asked for with no flags, as the shell's drop target asks for it.
+    fill(menu, window, pidls, wide(folder.as_os_str()), CMF_NORMAL)
+}
+
+/// Creates extension `handler` and initializes it as File Explorer does: with `folder`, `data`
+/// (the items, `None` for a folder's empty space) and the key it is registered under.
+fn init_extension(
+    handler: &MenuHandler,
+    folder: *mut ITEMIDLIST,
+    data: Option<&IDataObject>,
+) -> Result<IShellExtInit, PlatformError> {
     let clsid_text = wide(&handler.clsid);
     // SAFETY: NUL-terminated.
     let clsid = unsafe { CLSIDFromString(PCWSTR(clsid_text.as_ptr())) }?;
@@ -944,33 +1106,14 @@ fn build_handler(
     .is_ok();
     // SAFETY: RegOpenKeyExW just opened this key for us; Owned closes it once.
     let key = opened.then(|| unsafe { Owned::new(key) });
-    // SAFETY: folder_pidl and data are valid for the call; the key only while it is open.
-    let initialized = unsafe {
-        init.Initialize(
-            Some(folder_pidl.cast_const()),
-            data.as_ref(),
-            key.as_deref().copied(),
-        )
-    };
+    // SAFETY: folder and data are valid for the call (the caller holds them); the key only
+    // while it is open.
+    let initialized =
+        unsafe { init.Initialize(Some(folder.cast_const()), data, key.as_deref().copied()) };
     // Closed right away; extensions that keep the key duplicate it.
     drop(key);
     initialized?;
-    let menu: IContextMenu = init.cast()?;
-    // Send To: listed from its folder, not filled by the extension (`one.rs`, #278).
-    if !background && handler.is_send_to() {
-        let label = one::send_to_label(&menu).unwrap_or_else(|| handler.name.clone());
-        return one::send_to(paths, label, owner);
-    }
-    if background {
-        set_background_site(&menu, &paths[0]);
-    }
-    fill(
-        menu,
-        owner,
-        pidls,
-        menu_directory(paths, background),
-        extended,
-    )
+    Ok(init)
 }
 
 /// File Explorer's view is the site of its empty-space menu, and some extensions ask it what the
@@ -1032,6 +1175,12 @@ struct Reader<'a> {
     partial: bool,
     /// Submenus left still filling ([`ShellMenu::filling`]).
     filling: Vec<(u32, String)>,
+    /// Labels of submenus not asked to fill now: they took a while before, so they are left
+    /// to fill right after the menu is in, like one still filling, and the menu doesn't wait on
+    /// them (#726). File Explorer fills a submenu only when it opens.
+    defer: &'a [String],
+    /// Submenus that took [`SLOW_SUBMENU`] or more to fill when asked ([`ReadTiming::submenus`]).
+    slow: Vec<(String, u64)>,
 }
 
 impl<'a> Reader<'a> {
@@ -1043,6 +1192,8 @@ impl<'a> Reader<'a> {
             first_lazy,
             partial: false,
             filling: Vec::new(),
+            defer: &[],
+            slow: Vec::new(),
         }
     }
 
@@ -1117,8 +1268,16 @@ impl<'a> Reader<'a> {
             // when it opens, should that list not be there (#278).
             let send_to = one::cached_send_to_label().is_some_and(|l| l == label);
             // Nor is any other submenu still filling: the menu comes now, and it is filled
-            // right after (`filling`), so no extension holds the whole menu up (#278).
-            let settled = send_to || init_submenu(menu, info.hSubMenu, pos, false);
+            // right after (`filling`), so no extension holds the whole menu up (#278). One that
+            // took a while to fill before isn't even asked now: it is filled right after too
+            // (#726).
+            let deferred = !send_to && self.defer.contains(&label);
+            let asked = Instant::now();
+            let settled = send_to || (!deferred && init_submenu(menu, info.hSubMenu, pos, false));
+            let took = asked.elapsed();
+            if !send_to && !deferred && took >= SLOW_SUBMENU {
+                self.slow.push((label.clone(), millis(took)));
+            }
             self.partial |= !settled;
             let children = if send_to || !settled {
                 Vec::new()
@@ -1773,7 +1932,10 @@ mod tests {
         reason = "code generated by windows' implement macro"
     )]
     mod stub {
-        use windows::Win32::UI::Shell::{CMINVOKECOMMANDINFO, IContextMenu, IContextMenu_Impl};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Shell::{
+            CMINVOKECOMMANDINFO, IContextMenu, IContextMenu_Impl, IContextMenu2, IContextMenu2_Impl,
+        };
         use windows::Win32::UI::WindowsAndMessaging::HMENU;
         use windows::core::{HRESULT, PSTR};
 
@@ -1799,8 +1961,91 @@ mod tests {
                 Err(windows::Win32::Foundation::E_NOTIMPL.into())
             }
         }
+
+        /// A context menu whose submenus take a while to fill when asked, as "Open with" can
+        /// (#726).
+        #[windows::core::implement(IContextMenu2)]
+        pub(super) struct SlowToFill;
+
+        impl IContextMenu_Impl for SlowToFill_Impl {
+            fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
+                HRESULT(0)
+            }
+            fn InvokeCommand(&self, _: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+                Ok(())
+            }
+            fn GetCommandString(
+                &self,
+                _: usize,
+                _: u32,
+                _: *const u32,
+                _: PSTR,
+                _: u32,
+            ) -> windows::core::Result<()> {
+                Err(windows::Win32::Foundation::E_NOTIMPL.into())
+            }
+        }
+
+        impl IContextMenu2_Impl for SlowToFill_Impl {
+            fn HandleMenuMsg(&self, _: u32, _: WPARAM, _: LPARAM) -> windows::core::Result<()> {
+                std::thread::sleep(super::SLOW_TO_FILL);
+                Ok(())
+            }
+        }
     }
-    use stub::Stub;
+    use stub::{SlowToFill, Stub};
+
+    /// How long [`SlowToFill`] takes to fill a submenu.
+    const SLOW_TO_FILL: Duration = Duration::from_millis(150);
+
+    /// A submenu that takes a while to fill when asked is named in the timing; once it is known
+    /// (`defer`), the whole menu no longer asks it: it comes empty, to fill right after the menu
+    /// is in, and the read doesn't wait on it (#726).
+    #[test]
+    fn a_submenu_slow_to_fill_is_named_then_left_for_after_the_menu() {
+        use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, MF_STRING};
+        let menu: IContextMenu2 = SlowToFill.into();
+        let menu: IContextMenu = menu.cast().unwrap();
+        // SAFETY: made here; Owned destroys it, its submenus too, once.
+        let top = unsafe { Owned::new(popup()) };
+        let sub = add_submenu(*top, w!("Open with"));
+        // SAFETY: valid menu; the text is static.
+        unsafe { AppendMenuW(sub, MF_STRING, 7, w!("Notepad")) }.unwrap();
+
+        // Asked, and waited for: read with its item, and named as slow.
+        let mut reader = Reader::new(&menu, 0);
+        let entries = reader.read_menu(*top, 0);
+        assert!(
+            matches!(
+                &entries[..],
+                [ShellMenuEntry::Submenu { children, lazy: None, .. }] if children.len() == 1
+            ),
+            "{entries:?}"
+        );
+        assert!(reader.filling.is_empty());
+        assert_eq!(reader.slow.len(), 1, "{:?}", reader.slow);
+        assert_eq!(reader.slow[0].0, "Open with");
+        assert!(reader.slow[0].1 >= 100, "{:?}", reader.slow);
+
+        // Known to be slow: not asked, left to fill right after.
+        let defer = ["Open with".to_owned()];
+        let mut reader = Reader::new(&menu, 0);
+        reader.defer = &defer;
+        let started = std::time::Instant::now();
+        let entries = reader.read_menu(*top, 0);
+        let took = started.elapsed();
+        assert!(took < SLOW_TO_FILL, "{took:?}");
+        assert!(
+            matches!(
+                &entries[..],
+                [ShellMenuEntry::Submenu { children, lazy: Some(0), .. }] if children.is_empty()
+            ),
+            "{entries:?}"
+        );
+        assert_eq!(reader.filling, [(0, "Open with".to_owned())]);
+        assert!(reader.slow.is_empty());
+        assert!(reader.partial);
+    }
 
     fn popup() -> HMENU {
         // SAFETY: an empty menu, destroyed with its parent (or leaked by the test).

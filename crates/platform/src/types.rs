@@ -100,7 +100,7 @@ pub struct Holder {
 }
 
 /// One item a file operation could not process, and why.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ItemFailure {
     /// The item's full path (just its name when the copy engine gave no path).
     pub path: PathBuf,
@@ -548,13 +548,13 @@ impl SettledOp {
             return Self::plain(op);
         };
         let is_copy = matches!(op, FileOp::Copy { .. });
-        let home = arke_core::path::compare_key(dest);
+        let home = arke_core::path::key(dest);
         let items = sources
             .iter()
             .filter_map(|source| {
                 let own = source
                     .parent()
-                    .is_some_and(|p| arke_core::path::compare_key(p) == home);
+                    .is_some_and(|p| arke_core::path::key(p) == home);
                 let landing = match (own, is_copy) {
                     (false, _) => Landing::Free,
                     (true, true) => Landing::Duplicate,
@@ -619,15 +619,15 @@ impl SettledOp {
         target: &Path,
         found: Option<&Found>,
     ) -> bool {
-        use arke_core::path::compare_key;
+        use arke_core::path::key as path_key;
         let Some(found) = found else {
             return true;
         };
-        let key = compare_key(target);
-        source.is_some_and(|source| compare_key(source) == key)
+        let key = path_key(target);
+        source.is_some_and(|source| path_key(source) == key)
             || replaced
                 .iter()
-                .any(|seen| compare_key(&seen.path) == key && seen.is(found))
+                .any(|seen| path_key(&seen.path) == key && seen.is(found))
     }
 }
 
@@ -685,6 +685,11 @@ pub struct OpProgress {
     pub checking: std::sync::atomic::AtomicBool,
     /// Waiting for the user to say what to do about the names taken in the destination.
     pub asking: std::sync::atomic::AtomicBool,
+    /// Run as administrator (#586): the system's permission prompt was approved, and the
+    /// operation runs.
+    pub approved: std::sync::atomic::AtomicBool,
+    /// Run as administrator: the user said no at the system's permission prompt, so nothing ran.
+    pub refused: std::sync::atomic::AtomicBool,
 }
 
 /// Parameters for connecting to a share, collected by Arke's dialog.
@@ -710,6 +715,26 @@ impl std::fmt::Debug for NetConnect {
             .field("remember", &self.remember)
             .finish()
     }
+}
+
+/// What the program a drag of files ends in may do with them (the effects the drag offers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragOffers {
+    /// Copy them.
+    pub copy: bool,
+    /// Move them.
+    pub moves: bool,
+    /// Make shortcuts to them.
+    pub links: bool,
+}
+
+impl DragOffers {
+    /// Copy, move and shortcuts.
+    pub const ALL: Self = Self {
+        copy: true,
+        moves: true,
+        links: true,
+    };
 }
 
 /// Image under the cursor when dragging into other programs: BGRA, premultiplied alpha, top-down (Windows bitmap layout).

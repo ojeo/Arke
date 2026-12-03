@@ -290,8 +290,9 @@ fn a_click_during_the_drop_in_still_lands(cx: &mut TestAppContext) {
     click(cx, at);
     assert!(!collapsed(cx, SidebarSection::ThisPc));
     // Drawn mid-transition (the cue's clock is real time, so it is set going again here).
-    ws.update(cx, |ws, _| {
-        ws.section_cue_for_test().set_playing_for_test(true);
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .update(cx, |sidebar, _| sidebar.set_section_cue_playing(true));
     });
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
@@ -304,8 +305,9 @@ fn a_click_during_the_drop_in_still_lands(cx: &mut TestAppContext) {
         first_mouse: false,
     });
     // Over before the release, and drawn so.
-    ws.update(cx, |ws, _| {
-        ws.section_cue_for_test().set_playing_for_test(false);
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .update(cx, |sidebar, _| sidebar.set_section_cue_playing(false));
     });
     refresh(cx);
     cx.simulate_event(MouseUpEvent {
@@ -328,12 +330,15 @@ fn the_home_row_casts_a_shadow_only_when_scrolled(cx: &mut TestAppContext) {
     });
     refresh(cx);
     assert!(
-        ws.update(cx, |ws, _| ws.places_overflow_for_test()) > px(40.),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) > px(40.),
         "the places scroll"
     );
     assert!(!drawn(cx, "sidebar-scroll-shadow"), "at the top: none");
 
-    ws.update(cx, |ws, cx| ws.scroll_places_for_test(px(40.), cx));
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .update(cx, |sidebar, cx| sidebar.scroll_places(px(40.), cx));
+    });
     refresh(cx);
     let shadow = bounds(cx, "sidebar-scroll-shadow");
     let frame = bounds(cx, "sidebar-places-frame");
@@ -343,7 +348,10 @@ fn the_home_row_casts_a_shadow_only_when_scrolled(cx: &mut TestAppContext) {
     );
     assert!(shadow.size.width >= frame.size.width, "across the sidebar");
 
-    ws.update(cx, |ws, cx| ws.scroll_places_for_test(px(0.), cx));
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .update(cx, |sidebar, cx| sidebar.scroll_places(px(0.), cx));
+    });
     refresh(cx);
     assert!(!drawn(cx, "sidebar-scroll-shadow"), "back at the top");
 }
@@ -378,7 +386,7 @@ fn tab_track(cx: &mut VisualTestContext) -> gpui::Point<Pixels> {
 }
 
 fn tabs_scroll(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (Pixels, Pixels) {
-    ws.update(cx, |ws, _| ws.tabs_scroll_for_test())
+    ws.update(cx, |ws, cx| ws.sidebar().read(cx).tabs_scroll())
 }
 
 /// The vertical tabs get the file list's scrollbar once they don't fit, and only then: a press on
@@ -419,8 +427,8 @@ fn right_click(cx: &mut VisualTestContext, at: gpui::Point<Pixels>) {
 }
 
 /// The open sidebar menu's rows, as drawn.
-fn menu(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
-    ws.update(cx, |ws, cx| ws.open_menu_drawn_for_test(cx))
+fn menu(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    side_menus::drawn(cx)
 }
 
 /// A section heading's menu: Hide, a line, then the sections list and the rest of the menu of the
@@ -440,13 +448,11 @@ fn with_hide(hide: &str) -> Vec<String> {
 }
 
 fn checks(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<bool>> {
-    ws.update(cx, |ws, _| ws.open_menu_checks_for_test())
+    ws.update(cx, |ws, _| ws.menu_checks())
 }
 
-fn pick(ws: &Entity<Workspace>, cx: &mut VisualTestContext, label: &str) {
-    ws.update_in(cx, |ws, window, cx| {
-        ws.run_open_menu_for_test(label, window, cx);
-    });
+fn pick(_ws: &Entity<Workspace>, cx: &mut VisualTestContext, label: &str) {
+    side_menus::pick(cx, label);
     refresh(cx);
 }
 
@@ -610,10 +616,8 @@ fn the_recycle_bin_comes_back_from_the_sidebars_menu(cx: &mut TestAppContext) {
     let rows = menu(&ws, cx).expect("a menu");
     assert!(!rows.contains(&add), "it is there already: {rows:?}");
 
-    ws.update_in(
-        cx,
-        super::super::workspace::Workspace::unpin_recycle_for_test,
-    );
+    side_menus::right_click(cx, "recycle-drop");
+    pick(&ws, cx, &t!("sidebar.remove_favorite"));
     change(cx, |st| st.set_hidden(SidebarSection::Favorites, true));
     refresh(cx);
     let at = bounds(cx, "tab-list-end").center();
@@ -735,10 +739,10 @@ fn places_track(cx: &mut VisualTestContext, from_bottom: Pixels) -> gpui::Point<
 fn the_places_list_has_a_scrollbar_once_it_overflows(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
     let overflow = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.places_overflow_for_test())
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow())
     };
     let offset = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.places_offset_for_test())
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_offset())
     };
     // Fits: no scrollbar to take the press.
     assert!(overflow(&ws, cx) < px(1.), "the places fit");
@@ -758,7 +762,10 @@ fn the_places_list_has_a_scrollbar_once_it_overflows(cx: &mut TestAppContext) {
     assert!(offset(&ws, cx) < px(-40.), "paged down");
 
     // The thumb dragged: from the top of the list to its end.
-    ws.update(cx, |ws, cx| ws.scroll_places_for_test(px(0.), cx));
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .update(cx, |sidebar, cx| sidebar.scroll_places(px(0.), cx));
+    });
     refresh(cx);
     let frame = bounds(cx, "sidebar-places-frame");
     let grab = point(frame.right() + px(2.), frame.top() + px(3.));
@@ -886,4 +893,27 @@ fn the_shelf_and_favorites_hide_apart(cx: &mut TestAppContext) {
     });
     refresh(cx);
     assert!(!drawn(cx, "shelf-row") && drawn(cx, "pin-row-0"));
+}
+
+/// #686: Home at the top and Settings at the bottom start where the headings and the tabs do, so
+/// their icons and text sit on the same line down the whole sidebar.
+#[gpui::test]
+fn home_and_settings_line_up_with_the_headings_and_tabs(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| st.pinned = vec![p("c")]);
+    refresh(cx);
+    let edge = bounds(cx, "pin-list-label").left();
+    for id in [
+        "open-home",
+        "open-settings",
+        "this-pc-header",
+        "tabs-header",
+        "tab-0",
+    ] {
+        assert_eq!(
+            bounds(cx, id).left(),
+            edge,
+            "{id} starts on the headings' line"
+        );
+    }
 }

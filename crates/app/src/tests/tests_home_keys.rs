@@ -105,9 +105,7 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, Arc<FakeShell>, &mut V
             );
         });
     });
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    open_home(cx, false);
     settle(cx, "the recent files", |cx| {
         ws.update(cx, |ws, cx| ws.home_recent_for_test(cx))
             .is_some_and(|r| r.len() == 2)
@@ -205,7 +203,7 @@ fn arrows_move_between_the_home_cards(cx: &mut TestAppContext) {
 fn enter_opens_the_home_card(cx: &mut TestAppContext) {
     let (ws, shell, cx) = window(cx);
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
-    crate::prefs::apply(&crate::settings::Settings::default());
+    cx.update(|_, cx| crate::prefs::apply(&crate::settings::Settings::default(), cx));
     key(cx, "end");
     assert_eq!(cursor(&ws, cx).as_deref(), Some(RECENT_B));
     key(cx, "enter");
@@ -219,11 +217,7 @@ fn enter_opens_the_home_card(cx: &mut TestAppContext) {
     key(cx, "home");
     key(cx, "enter");
     wait_until(cx, &view, "the folder", loaded(r"C:\music"));
-    assert!(
-        ws.update(cx, |ws, cx| ws.home_favorites_for_test(cx))
-            .is_none(),
-        "Home gave way to the folder"
-    );
+    assert!(shown_page(cx).is_none(), "Home gave way to the folder");
 }
 
 /// With nothing picked and no ring showing (Home opened with the mouse), the first key only
@@ -233,8 +227,7 @@ fn the_first_key_shows_the_ring(cx: &mut TestAppContext) {
     let (ws, _shell, cx) = window(cx);
     key(cx, "enter");
     assert!(
-        ws.update(cx, |ws, cx| ws.home_favorites_for_test(cx))
-            .is_some(),
+        shown_page(cx) == Some(t!("home.title").into_owned()),
         "Home is still open"
     );
     assert_eq!(cursor(&ws, cx).as_deref(), Some(MUSIC));
@@ -248,7 +241,7 @@ fn the_first_key_shows_the_ring(cx: &mut TestAppContext) {
 fn shift_f10_opens_the_home_cards_menu(cx: &mut TestAppContext) {
     let (ws, _shell, cx) = window(cx);
     let menu = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test())
+        ws.update(cx, |ws, _| ws.menu_labels())
     };
     key(cx, "home");
     key(cx, "right");

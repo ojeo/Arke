@@ -59,17 +59,17 @@ fn pin_folders_favorites_and_expand_the_tree(cx: &mut TestAppContext) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
-        if let Some(children) = ws.update(cx, |ws, _| {
-            ws.tree_for_test().children(&b).cloned().flatten()
+        if let Some(children) = ws.update(cx, |ws, cx| {
+            ws.sidebar().read(cx).tree().children(&b).cloned().flatten()
         }) {
-            assert_eq!(children, [b.join("x"), b.join("y"), b.join("Z")]);
-            ws.update(cx, |ws, _| {
+            assert_eq!(*children, [b.join("x"), b.join("y"), b.join("Z")]);
+            ws.update(cx, |ws, cx| {
                 assert!(
-                    !ws.tree_for_test().is_leaf(&b.join("x")),
+                    !ws.sidebar().read(cx).tree().is_leaf(&b.join("x")),
                     "x has subfolders"
                 );
-                assert!(ws.tree_for_test().is_leaf(&b.join("y")));
-                assert!(ws.tree_for_test().is_leaf(&b.join("Z")));
+                assert!(ws.sidebar().read(cx).tree().is_leaf(&b.join("y")));
+                assert!(ws.sidebar().read(cx).tree().is_leaf(&b.join("Z")));
             });
             break;
         }
@@ -99,9 +99,7 @@ fn home_lists_the_ten_most_recent_files(cx: &mut TestAppContext) {
         })
         .collect();
     let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    open_home(cx, false);
     let deadline = Instant::now() + Duration::from_secs(20);
     let listed = loop {
         cx.run_until_parked();

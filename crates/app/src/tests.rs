@@ -31,9 +31,11 @@ use crate::workspace::{CloseTab, NewTab, Workspace};
 mod a11y_tree;
 mod archive_password;
 mod blank_disc;
+mod check_over_thumbnail;
 mod click_parity;
 mod column_view;
 mod compress;
+mod confirm_keys;
 mod conflicts;
 mod dialog_keys;
 mod dividers;
@@ -42,7 +44,10 @@ mod elevate;
 mod external_programs;
 mod extract_queue;
 mod favorites;
+mod focus_back_by_size;
+mod folder_merge;
 mod folder_views;
+mod follow_rename;
 mod idle;
 mod integration_api;
 mod lazy_submenus;
@@ -54,6 +59,7 @@ mod live_recycle;
 mod menu_customize;
 mod menu_parts;
 mod motion;
+mod open_many;
 mod ops_panel;
 mod page_filter;
 mod place_names;
@@ -72,9 +78,11 @@ mod quiet_toasts;
 mod quiet_update;
 mod remote;
 mod scale;
+mod screen;
 mod search_columns;
 mod search_select;
 mod settings_search;
+mod side_menus;
 mod sidebar_keys;
 mod sidebar_sections;
 mod sidebar_tree;
@@ -113,7 +121,9 @@ mod network;
 mod path_bar;
 mod preview_pane;
 mod recycle_bin;
+mod redraw;
 mod rename;
+mod rename_then_open;
 mod search;
 mod settings_page;
 mod sidebar_home;
@@ -265,6 +275,8 @@ struct FakeShell {
     opened: Mutex<Vec<PathBuf>>,
     /// The view order each `opened` file was opened in.
     opened_sorts: Mutex<Vec<Option<SortSpec>>>,
+    /// The files of each `open_many` call (they are in `opened` too).
+    opened_batches: Mutex<Vec<Vec<PathBuf>>>,
     ops: Mutex<Vec<FileOp>>,
     clipboard: Mutex<Option<(ClipboardFiles, u32)>>,
     /// Remote items Arke put on the clipboard as virtual files, and the sequence number then.
@@ -343,6 +355,14 @@ struct FakeShell {
     purge_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Files handed to Windows drag and drop (dragged into other apps).
     dragged_out: Mutex<Vec<Vec<PathBuf>>>,
+    /// Programs started with files dropped on them (program, files).
+    programs_run: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
+    /// Drag-and-drop handlers of every folder and their menus (sessions from 200).
+    drop_handlers: Mutex<Vec<(crate::shell::MenuHandler, Vec<crate::shell::ShellMenuEntry>)>>,
+    /// Drag-and-drop handlers' menus read (dropped paths, folder).
+    drop_menus_read: Mutex<Vec<(Vec<PathBuf>, PathBuf)>>,
+    /// What each of those drags offered the program it ended in.
+    dragged_out_offers: Mutex<Vec<crate::shell::DragOffers>>,
     /// Network connect requests sent by Arke's dialog.
     net_connects: Mutex<Vec<crate::shell::NetConnect>>,
     /// Network drives that were disconnected.
@@ -396,6 +416,9 @@ struct FakeShell {
     net_probe: Mutex<Option<Arc<dyn arke_core::net::NetProbe>>>,
     /// Items deletes fail on: why, and the programs holding them.
     fail_delete: Mutex<Vec<(PathBuf, FailReason, Vec<crate::shell::Holder>)>>,
+    /// Items a copy or move refuses for lack of permission, as into a folder only administrators
+    /// may change: the operation stops with them, nothing done.
+    deny_settled: Mutex<Vec<PathBuf>>,
     /// Drives (or folders) without a Recycle Bin: nothing under them has one.
     no_bin: Mutex<Vec<PathBuf>>,
     /// Programs started (program, command line after it), for the external copy and preview
@@ -438,9 +461,28 @@ struct FakeShell {
     /// While set, an operation run as administrator reports its first item done and waits for a
     /// message on it, or for its cancel.
     elevate_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// The system's permission prompt is answered no: nothing runs as administrator.
+    refuse_elevation: std::sync::atomic::AtomicBool,
 }
 
 impl FakeShell {
+    /// A rename refused like a delete is (`fail_delete` names the item): nothing changes.
+    fn refused_rename(&self, op: &FileOp) -> Option<ShellError> {
+        let FileOp::Rename { path, .. } = op else {
+            return None;
+        };
+        let failing = self.fail_delete.lock().clone();
+        let (_, reason, holders) = failing.into_iter().find(|(f, _, _)| f == path)?;
+        self.ops.lock().push(op.clone());
+        let failed = vec![crate::shell::ItemFailure {
+            path: path.clone(),
+            reason,
+            detail: String::new(),
+            holders,
+        }];
+        Some(ShellError::Items { failed })
+    }
+
     fn ops(&self) -> Vec<FileOp> {
         self.ops.lock().clone()
     }
@@ -497,6 +539,17 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn open_many(&self, paths: &[PathBuf], sort: Option<SortSpec>) -> Vec<(PathBuf, ShellError)> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_many called on the UI thread"
+        );
+        self.opened_sorts.lock().extend(paths.iter().map(|_| sort));
+        self.opened.lock().extend(paths.iter().cloned());
+        self.opened_batches.lock().push(paths.to_vec());
+        Vec::new()
+    }
+
     fn expand_env(&self, input: &str) -> String {
         input
             .replace("%HOME%", r"C:\home")
@@ -530,6 +583,23 @@ impl Shell for FakeShell {
             "file_op_settled called on the UI thread"
         );
         self.settled.lock().push(op.clone());
+        let denied: Vec<_> = {
+            let denying = self.deny_settled.lock();
+            op.items
+                .iter()
+                .filter(|item| denying.contains(&item.source))
+                .map(|item| {
+                    crate::shell::ItemFailure::new(
+                        item.source.clone(),
+                        FailReason::AccessDenied,
+                        String::new(),
+                    )
+                })
+                .collect()
+        };
+        if !denied.is_empty() {
+            return (Err(ShellError::Items { failed: denied }), None);
+        }
         let losing = self.lose_properties.lock().clone();
         let (lost, kept): (Vec<_>, Vec<_>) = op
             .items
@@ -588,6 +658,11 @@ impl Shell for FakeShell {
             FileOp::Delete { paths, .. } => paths.len(),
             _ => 1,
         } as u64;
+        if self.refuse_elevation.load(Ordering::Relaxed) {
+            progress.refused.store(true, Ordering::Relaxed);
+            return Ok(OpOutcome::Cancelled);
+        }
+        progress.approved.store(true, Ordering::Relaxed);
         let gate = self.elevate_gate.lock().clone();
         if gate.is_some() {
             // What the copy engine's progress sink reports: its own units, and items as they
@@ -642,6 +717,9 @@ impl Shell for FakeShell {
                     .collect(),
             )
         };
+        if let Some(refused) = self.refused_rename(op) {
+            return (Err(refused), None);
+        }
         // Deletes that fail on some items: the rest go, and only they can be undone. Too big for
         // the Recycle Bin only stops recycling them; deleting them permanently works.
         if let FileOp::Delete { paths, recycle } = op {
@@ -756,10 +834,12 @@ impl Shell for FakeShell {
     fn drag_out(
         &self,
         paths: &[PathBuf],
+        offers: crate::shell::DragOffers,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         self.dragged_out.lock().push(paths.to_vec());
+        self.dragged_out_offers.lock().push(offers);
         self.dragged_out_after_lost_press
             .lock()
             .push(after_lost_press);
@@ -1251,6 +1331,57 @@ impl Shell for FakeShell {
             .map(|(_, target, dir)| (target.clone(), *dir))
     }
 
+    fn shell_drop_handlers(
+        &self,
+        _folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        Ok(self
+            .drop_handlers
+            .lock()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect())
+    }
+
+    fn shell_drop_handler(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+        handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(crate::shell::ShellMenu, Duration), ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        let handlers = self.drop_handlers.lock();
+        let at = handlers
+            .iter()
+            .position(|(h, _)| h == handler)
+            .ok_or(ShellError::Unsupported)?;
+        self.drop_menus_read
+            .lock()
+            .push((paths.to_vec(), folder.to_path_buf()));
+        Ok((
+            crate::shell::ShellMenu {
+                session: 200 + at as u64,
+                entries: handlers[at].1.clone(),
+                partial: false,
+                filling: Vec::new(),
+            },
+            Duration::from_millis(5),
+        ))
+    }
+
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "a program started on the UI thread"
+        );
+        self.programs_run
+            .lock()
+            .push((program.to_path_buf(), files.to_vec()));
+        Ok(())
+    }
+
     fn create_shortcuts(
         &self,
         sources: &[PathBuf],
@@ -1680,6 +1811,25 @@ fn wait_until(
     }
 }
 
+/// Like [`wait_until`] for a predicate that reads more than the pane: its preview is an entity of
+/// its own, read through `cx`.
+fn wait_until_app(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    what: &str,
+    pred: impl Fn(&Explorer, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if view.update(cx, |v, cx| pred(v, cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Like [`wait_until`] for work that streams its results on a timer (content search): the test
 /// clock only moves when asked, so a slow reader thread would leave the stream waiting forever.
 fn wait_until_ticking(
@@ -1793,7 +1943,7 @@ fn setup_workspace_services(
     // The locale is process-wide. Tests run in English, the default, so expected text built
     // with t!() before this call still matches.
     rust_i18n::set_locale("en");
-    crate::text_input::set_edit_labels(crate::edit_label);
+    crate::text_input::set_edit_labels(crate::cli::edit_label);
     cx.executor().allow_parking();
     cx.update(|cx| {
         crate::commands::init(&crate::settings::SettingsStore::global(cx), cx);
@@ -1818,17 +1968,149 @@ fn tab_paths(ws: &Workspace, cx: &App) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+/// The folders of every pane of every tab, as the session saves them.
+fn all_pane_paths(ws: &Workspace, cx: &App) -> Vec<Vec<PathBuf>> {
+    ws.session_snapshot(cx)
+        .tabs
+        .into_iter()
+        .map(|t| t.panes)
+        .collect()
+}
+
+/// Whether each tab is pinned, in order, as the session saves them.
+fn pinned_tabs(ws: &Workspace, cx: &App) -> Vec<bool> {
+    ws.session_snapshot(cx)
+        .tabs
+        .iter()
+        .map(|t| t.pinned)
+        .collect()
+}
+
+/// The window's tabs as a screen reader reads them, in order: each one's name (a split tab's
+/// titles joined, `a | b`) and whether it is the tab shown.
+fn tabs_read(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let tabs = t!("sidebar.tabs");
+    let Some(list) = screen
+        .with_role("TabList")
+        .find(|l| l.label().starts_with(&*tabs))
+    else {
+        return Vec::new();
+    };
+    list.descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Tab")
+        .map(|n| (n.label().to_owned(), n.selected() == Some(true)))
+        .collect()
+}
+
+/// The names of the window's tabs, in order, as a screen reader reads them. A tab showing a page
+/// is named after the page (Home, Settings...).
+fn tab_names(cx: &mut VisualTestContext) -> Vec<String> {
+    tabs_read(cx).into_iter().map(|(name, _)| name).collect()
+}
+
+/// The page the shown tab shows (Home, Settings, the Recycle Bin, What's new), read from the
+/// tab's name; `None` while it shows a folder.
+fn shown_page(cx: &mut VisualTestContext) -> Option<String> {
+    let pages = [
+        t!("home.title"),
+        t!("settings.title"),
+        t!("recycle.title"),
+        t!("whats_new.title"),
+    ];
+    tabs_read(cx)
+        .into_iter()
+        .find(|(_, shown)| *shown)
+        .map(|(name, _)| name)
+        .filter(|name| pages.iter().any(|p| p == name))
+}
+
+/// Presses the control with `role` named `name`, as a screen reader's "click" does. For a name
+/// that controls of other roles share (a folder's tab, its tree row and its Home card).
+fn press_as(cx: &mut VisualTestContext, role: &str, name: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role(role)
+        .find(|n| n.label() == name)
+        .unwrap_or_else(|| panic!("no {role} named {name:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Click);
+    cx.run_until_parked();
+}
+
+/// Opens the Settings card `title` that expands, as a screen reader does with its header.
+fn expand_card(cx: &mut VisualTestContext, title: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role("Button")
+        .find(|n| n.label() == title)
+        .unwrap_or_else(|| panic!("no card named {title:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Expand);
+    cx.run_until_parked();
+}
+
+/// Shows the Settings category `title`, pressed in the category list.
+fn settings_category(cx: &mut VisualTestContext, title: &str) {
+    press_as(cx, "Tab", title);
+}
+
+/// Clicks the element drawn as `selector` with `modifiers` held.
+fn click_drawn_with(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    modifiers: gpui::Modifiers,
+) {
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"));
+    cx.simulate_click(bounds.center(), modifiers);
+    cx.run_until_parked();
+}
+
+/// A middle click on the element drawn as `selector` (opens a page in a tab behind).
+fn middle_click_drawn(cx: &mut VisualTestContext, selector: &'static str) {
+    use gpui::{Modifiers, MouseButton};
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"))
+        .center();
+    cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Opens Home from the sidebar's Home row; `new_tab`: with Ctrl held, in a new tab.
+fn open_home(cx: &mut VisualTestContext, new_tab: bool) {
+    let modifiers = if new_tab {
+        gpui::Modifiers::control()
+    } else {
+        gpui::Modifiers::none()
+    };
+    click_drawn_with(cx, "open-home", modifiers);
+}
+
+/// Opens the Recycle Bin from its row in the sidebar.
+fn open_recycle(cx: &mut VisualTestContext) {
+    press_as(cx, "TreeItem", &t!("recycle.title"));
+}
+
+/// Closes Settings from the sidebar's Settings row, which closes it while it is shown.
+fn close_settings(cx: &mut VisualTestContext) {
+    click_drawn(cx, "open-settings");
+}
+
 /// A fake bin with `names` (deleted from `C:\o`, newest first in the list), and the open
-/// Recycle Bin page once they are listed.
+/// Recycle Bin page once they are listed, read by a screen reader.
 fn open_recycle_page<'a>(
     cx: &'a mut TestAppContext,
     shell: &Arc<FakeShell>,
     names: &[&str],
-) -> (
-    Entity<Workspace>,
-    Entity<crate::recycle_bin::RecycleBin>,
-    &'a mut VisualTestContext,
-) {
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     *shell.recycled.lock() = names
@@ -1846,29 +2128,28 @@ fn open_recycle_page<'a>(
     let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(shell), r"C:\o");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\o"));
-    cx.update(|window, cx| {
-        ws.update(cx, |ws, cx| ws.open_recycle_for_test(window, cx));
+    recycle_bin::read_bin(cx);
+    open_recycle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.recycle_for_test()).is_some(),
+        "page should be open"
+    );
+    wait_screen(cx, "items not listed", |cx| {
+        recycle_bin::bin_rows(cx) == names
     });
-    let page = ws
-        .update(cx, |ws, _| ws.recycle_for_test())
-        .expect("page should be open");
-    let want: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-    wait_page(cx, &page, "items not listed", |p, _| {
-        p.items_for_test() == want
-    });
-    (ws, page, cx)
+    (ws, cx)
 }
 
-fn wait_page(
+/// Waits until `done` holds for what the window shows.
+fn wait_screen(
     cx: &mut VisualTestContext,
-    page: &Entity<crate::recycle_bin::RecycleBin>,
     what: &str,
-    pred: impl Fn(&crate::recycle_bin::RecycleBin, &App) -> bool,
+    done: impl Fn(&mut VisualTestContext) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
-        if page.update(cx, |p, cx| pred(p, cx)) {
+        if done(cx) {
             return;
         }
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
@@ -2105,6 +2386,16 @@ fn read_locale_keys(
     }
 }
 
+/// Reads the Settings page's own state (it is a view of its own); `None` while it is closed.
+fn read_settings<R>(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&crate::workspace::SettingsPanel, &App) -> R,
+) -> Option<R> {
+    let panel = ws.read_with(cx, |ws, _| ws.settings_panel_for_test())?;
+    Some(panel.read_with(cx, f))
+}
+
 fn settings(cx: &mut VisualTestContext) -> crate::settings::Settings {
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx)
@@ -2187,6 +2478,7 @@ fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
         synced: false,
         home,
         page: None,
+        other: serde_json::Map::new(),
     }
 }
 

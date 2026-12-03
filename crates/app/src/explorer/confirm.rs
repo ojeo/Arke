@@ -3,25 +3,27 @@
 //! keep some of their properties. The name conflict dialog of copies and moves
 //! (`conflict_dialog.rs`) keeps its state here too, so either one open owns the keyboard.
 //!
-//! Covers the whole window like Quick Look. Enter and Y confirm on the press, N cancels (the
-//! access keys of Explorer's dialogs) and Space confirms on the release
-//! (like a button in Windows), Esc or clicking outside cancels. The dialog owns the keyboard while
-//! it is open: nothing reaches the list behind it.
+//! Covers the whole window like Quick Look. As in File Explorer's dialogs (#564) the keyboard
+//! starts on the confirm button; Left, Right, Tab and Shift+Tab move it between the buttons (with
+//! the focus ring), Enter presses the button it is on and Space does on the release (like a button
+//! in Windows). Y confirms and N cancels wherever it is (the access keys of Explorer's dialogs);
+//! Esc or clicking outside cancels. The dialog owns the keyboard while it is open: nothing reaches
+//! the list behind it.
 //! Permanent delete always asks here, so the Windows copy engine never shows its own prompt.
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnimationExt, App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions,
-    anchored, deferred, div, point, prelude::*, px,
+    App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions, anchored,
+    deferred, point, prelude::*, px,
 };
 use rust_i18n::t;
 
 use super::Explorer;
 use super::ops::{OpFollowUp, PropertiesAsk};
-use crate::a11y::A11yExt as _;
+use crate::components::dialog::{DialogNext, DialogPrev};
 use crate::shell::FileOp;
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 actions!(explorer, [ConfirmOk, ConfirmCancel]);
 
@@ -34,7 +36,17 @@ pub(crate) fn bind_keys(cx: &mut App) {
         // The access keys of Explorer's Yes / No dialogs.
         KeyBinding::new("y", ConfirmOk, Some(CONTEXT)),
         KeyBinding::new("n", ConfirmCancel, Some(CONTEXT)),
+        // Like Explorer's: the arrows go from button to button as Tab does, round the dialog.
+        KeyBinding::new("left", DialogPrev, Some(CONTEXT)),
+        KeyBinding::new("right", DialogNext, Some(CONTEXT)),
     ]);
+}
+
+/// One of the dialog's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmButton {
+    Ok,
+    Cancel,
 }
 
 /// Operation to run on confirm.
@@ -51,6 +63,29 @@ pub(crate) enum ConfirmAction {
     /// Copy or move again, without the properties the destination can't keep, the items kept
     /// back for them; cancelling skips them (#613).
     DropProperties(Box<PropertiesAsk>),
+    /// Run a rename or a new item refused for lack of permission again, as administrator (#586).
+    /// Confirming keeps the dialog up while the system's prompt is: a "no" there comes back to
+    /// it, anything else closes it.
+    Elevate(Box<AdminDialog>),
+}
+
+/// The dialog asking to run a rename or a new item as administrator (#586).
+pub(crate) struct AdminDialog {
+    op: FileOp,
+    /// The item's kind, for its icon.
+    kind: arke_core::filetype::FileKind,
+    wait: AdminWait,
+}
+
+/// Where the dialog asking for administrator permission stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminWait {
+    /// It asks: Continue, or Cancel.
+    Asking,
+    /// Continue was pressed: the system's prompt is up, and the buttons wait.
+    Approving,
+    /// The operation ran (or failed as administrator): the dialog closes.
+    Finished,
 }
 
 impl ConfirmAction {
@@ -58,7 +93,7 @@ impl ConfirmAction {
     fn cancel_label(&self) -> SharedString {
         match self {
             Self::DropProperties(_) => t!("conflict.skip"),
-            Self::Op(..) | Self::NoBin { .. } => t!("confirm.cancel"),
+            Self::Op(..) | Self::NoBin { .. } | Self::Elevate(_) => t!("confirm.cancel"),
         }
         .into_owned()
         .into()
@@ -81,9 +116,26 @@ pub(crate) struct Confirm {
     /// Use the danger color for the confirm button (delete)
     danger: bool,
     action: ConfirmAction,
+    /// The dialog's own focus, which keeps Tab inside; it has the keyboard after a click on the
+    /// panel, and then the confirm button acts as the default.
     focus: FocusHandle,
-    /// Space went down in the dialog: its release confirms.
-    space_down: bool,
+    ok_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    /// Space went down on this button: drawn pressed, and its release presses it.
+    space_down: Option<ConfirmButton>,
+}
+
+impl Confirm {
+    /// The button the keyboard is on.
+    fn keyboard_on(&self, window: &Window) -> Option<ConfirmButton> {
+        if self.cancel_focus.is_focused(window) {
+            Some(ConfirmButton::Cancel)
+        } else if self.ok_focus.is_focused(window) || self.focus.is_focused(window) {
+            Some(ConfirmButton::Ok)
+        } else {
+            None
+        }
+    }
 }
 
 /// The confirmation dialog's own state: the one open and a cancelled one fading out. Only this
@@ -123,16 +175,19 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let ok_focus = cx.focus_handle();
+        // The keyboard starts on the confirm button, as in File Explorer.
+        window.focus(&ok_focus, cx);
         self.confirm_dialog.open = Some(Confirm {
             title: title.into(),
             body: body.into(),
             ok: ok.into(),
             danger,
             action,
-            focus,
-            space_down: false,
+            focus: cx.focus_handle(),
+            ok_focus,
+            cancel_focus: cx.focus_handle(),
+            space_down: None,
         });
         cx.notify();
     }
@@ -341,8 +396,112 @@ impl Explorer {
         );
     }
 
+    /// Asks about a rename or a new item refused for lack of permission (`admin_ask`, #586): run
+    /// it as administrator, or not. Closes the dialog once that has run. Called during render,
+    /// since the dialog takes focus, and only once no other dialog is open.
+    pub(super) fn poll_admin_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(confirm) = &self.confirm_dialog.open
+            && let ConfirmAction::Elevate(dialog) = &confirm.action
+            && dialog.wait == AdminWait::Finished
+        {
+            self.confirm_dialog.open = None;
+            window.focus(&self.list_focus, cx);
+            cx.notify();
+        }
+        if self.confirm_dialog.is_open() {
+            return;
+        }
+        let Some(op) = self.admin_ask.take() else {
+            return;
+        };
+        let kind = self.admin_item_kind(&op);
+        self.ask(
+            super::elevate::sentence(&op),
+            String::new(),
+            t!("elevate.continue").into_owned(),
+            false,
+            ConfirmAction::Elevate(Box::new(AdminDialog {
+                op,
+                kind,
+                wait: AdminWait::Asking,
+            })),
+            window,
+            cx,
+        );
+    }
+
+    /// The kind of the item the dialog asks about, for its icon: as listed here, or else by its
+    /// name.
+    fn admin_item_kind(&self, op: &FileOp) -> arke_core::filetype::FileKind {
+        use arke_core::filetype::{FileKind, file_kind, kind_for_extension};
+        let (path, name) = match op {
+            FileOp::NewFolder { .. } => return FileKind::Folder,
+            FileOp::NewFile { parent, name } => (parent.join(name), name.clone()),
+            FileOp::Rename { path, .. } => (path.clone(), item_name(path)),
+            FileOp::RenameMany { items } => match items.first() {
+                Some((path, _)) => (path.clone(), item_name(path)),
+                None => return FileKind::Other,
+            },
+            FileOp::Copy { .. } | FileOp::Move { .. } | FileOp::Delete { .. } => {
+                return FileKind::Other;
+            }
+        };
+        let listed = self
+            .model
+            .as_ref()
+            .filter(|model| path.parent() == Some(model.path.as_path()))
+            .and_then(|model| {
+                model
+                    .index_of(&name)
+                    .map(|ix| file_kind(&model.entries[ix]))
+            });
+        listed.unwrap_or_else(|| {
+            let ext = name
+                .rsplit_once('.')
+                .map_or("", |(_, ext)| ext)
+                .to_lowercase();
+            kind_for_extension(&ext)
+        })
+    }
+
+    /// The run the dialog asked for is over: a "no" at the system's prompt (`refused`) brings its
+    /// buttons back; anything else closes it (on the next frame, which has the window to give
+    /// the keyboard back to the list).
+    pub(super) fn admin_dialog_answered(&mut self, refused: bool) {
+        if let Some(confirm) = self.confirm_dialog.open.as_mut()
+            && let ConfirmAction::Elevate(dialog) = &mut confirm.action
+            && dialog.wait == AdminWait::Approving
+        {
+            dialog.wait = if refused {
+                AdminWait::Asking
+            } else {
+                AdminWait::Finished
+            };
+        }
+    }
+
+    /// The dialog asking for administrator permission waits on the system's prompt: its buttons,
+    /// Enter and Esc do nothing meanwhile.
+    pub(super) fn admin_dialog_waiting(&self) -> bool {
+        self.confirm_dialog.open.as_ref().is_some_and(
+            |c| matches!(&c.action, ConfirmAction::Elevate(d) if d.wait != AdminWait::Asking),
+        )
+    }
+
     /// Runs the open dialog's action.
     fn confirm_ok(&mut self, _: &ConfirmOk, window: &mut Window, cx: &mut Context<Self>) {
+        // Run as administrator: the dialog stays up, waiting on the system's prompt.
+        if let Some(confirm) = self.confirm_dialog.open.as_mut()
+            && let ConfirmAction::Elevate(dialog) = &mut confirm.action
+        {
+            if dialog.wait == AdminWait::Asking {
+                dialog.wait = AdminWait::Approving;
+                let op = dialog.op.clone();
+                self.run_elevated(op, None, Vec::new(), cx);
+            }
+            cx.notify();
+            return;
+        }
         let Some(confirm) = self.confirm_dialog.open.take() else {
             return;
         };
@@ -376,40 +535,83 @@ impl Explorer {
                 );
             }
             ConfirmAction::DropProperties(ask) => self.run_without_properties(*ask, cx),
+            ConfirmAction::Elevate(_) => {}
         }
         cx.notify();
     }
 
-    /// Space presses the dialog's confirm button, which acts on the release. The press is kept
-    /// from the list behind (Quick Look) and only counts if it began here.
-    fn confirm_key_down(
+    /// Presses `button`.
+    fn press_confirm_button(
         &mut self,
-        event: &gpui::KeyDownEvent,
-        _: &mut Window,
+        button: ConfirmButton,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "space"
-            && !event.keystroke.modifiers.modified()
-            && let Some(confirm) = self.confirm_dialog.open.as_mut()
-        {
-            // The button shows pressed while the key is down (a held key repeats: once).
-            if !std::mem::replace(&mut confirm.space_down, true) {
-                cx.notify();
-            }
-            cx.stop_propagation();
+        match button {
+            ConfirmButton::Ok => self.confirm_ok(&ConfirmOk, window, cx),
+            ConfirmButton::Cancel => self.confirm_cancel(&ConfirmCancel, window, cx),
         }
     }
 
-    /// Whether the dialog's confirm button is drawn pressed: Space is held down on it.
+    /// Space and Enter press the button the keyboard is on, never one it isn't on (#564): Enter on
+    /// the press, like a default button, Space on the release, like a button in Windows. Taken
+    /// before the button sees the key (the capture phase), so the button doesn't press itself
+    /// too, and kept from the list behind (Quick Look). Another key lets a held Space go.
+    fn confirm_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm) = self.confirm_dialog.open.as_mut() else {
+            return;
+        };
+        let plain = !event.keystroke.modifiers.modified();
+        match event.keystroke.key.as_str() {
+            "space" if plain => {
+                cx.stop_propagation();
+                // The button shows pressed while the key is down (a held key repeats: once).
+                if confirm.space_down.is_none()
+                    && let Some(button) = confirm.keyboard_on(window)
+                {
+                    confirm.space_down = Some(button);
+                    cx.notify();
+                }
+            }
+            "enter" if plain => {
+                if let Some(button) = confirm.keyboard_on(window) {
+                    cx.stop_propagation();
+                    self.press_confirm_button(button, window, cx);
+                }
+            }
+            _ => {
+                if confirm.space_down.take().is_some() {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Lets a held Space go without pressing anything.
+    fn let_space_go(&mut self, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.confirm_dialog.open.as_mut()
+            && confirm.space_down.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Whether a button of the dialog is drawn pressed: Space is held down on it.
     #[cfg(test)]
     pub(crate) fn confirm_pressed_for_test(&self) -> bool {
         self.confirm_dialog
             .open
             .as_ref()
-            .is_some_and(|c| c.space_down)
+            .is_some_and(|c| c.space_down.is_some())
     }
 
-    /// The release of a Space that went down in the dialog confirms.
+    /// The release of a Space that went down in the dialog presses the button it went down on,
+    /// if the keyboard is still there. A release alone presses nothing.
     fn confirm_key_up(
         &mut self,
         event: &gpui::KeyUpEvent,
@@ -419,11 +621,17 @@ impl Explorer {
         if event.keystroke.key != "space" {
             return;
         }
-        if let Some(confirm) = self.confirm_dialog.open.as_mut()
-            && std::mem::take(&mut confirm.space_down)
-        {
-            cx.stop_propagation();
-            self.confirm_ok(&ConfirmOk, window, cx);
+        let Some(confirm) = self.confirm_dialog.open.as_mut() else {
+            return;
+        };
+        let Some(pressed) = confirm.space_down.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        if confirm.keyboard_on(window) == Some(pressed) {
+            self.press_confirm_button(pressed, window, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -431,10 +639,15 @@ impl Explorer {
     /// once, since the operation starts right away. Items kept back for properties the
     /// destination can't keep are skipped, and reported as such.
     fn confirm_cancel(&mut self, _: &ConfirmCancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.admin_dialog_waiting() {
+            return;
+        }
         if let Some(mut confirm) = self.confirm_dialog.open.take() {
             let skipped = match &mut confirm.action {
                 ConfirmAction::DropProperties(ask) => Some(std::mem::take(&mut ask.failed)),
-                ConfirmAction::Op(..) | ConfirmAction::NoBin { .. } => None,
+                ConfirmAction::Op(..) | ConfirmAction::NoBin { .. } | ConfirmAction::Elevate(_) => {
+                    None
+                }
             };
             crate::motion::Leaving::start(
                 self,
@@ -495,127 +708,82 @@ impl Explorer {
     }
 
     /// The veil and the dialog: entering, or (`leaving`: the ghost's animation id) fading out.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the veil and the dialog are one element tree"
-    )]
     fn confirm_dialog(
         confirm: &Confirm,
         leaving: Option<gpui::ElementId>,
         viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let out = leaving.is_some();
+        use crate::components::{Button, Dialog, DialogButtons};
+        // Space is held on a button: it shows pressed, as under the mouse.
+        let pressed = if confirm.danger {
+            theme::danger_pressed()
+        } else {
+            theme::accent_pressed()
+        };
         // The veil covers the whole window (sidebar, tabs and title bar too) and, while the
         // dialog is open, takes every press, hover and wheel turn, so nothing behind it can be
         // clicked or changed (#368). Fading out, it lets them through like Quick Look's.
+        // Run as administrator (#586): the item it is about instead of a message, and while the
+        // system's prompt is up a line saying so, with the buttons waiting. Only its buttons or
+        // Esc close it.
+        let admin = match &confirm.action {
+            ConfirmAction::Elevate(dialog) => Some(dialog.as_ref()),
+            _ => None,
+        };
+        let waiting = admin.is_some_and(|d| d.wait != AdminWait::Asking);
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("confirm-veil")
-                    .when(!out, |d| {
-                        d.occlude().on_scroll(|_, _, cx| cx.stop_propagation())
-                    })
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::veil())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.confirm_cancel(&ConfirmCancel, window, cx);
+                Dialog::new("confirm", confirm.title.clone())
+                    .alert(true)
+                    .when(admin.is_none(), |d| d.message(confirm.body.clone()))
+                    .children(admin.map(|dialog| admin_item(dialog, waiting)))
+                    .viewport(viewport)
+                    .leaving(leaving)
+                    .key_context(CONTEXT)
+                    .focus_scope(&confirm.focus)
+                    .on_action(cx.listener(Self::confirm_ok))
+                    .on_action(cx.listener(Self::confirm_cancel))
+                    // A key bound to moving the focus reaches the dialog as its action, not as a
+                    // key: it lets a held Space go too, and the focus still moves.
+                    .capture_action(cx.listener(|this, _: &DialogNext, _, cx| {
+                        this.let_space_go(cx);
                     }))
-                    .child(
-                        div()
-                            .id("confirm")
-                            .a11y(gpui::Role::AlertDialog, confirm.title.clone())
-                            .aria_description(confirm.body.clone())
-                            .key_context(CONTEXT)
-                            .track_focus(&confirm.focus)
-                            .on_action(cx.listener(Self::confirm_ok))
-                            .on_action(cx.listener(Self::confirm_cancel))
-                            .on_key_down(cx.listener(Self::confirm_key_down))
-                            .on_key_up(cx.listener(Self::confirm_key_up))
-                            .w(crate::theme::scaled_px(420.))
-                            .p(theme::s_20())
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s_12())
-                            .rounded(theme::r_12())
-                            .bg(theme::overlay())
-                            .shadow(theme::elev_3())
-                            .ui_font()
-                            .text_size(theme::fs_14())
-                            .text_color(theme::text())
-                            // A click inside isn't one outside. A keyboard click (Space released
-                            // on the focused dialog) is left to `confirm_key_up`.
-                            .on_click(|event, _, cx| {
-                                if !event.is_keyboard() {
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .child(
-                                div()
-                                    .text_size(theme::fs_15())
-                                    .font_weight(theme::FW_STRONG)
-                                    .child(confirm.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::text_muted())
-                                    .child(confirm.body.clone()),
-                            )
-                            .child(
-                                div()
-                                    .pt(theme::s_8())
-                                    .flex()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap(theme::s_8())
-                                    .child(
-                                        dialog_button(
-                                            "confirm-cancel",
-                                            confirm.action.cancel_label(),
-                                            false,
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                                this.confirm_cancel(&ConfirmCancel, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        dialog_button(
-                                            "confirm-ok",
-                                            confirm.ok.clone(),
-                                            true,
-                                            confirm.danger,
-                                        )
-                                        // Space is held on it: pressed, as under the mouse.
-                                        .when(confirm.space_down, |d| d.opacity(0.8))
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                                this.confirm_ok(&ConfirmOk, window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .with_animation(
-                        leaving.unwrap_or_else(|| gpui::ElementId::Name("confirm-appear".into())),
-                        if out {
-                            crate::motion::exit()
-                        } else {
-                            crate::motion::enter()
-                        },
-                        move |el, t| {
-                            if out {
-                                crate::motion::slide_out(el, t, 0., 0.)
-                            } else {
-                                crate::motion::slide_in(el, t, 0., 0.)
-                            }
-                        },
+                    .capture_action(cx.listener(|this, _: &DialogPrev, _, cx| {
+                        this.let_space_go(cx);
+                    }))
+                    .capture_key_down(cx.listener(Self::confirm_key_down))
+                    .capture_key_up(cx.listener(Self::confirm_key_up))
+                    .when(admin.is_none(), |d| {
+                        d.on_dismiss(cx.listener(
+                            |this, _: &gpui::MouseDownEvent, window, cx| {
+                                this.confirm_cancel(&ConfirmCancel, window, cx);
+                            },
+                        ))
+                    })
+                    .buttons(
+                        DialogButtons::new(
+                            Button::new("confirm-cancel", confirm.action.cancel_label())
+                                .disabled(waiting)
+                                .track_focus(&confirm.cancel_focus)
+                                .when(confirm.space_down == Some(ConfirmButton::Cancel), |b| {
+                                    b.bg(theme::wash_strong())
+                                })
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_cancel(&ConfirmCancel, window, cx);
+                                })),
+                            Button::new("confirm-ok", confirm.ok.clone())
+                                .when(admin.is_some(), Button::uac_shield)
+                                .disabled(waiting)
+                                .track_focus(&confirm.ok_focus)
+                                .when(confirm.space_down == Some(ConfirmButton::Ok), |b| {
+                                    b.bg(pressed)
+                                })
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_ok(&ConfirmOk, window, cx);
+                                })),
+                        )
+                        .danger(confirm.danger),
                     ),
             ),
         )
@@ -624,23 +792,63 @@ impl Explorer {
     }
 }
 
-/// Dialog button: primary uses the accent color (danger for delete), the others are outlined.
-pub(super) fn dialog_button(
-    id: impl Into<gpui::ElementId>,
-    label: SharedString,
-    primary: bool,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::components::{Button, ButtonSize, ButtonVariant};
-    let variant = match (primary, danger) {
-        (true, true) => ButtonVariant::Danger,
-        (true, false) => ButtonVariant::Primary,
-        (false, _) => ButtonVariant::Standard,
+/// The item the dialog asking for administrator permission is about: its icon, its name and,
+/// fainter, the folder it is in; then, while the system's prompt is up, a line saying so.
+fn admin_item(dialog: &AdminDialog, waiting: bool) -> gpui::AnyElement {
+    let name = super::elevate::first_name(&dialog.op);
+    let parent = match &dialog.op {
+        FileOp::Rename { path, .. } => path.parent().map(std::path::Path::to_path_buf),
+        FileOp::RenameMany { items } => items.first().and_then(|(p, _)| p.parent().map(Into::into)),
+        FileOp::NewFolder { parent, .. } | FileOp::NewFile { parent, .. } => Some(parent.clone()),
+        FileOp::Copy { .. } | FileOp::Move { .. } | FileOp::Delete { .. } => None,
     };
-    Button::new(id, label)
-        .variant(variant)
-        .size(ButtonSize::Regular)
-        .into_div()
+    gpui::div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(theme::s_12())
+        .child(
+            gpui::div()
+                .debug_selector(|| "confirm-admin-item".to_owned())
+                .flex()
+                .items_center()
+                .gap(theme::s_12())
+                .child(super::kind_icon(dialog.kind, theme::icon_lg()))
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::s_2())
+                        .child(
+                            gpui::div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(name),
+                        )
+                        .children(parent.map(|parent| {
+                            gpui::div()
+                                .text_size(theme::fs_12())
+                                .text_color(theme::text_muted())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                // A long path keeps its end, the folder the item is in.
+                                .text_ellipsis_start()
+                                .child(parent.display().to_string())
+                        })),
+                ),
+        )
+        .when(waiting, |d| {
+            d.child(
+                gpui::div()
+                    .debug_selector(|| "confirm-admin-waiting".to_owned())
+                    .text_color(theme::text_muted())
+                    .child(t!("search.service_busy").into_owned()),
+            )
+        })
+        .into_any_element()
 }
 
 /// Whether a rename changes the extension (folders and case-only changes don't count).

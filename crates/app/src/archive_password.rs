@@ -6,15 +6,15 @@
 //! so it reads as the same dialog staying open.
 
 use gpui::{
-    AnimationExt, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, Subscription, Window, actions, div, prelude::*,
+    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    Subscription, Window, actions, div, prelude::*,
 };
 use rust_i18n::t;
 
 use crate::a11y::A11yExt as _;
-use crate::net_dialog::{button, field, label};
+use crate::net_dialog::{field, label};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 actions!(archive_password, [ArchivePasswordCancel]);
 
@@ -51,8 +51,10 @@ pub(crate) struct ArchivePasswordDialog {
     name: String,
     /// The last password didn't open it.
     wrong: bool,
-    /// Slides in: a first ask, not one after a wrong password.
+    /// Fades in: a first ask, not one after a wrong password.
     appear: bool,
+    /// Cancelled, and fading out until the window drops it.
+    leaving: bool,
     focus: FocusHandle,
     password: Entity<TextInput>,
     _input: Subscription,
@@ -84,6 +86,7 @@ impl ArchivePasswordDialog {
             name,
             wrong,
             appear: !wrong,
+            leaving: false,
             focus: cx.focus_handle(),
             password,
             _input: input,
@@ -119,26 +122,17 @@ impl ArchivePasswordDialog {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
         self.password.update(cx, |input, cx| input.set_text("", cx));
+        // The window keeps it a moment to fade out (`Workspace::on_archive_password`).
+        self.leaving = true;
         cx.emit(ArchivePasswordEvent::Closed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn type_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.password
-            .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_for_test(&mut self, cx: &mut Context<Self>) {
-        self.submit(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn wrong_for_test(&self) -> bool {
-        self.wrong
-    }
-
+    /// Whether it fades in. Kept for tests: the motion isn't in what a screen reader reads, and
+    /// tests run without animations.
     #[cfg(test)]
     pub(crate) const fn appears_for_test(&self) -> bool {
         self.appear
@@ -147,104 +141,50 @@ impl ArchivePasswordDialog {
 
 impl Render for ArchivePasswordDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = t!("archive_password.title").into_owned();
-        let panel = div()
-            .id("archive-password")
-            .a11y(gpui::Role::Dialog, title.clone())
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &ArchivePasswordCancel, _, cx| this.cancel(cx)))
-            // Clicks on the panel don't close it.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(theme::scaled_px(380.))
-            .p(theme::s_20())
-            .flex()
-            .flex_col()
-            .gap(theme::s_12())
-            .rounded(theme::r_12())
-            .bg(theme::overlay())
-            .shadow(theme::elev_3())
-            .ui_font()
-            .text_size(theme::fs_14())
-            .text_color(theme::text())
-            .child(
-                div()
-                    .text_size(theme::fs_15())
-                    .font_weight(theme::FW_STRONG)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_color(theme::text_muted())
-                    .child(t!("archive_password.intro", name = self.name).into_owned()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s_4())
-                    .child(label(t!("net.password").into_owned()))
-                    .child(field(&self.password, window, cx)),
-            )
-            .when(crate::a11y::active(), |d| {
-                d.child(crate::a11y::end_label_scope())
-            })
-            .when(self.wrong, |d| {
-                d.child(
-                    div()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::danger())
-                        .child(t!("archive_password.wrong").into_owned()),
-                )
-            })
-            .child(
-                div()
-                    .pt(theme::s_4())
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(theme::s_8())
-                    .child(
-                        button(
-                            "archive-password-cancel",
-                            t!("confirm.cancel").into_owned(),
-                            crate::components::ButtonVariant::Standard,
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                    )
-                    .child(
-                        button(
-                            "archive-password-ok",
-                            t!("archive_password.ok").into_owned(),
-                            crate::components::ButtonVariant::Primary,
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
-                    ),
-            );
-        // Backdrop: clicking outside cancels.
-        let veil = div()
-            .id("archive-password-veil")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::veil())
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel(cx)),
-            )
-            .child(panel);
-        if !self.appear {
-            return veil.into_any_element();
-        }
-        veil.with_animation(
-            "archive-password-appear",
-            crate::motion::enter(),
-            |el, t| crate::motion::slide_in(el, t, 0., 0.),
+        use crate::components::{Button, Dialog, DialogButtons, error_line};
+        Dialog::new(
+            "archive-password",
+            t!("archive_password.title").into_owned(),
         )
-        .into_any_element()
+        .appear(self.appear)
+        .leaving(self.leaving.then(|| "archive-password-leave".into()))
+        .key_context(CONTEXT)
+        .focus_scope(&self.focus)
+        .on_action(cx.listener(|this, _: &ArchivePasswordCancel, _, cx| this.cancel(cx)))
+        .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.cancel(cx)))
+        .child(
+            div()
+                .text_color(theme::text_muted())
+                .child(t!("archive_password.intro", name = self.name).into_owned()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::s_4())
+                .child(label(t!("net.password").into_owned()))
+                .child(field(&self.password, window, cx)),
+        )
+        .when(crate::a11y::active(), |d| {
+            d.child(crate::a11y::end_label_scope())
+        })
+        .when(self.wrong, |d| {
+            let wrong = t!("archive_password.wrong").into_owned();
+            // Read out as it appears: a screen reader user isn't left at an empty field.
+            d.child(
+                error_line(wrong.clone())
+                    .id("archive-password-wrong")
+                    .a11y_live(gpui::Role::Alert, wrong),
+            )
+        })
+        .buttons(DialogButtons::new(
+            Button::new("archive-password-cancel", t!("confirm.cancel").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+            Button::new(
+                "archive-password-ok",
+                t!("archive_password.ok").into_owned(),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
+        ))
     }
 }

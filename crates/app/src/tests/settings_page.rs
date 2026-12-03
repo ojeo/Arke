@@ -27,8 +27,7 @@ fn accent_hex_field_applies_complete_codes(cx: &mut TestAppContext) {
     set(cx, Accent::Color(0x8e_4ec6));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    let input = ws
-        .update(cx, |ws, _| ws.accent_input_for_test())
+    let input = read_settings(&ws, cx, |p, _| p.accent_input_for_test())
         .expect("settings page should have a hex field");
     assert_eq!(input.update(cx, |i, _| i.text().to_string()), "#8E4EC6");
     cx.update(|window, cx| {
@@ -90,7 +89,7 @@ fn settings_export_import_and_undo(cx: &mut TestAppContext) {
         path: sandbox.clone(),
         kind: PlaceKind::Folder(KnownFolder::Downloads),
     });
-    let (ws, cx) = setup_workspace_with(cx, fs, shell, r"C:\b");
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\b");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", |v| {
         loaded(r"C:\b")(v) && v.places.len() > 1
@@ -103,23 +102,26 @@ fn settings_export_import_and_undo(cx: &mut TestAppContext) {
             SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.density = d, cx));
         });
     };
-    let note = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.backup_note_for_test())
+    // The card's result line, as a screen reader hears it (with any other message read out).
+    let notes = |cx: &mut VisualTestContext| -> Vec<String> {
+        let screen = screen::Screen::read(cx);
+        screen
+            .nodes()
+            .filter(|n| matches!(n.role(), "Status" | "Alert"))
+            .map(|n| n.label().to_owned())
+            .collect()
     };
-    let wait_note = |ws: &Entity<Workspace>,
-                     cx: &mut VisualTestContext,
-                     what: &str,
-                     pred: &dyn Fn(&str) -> bool| {
+    let wait_note = |cx: &mut VisualTestContext, what: &str, pred: &dyn Fn(&str) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
-            if note(ws, cx).as_deref().is_some_and(pred) {
+            if notes(cx).iter().any(|n| pred(n.as_str())) {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for: {what} {:?}",
-                note(ws, cx)
+                notes(cx)
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -130,10 +132,10 @@ fn settings_export_import_and_undo(cx: &mut TestAppContext) {
     set_density(cx, Density::Compact);
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, Workspace::export_settings_for_test);
-    wait_note(&ws, cx, "export", &|n| {
-        n.starts_with(exported_prefix.as_str())
-    });
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("backup.title"));
+    press_as(cx, "Button", &t!("backup.export"));
+    wait_note(cx, "export", &|n| n.starts_with(exported_prefix.as_str()));
     let exported: Vec<PathBuf> = std::fs::read_dir(&sandbox)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -154,27 +156,28 @@ fn settings_export_import_and_undo(cx: &mut TestAppContext) {
 
     // Change, then import: back to the exported state.
     set_density(cx, Density::Comfortable);
-    ws.update(cx, |ws, cx| {
-        ws.import_settings_for_test(exported[0].clone(), cx);
-    });
-    wait_note(&ws, cx, "import", &|n| {
-        n.starts_with(imported_prefix.as_str())
-    });
+    browse_to_import(cx, &shell, exported[0].clone());
+    wait_note(cx, "import", &|n| n.starts_with(imported_prefix.as_str()));
     assert_eq!(density(cx), Density::Compact);
 
     // Undo restores the pre-import state.
-    ws.update(cx, Workspace::undo_import_for_test);
-    cx.run_until_parked();
+    press_as(cx, "Button", &t!("backup.undo"));
     assert_eq!(density(cx), Density::Comfortable);
 
     // Other JSON isn't applied.
     let other = sandbox.join("package.json");
     std::fs::write(&other, br#"{"name": "x"}"#).unwrap();
-    ws.update(cx, |ws, cx| ws.import_settings_for_test(other, cx));
-    wait_note(&ws, cx, "rejected", &|n| {
-        n.contains(&*t!("backup.not_arke"))
-    });
+    browse_to_import(cx, &shell, other);
+    wait_note(cx, "rejected", &|n| n.contains(&*t!("backup.not_arke")));
     assert_eq!(density(cx), Density::Comfortable);
+}
+
+/// Picks `path` in the file dialog that the backup card's Browse opens, and waits for the dialog
+/// (which runs off the UI thread) to be done.
+fn browse_to_import(cx: &mut VisualTestContext, shell: &FakeShell, path: PathBuf) {
+    shell.picks.lock().push(Some(path));
+    press_as(cx, "Button", &t!("settings.browse"));
+    wait_shell_in(cx, "the file dialog", || shell.picks.lock().is_empty());
 }
 
 /// Settings › Search: while "Search this PC" is off, the settings that depend on it are covered
@@ -184,13 +187,11 @@ fn search_settings_need_search_this_pc(cx: &mut TestAppContext) {
     use crate::settings::SettingsStore;
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     let skip_build = |cx: &mut VisualTestContext| settings(cx).search_skip_build_dirs;
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.search"), cx);
-    });
+    settings_category(cx, &t!("settings.search"));
     cx.run_until_parked();
     assert!(!settings(cx).global_search, "off by default");
     let click_switch = |cx: &mut VisualTestContext| {
@@ -222,13 +223,11 @@ fn the_wheel_over_dimmed_settings_scrolls_the_page(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(1200.), px(500.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.search"), cx);
-    });
+    settings_category(cx, &t!("settings.search"));
     cx.run_until_parked();
     assert!(!settings(cx).global_search, "off by default");
     let page = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.settings_scroll_for_test())
+        read_settings(&ws, cx, |p, _| p.scroll_for_test())
             .expect("settings should be open")
             .0
     };
@@ -258,7 +257,7 @@ fn an_outdated_search_service_offers_an_update(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
-    let (ws, cx) = setup_workspace_with(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\o");
+    let (_ws, cx) = setup_workspace_with(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\o");
     cx.update(|_, cx| {
         crate::global_search::GlobalSearch::init(
             Arc::clone(&fs) as Arc<dyn arke_core::Fs>,
@@ -271,9 +270,7 @@ fn an_outdated_search_service_offers_an_update(cx: &mut TestAppContext) {
     });
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.search"), cx);
-    });
+    settings_category(cx, &t!("settings.search"));
     let set = |cx: &mut VisualTestContext, outdated: Option<&str>| {
         cx.update(|_, cx| {
             let global = crate::global_search::GlobalSearch::global(cx).expect("global search");
@@ -310,9 +307,7 @@ fn the_settings_file_is_shown_in_arke(cx: &mut TestAppContext) {
     let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-    });
+    settings_category(cx, &t!("settings.about"));
     cx.run_until_parked();
     let button = cx
         .debug_bounds("reveal-settings")
@@ -340,16 +335,13 @@ fn the_report_card_copies_the_support_address(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
-    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
+    let (_ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
     // Tall enough that the whole card is in view.
     cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-        ws.expand_settings_card_for_test("report", cx);
-    });
-    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("report.title"));
     let copy = cx
         .debug_bounds("report-email-copy")
         .expect("the address has a Copy button");
@@ -373,17 +365,13 @@ fn the_wheel_over_the_report_scrolls_the_report_first(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(1200.), px(600.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-        ws.expand_settings_card_for_test("report", cx);
-    });
-    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("report.title"));
     let report: Vec<String> = (0..200).map(|i| format!("- line {i}")).collect();
     cx.update(|_, cx| Workspace::set_report_text_for_test(report.join("\n"), cx));
     cx.run_until_parked();
     let offsets = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.settings_scroll_for_test())
-            .expect("settings should be open")
+        read_settings(&ws, cx, |p, _| p.scroll_for_test()).expect("settings should be open")
     };
     let preview = |cx: &mut VisualTestContext| {
         cx.debug_bounds("report-preview")
@@ -435,12 +423,13 @@ fn browse_buttons_apply_the_chosen_file(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
-    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
+    let (_ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    let browse = |cx: &mut VisualTestContext, image: bool, pick: Option<&str>| {
+    // Browse on the card shown, with `pick` chosen in the dialog (`None`: Cancel).
+    let browse = |cx: &mut VisualTestContext, pick: Option<&str>| {
         shell.picks.lock().push(pick.map(PathBuf::from));
-        ws.update_in(cx, |ws, window, cx| ws.browse_for_test(image, window, cx));
+        press_as(cx, "Button", &t!("settings.browse"));
         let deadline = Instant::now() + Duration::from_secs(20);
         while !shell.picks.lock().is_empty() {
             assert!(Instant::now() < deadline, "file dialog never ran");
@@ -453,13 +442,15 @@ fn browse_buttons_apply_the_chosen_file(cx: &mut TestAppContext) {
         }
     };
 
-    browse(cx, true, None);
+    settings_category(cx, &t!("settings.appearance"));
+    expand_card(cx, &t!("settings.background"));
+    browse(cx, None);
     assert_eq!(
         settings(cx).background_image,
         None,
         "cancel changes nothing"
     );
-    browse(cx, true, Some(r"C:\pics\sky.png"));
+    browse(cx, Some(r"C:\pics\sky.png"));
     assert_eq!(
         settings(cx).background_image,
         Some(PathBuf::from(r"C:\pics\sky.png"))
@@ -467,7 +458,8 @@ fn browse_buttons_apply_the_chosen_file(cx: &mut TestAppContext) {
     let request = shell.pick_requests.lock().last().cloned().unwrap();
     assert!(request.patterns.contains("*.png"), "{request:?}");
 
-    browse(cx, false, Some(r"C:\tools\editor.exe"));
+    settings_category(cx, &t!("settings.context_menu"));
+    browse(cx, Some(r"C:\tools\editor.exe"));
     assert_eq!(
         settings(cx).open_with_extra,
         vec![PathBuf::from(r"C:\tools\editor.exe")]
@@ -483,12 +475,10 @@ fn browse_buttons_apply_the_chosen_file(cx: &mut TestAppContext) {
 fn uninstall_asks_before_removing(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-    });
+    settings_category(cx, &t!("settings.about"));
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("uninstall-open").is_some(),
@@ -498,29 +488,43 @@ fn uninstall_asks_before_removing(cx: &mut TestAppContext) {
         cx.debug_bounds("about-source").is_some() && cx.debug_bounds("about-licenses").is_some(),
         "the license line links to the source code and the license texts"
     );
-    ws.update_in(cx, Workspace::open_uninstall_for_test);
-    cx.run_until_parked();
-    assert_eq!(
-        ws.read_with(cx, |ws, _| ws.uninstall_ask_for_test()),
-        Some(false)
-    );
+    press_as(cx, "Button", &t!("uninstall.button"));
+    assert_eq!(uninstall_asked(cx), Some(false));
     assert!(cx.debug_bounds("uninstall-confirm").is_some());
     let keep = cx
         .debug_bounds("uninstall-keep")
         .expect("the keep settings box is drawn");
     cx.simulate_click(keep.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(
-        ws.read_with(cx, |ws, _| ws.uninstall_ask_for_test()),
-        Some(true)
-    );
+    assert_eq!(uninstall_asked(cx), Some(true));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert_eq!(ws.read_with(cx, |ws, _| ws.uninstall_ask_for_test()), None);
+    assert_eq!(uninstall_asked(cx), None);
     assert!(
         cx.debug_bounds("uninstall-open").is_some(),
         "Esc closes the dialog, not the settings page"
     );
+}
+
+/// Whether the Remove Arke confirmation is shown, as a screen reader finds it, and then whether
+/// its "Keep my settings" box is ticked.
+#[cfg(windows)]
+fn uninstall_asked(cx: &mut VisualTestContext) -> Option<bool> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let title = t!("uninstall.confirm_title");
+    let dialog = screen
+        .nodes()
+        .find(|n| matches!(n.role(), "Dialog" | "AlertDialog") && n.label() == title)?;
+    let keep = t!("uninstall.keep");
+    let ticked = dialog
+        .descendants()
+        .into_iter()
+        .find(|n| n.label() == keep)
+        .expect("the confirmation has the keep settings box")
+        .toggled()
+        == Some("True");
+    Some(ticked)
 }
 
 /// The first-run card stays in the bottom right while it slides in: the slide sets `left` and
@@ -575,4 +579,49 @@ fn first_run_card_can_be_dismissed(cx: &mut TestAppContext) {
     assert!(!s.start_menu && !s.autostart && s.start_menu_offered);
     assert!(s.onboarding_done, "not shown again on this first run");
     assert!(cx.debug_bounds("welcome").is_none());
+}
+
+/// Settings › Files › Copy and move: the dropdown for a drag with no key held opens on the current
+/// choice, and picking the other one changes the setting (the store writes it to disk).
+#[gpui::test]
+fn the_drag_default_dropdown_shows_and_changes_the_setting(cx: &mut TestAppContext) {
+    use crate::explorer::drop_policy::DragDefault;
+    use crate::settings::SettingsStore;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    // Tall enough that the whole Files page is in view.
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(4000.)));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.drag_default = DragDefault::Copy, cx);
+        });
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.files"));
+    cx.run_until_parked();
+    let cursor = |cx: &mut VisualTestContext| {
+        read_settings(&ws, cx, |p, _| p.dropdown_cursor_for_test())
+            .flatten()
+            .expect("the list is open")
+    };
+
+    let button = cx
+        .debug_bounds("drag-default")
+        .expect("the drag dropdown is drawn on the Files page");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cursor(cx), (1, false), "the list opens on \"Always copy\"");
+
+    cx.simulate_keystrokes("up");
+    assert_eq!(cursor(cx), (0, true));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(settings(cx).drag_default, DragDefault::Explorer);
+    assert_eq!(
+        read_settings(&ws, cx, |p, _| p.dropdown_cursor_for_test()).flatten(),
+        None,
+        "Enter closes the list"
+    );
 }

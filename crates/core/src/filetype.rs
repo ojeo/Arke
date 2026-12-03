@@ -5,7 +5,15 @@
 //! (extension only); only `.exe`, `.lnk` and `.ico`, whose icon is their content, ask the system
 //! about the file, and types the theme doesn't know ask it about the type ([`wants_type_icon`]).
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::SystemTime;
+
+use parking_lot::Mutex;
+
 use crate::entry::{Entry, EntryKind};
+use crate::fs::Fs;
 
 /// Coarse file category for icons, thumbnails and the type column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,6 +151,92 @@ pub fn can_video_thumbnail(entry: &Entry) -> bool {
         && kind_for_extension(entry.extension()) == FileKind::Video
 }
 
+/// Office documents (Word, Excel, PowerPoint and the like) get Windows' thumbnail, as File
+/// Explorer shows it: the picture the document carries, or one the installed office suite's
+/// thumbnail provider draws. Without one they keep their icon. Not cloud placeholders: making one
+/// reads the file.
+pub fn can_office_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && matches!(
+            kind_for_extension(entry.extension()),
+            FileKind::Document | FileKind::Spreadsheet | FileKind::Presentation
+        )
+}
+
+/// MPEG transport stream packets are this long; each starts with [`TS_SYNC`].
+const TS_PACKET: usize = 188;
+/// The sync byte that starts every transport stream packet.
+const TS_SYNC: u8 = 0x47;
+/// Bytes read to tell a transport stream: the start of the first three packets.
+pub const TS_SNIFF: u64 = (2 * TS_PACKET + 1) as u64;
+
+/// A `.ts` file may be TypeScript source or a video (an MPEG transport stream, as TV recorders
+/// and screen recorders save): only its first bytes tell ([`is_transport_stream`]). Like
+/// [`can_video_thumbnail`], never an online-only file. Big enough to hold three packets' starts.
+pub fn maybe_transport_stream(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size >= TS_SNIFF
+        && entry.extension() == "ts"
+}
+
+/// Whether a file's first [`TS_SNIFF`] bytes are an MPEG transport stream's: the sync byte at the
+/// start of the first three packets (TypeScript source would need a `G` at exactly those three
+/// places).
+pub fn is_transport_stream(head: &[u8]) -> bool {
+    head.len() >= TS_SNIFF as usize && (0..3).all(|packet| head[packet * TS_PACKET] == TS_SYNC)
+}
+
+/// A `.ts` file as listed: path, modified time, size. A file saved again is looked at again.
+type TsKey = (PathBuf, Option<SystemTime>, u64);
+/// `.ts` files already looked at ([`sniffed_kind`]): whether each is a transport stream.
+static TS_SEEN: LazyLock<Mutex<HashMap<TsKey, bool>>> = LazyLock::new(Mutex::default);
+/// Forgotten past this many.
+const TS_SEEN_MAX: usize = 4096;
+
+fn ts_key(path: &Path, entry: &Entry) -> TsKey {
+    (path.to_path_buf(), entry.modified, entry.size)
+}
+
+/// The file's kind, reading the first bytes of a `.ts` file to tell a recording (D703); other
+/// files by extension, as [`file_kind`]. Remembered for [`known_kind`]. Background threads only.
+pub fn sniffed_kind(fs: &dyn Fs, path: &Path, entry: &Entry) -> FileKind {
+    if !maybe_transport_stream(entry) {
+        return file_kind(entry);
+    }
+    let key = ts_key(path, entry);
+    let seen = TS_SEEN.lock().get(&key).copied();
+    let stream = seen.unwrap_or_else(|| {
+        let stream = fs
+            .read_head(path, TS_SNIFF)
+            .is_ok_and(|head| is_transport_stream(&head));
+        let mut seen = TS_SEEN.lock();
+        if seen.len() >= TS_SEEN_MAX {
+            seen.clear();
+        }
+        seen.insert(key, stream);
+        stream
+    });
+    if stream {
+        FileKind::Video
+    } else {
+        file_kind(entry)
+    }
+}
+
+/// The file's kind as far as it is known without reading it: a `.ts` file is a video once
+/// [`sniffed_kind`] found it to be one (its thumbnail or preview was loaded), else code. Safe on
+/// the UI thread.
+pub fn known_kind(path: &Path, entry: &Entry) -> FileKind {
+    if maybe_transport_stream(entry) && TS_SEEN.lock().get(&ts_key(path, entry)) == Some(&true) {
+        FileKind::Video
+    } else {
+        file_kind(entry)
+    }
+}
+
 /// Audio files get the cover art they hold as their thumbnail, from Windows like a video's frame
 /// (in the same separate process); one without cover art keeps its icon. Not cloud placeholders:
 /// reading the cover would download the file.
@@ -243,6 +337,55 @@ mod tests {
 
     fn file(name: &str, size: u64) -> Entry {
         Entry::new(name, EntryKind::File, size, None, 0)
+    }
+
+    /// Office documents ask Windows for a thumbnail; not empty ones, cloud placeholders or PDFs
+    /// (which Arke renders itself).
+    #[test]
+    fn office_documents_ask_windows() {
+        assert!(can_office_thumbnail(&file("Report.DOCX", 1000)));
+        assert!(can_office_thumbnail(&file("old.doc", 1000)));
+        assert!(can_office_thumbnail(&file("sheet.xlsx", 1000)));
+        assert!(can_office_thumbnail(&file("deck.pptx", 1000)));
+        assert!(!can_office_thumbnail(&file("empty.docx", 0)));
+        assert!(!can_office_thumbnail(&file("paper.pdf", 1000)));
+        assert!(!can_office_thumbnail(&file("notes.txt", 1000)));
+        assert!(!can_office_thumbnail(&Entry::new(
+            "a.docx",
+            EntryKind::File,
+            1000,
+            None,
+            0x40_0000
+        )));
+    }
+
+    /// `.ts` is TypeScript or a video: only big enough local files are looked at, and only a
+    /// sync byte at the start of each of the first three packets makes it a video.
+    #[test]
+    fn transport_streams_are_told_from_typescript() {
+        assert!(maybe_transport_stream(&file("Recording.TS", 10_000)));
+        assert!(!maybe_transport_stream(&file("app.ts", 100)));
+        assert!(!maybe_transport_stream(&file("clip.mp4", 10_000)));
+        assert!(!maybe_transport_stream(&Entry::new(
+            "rec.ts",
+            EntryKind::File,
+            10_000,
+            None,
+            0x40_0000
+        )));
+
+        let mut stream = vec![0xff; 3 * 188];
+        for packet in 0..3 {
+            stream[packet * 188] = 0x47;
+        }
+        assert!(is_transport_stream(&stream));
+        assert!(is_transport_stream(&stream[..TS_SNIFF as usize]));
+        assert!(!is_transport_stream(&stream[..TS_SNIFF as usize - 1]));
+        stream[376] = 0;
+        assert!(!is_transport_stream(&stream));
+
+        let source = "import { a } from './a';\n".repeat(20);
+        assert!(!is_transport_stream(source.as_bytes()));
     }
 
     /// OneDrive online-only files: no thumbnail and no system icon (both read the content,

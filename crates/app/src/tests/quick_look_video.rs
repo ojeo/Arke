@@ -27,7 +27,7 @@ fn look_at_videos<'a>(
 }
 
 fn shown(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Option<VideoShown> {
-    view.update(cx, |v, _| v.video_shown_for_test())
+    view.update(cx, |v, cx| v.preview.read(cx).video_shown_for_test())
 }
 
 /// The commands the fake host got for session `id`.
@@ -67,8 +67,8 @@ fn wait_for_command(
 /// Quick Look on a video playing, its start answered by the host.
 fn playing(cx: &mut VisualTestContext, view: &Entity<Explorer>, shell: &FakeShell, id: u64) {
     wait_for_command(cx, view, shell, (id, &Command::Play, 1));
-    wait_until(cx, view, "the video plays", |v| {
-        v.video_shown_for_test() == Some(VideoShown::Playing)
+    wait_until_app(cx, view, "the video plays", |v, cx| {
+        v.preview.read(cx).video_shown_for_test() == Some(VideoShown::Playing)
     });
 }
 
@@ -109,7 +109,7 @@ fn player_keys_send_commands(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("right");
     wait_for_command(cx, &view, &shell, (1, &Command::Seek { seconds: 5. }, 1));
     assert_eq!(
-        view.update(cx, |v, _| v.video_position_for_test()),
+        view.update(cx, |v, cx| v.preview.read(cx).video_position_for_test()),
         Some(5.)
     );
     cx.simulate_keystrokes("right right");
@@ -117,13 +117,17 @@ fn player_keys_send_commands(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left");
     wait_for_command(cx, &view, &shell, (1, &Command::Seek { seconds: 10. }, 1));
     assert_eq!(
-        view.update(cx, |v, _| v.video_position_for_test()),
+        view.update(cx, |v, cx| v.preview.read(cx).video_position_for_test()),
         Some(10.)
     );
     // The arrows seek; they don't move through the list.
     assert!(view.update(cx, |v, _| v.quick_look.open));
     assert_eq!(
-        view.update(cx, |v, _| v.preview.as_ref().map(|p| p.path.clone())),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .shown()
+            .map(|p| p.path.clone())),
         Some(PathBuf::from(r"C:\clips\trip.mp4"))
     );
 
@@ -149,12 +153,13 @@ fn player_keys_send_commands(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_host_error_falls_back_to_the_poster(cx: &mut TestAppContext) {
     let (view, _shell, cx) = look_at_videos(cx, &["nocodec.mp4", "noplayer.mp4"]);
-    wait_until(cx, &view, "the video failed", |v| {
-        v.video_shown_for_test() == Some(VideoShown::Failed)
+    wait_until_app(cx, &view, "the video failed", |v, cx| {
+        v.preview.read(cx).video_shown_for_test() == Some(VideoShown::Failed)
     });
-    wait_until(cx, &view, "the poster frame", |v| {
+    wait_until_app(cx, &view, "the poster frame", |v, cx| {
         v.preview
-            .as_ref()
+            .read(cx)
+            .shown()
             .is_some_and(|p| matches!(p.body, PreviewBody::Image { .. }))
     });
     cx.run_until_parked();
@@ -165,8 +170,8 @@ fn a_host_error_falls_back_to_the_poster(cx: &mut TestAppContext) {
     assert_eq!(shown(&view, cx), Some(VideoShown::Failed));
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "the next video", |v| {
-        v.video_shown_for_test() == Some(VideoShown::Unavailable)
+    wait_until_app(cx, &view, "the next video", |v, cx| {
+        v.preview.read(cx).video_shown_for_test() == Some(VideoShown::Unavailable)
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("ql-video-note").is_none(), "no note");
@@ -185,7 +190,11 @@ fn switching_items_closes_the_video(cx: &mut TestAppContext) {
     playing(cx, &view, &shell, 2);
     assert_eq!(commands_of(&shell, 2).first(), Some(&Command::Play));
     assert_eq!(
-        view.update(cx, |v, _| v.preview.as_ref().map(|p| p.path.clone())),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .shown()
+            .map(|p| p.path.clone())),
         Some(PathBuf::from(r"C:\clips\b.mkv"))
     );
 
@@ -193,6 +202,49 @@ fn switching_items_closes_the_video(cx: &mut TestAppContext) {
     wait_for_command(cx, &view, &shell, (2, &Command::Close, 1));
     assert_eq!(shown(&view, cx), None, "a text file plays nothing");
     assert!(commands_of(&shell, 3).is_empty(), "no third session");
+}
+
+/// A `.ts` file is TypeScript or a recording (MPEG transport stream, D703): Quick Look shows the
+/// source as text and plays the recording, told apart by their first bytes.
+#[gpui::test]
+fn a_ts_recording_plays_and_typescript_reads(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut stream = vec![0xff; 4 * 188];
+    for packet in 0..4 {
+        stream[packet * 188] = 0x47;
+    }
+    let source = "export const answer = 42;\n".repeat(40).into_bytes();
+    fs.insert_dir(
+        r"C:\clips",
+        vec![
+            file("app.ts", source.len() as u64),
+            file("tv.ts", stream.len() as u64),
+        ],
+    );
+    fs.set_content(r"C:\clips\app.ts", source);
+    fs.set_content(r"C:\clips\tv.ts", stream);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\clips");
+    wait_until(cx, &view, "load", loaded(r"C:\clips"));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    cx.simulate_keystrokes("down space");
+    wait_until_app(cx, &view, "the source shows as text", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
+            p.entry.name.as_ref() == "app.ts" && matches!(p.body, PreviewBody::Text { .. })
+        })
+    });
+    assert_eq!(shown(&view, cx), None, "TypeScript plays nothing");
+
+    cx.simulate_keystrokes("down");
+    playing(cx, &view, &shell, 1);
+    assert!(
+        shell
+            .video_thumbs
+            .lock()
+            .contains(&PathBuf::from(r"C:\clips\tv.ts")),
+        "its frame is the poster"
+    );
 }
 
 fn fullscreen(cx: &mut VisualTestContext) -> bool {
@@ -307,12 +359,17 @@ fn controls_hide_while_playing(cx: &mut TestAppContext) {
     let (view, shell, cx) = look_at_videos(cx, &["trip.mp4"]);
     playing(cx, &view, &shell, 1);
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| v.video_controls_shown_for_test()));
+    assert!(view.update(cx, |v, cx| {
+        v.preview.read(cx).video_controls_shown_for_test()
+    }));
 
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
     assert!(
-        !view.update(cx, |v, _| v.video_controls_shown_for_test()),
+        !view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .video_controls_shown_for_test()),
         "hidden"
     );
     assert!(cx.debug_bounds("ql-video-controls").is_none());
@@ -321,7 +378,10 @@ fn controls_hide_while_playing(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(picture, None, gpui::Modifiers::none());
     cx.run_until_parked();
     assert!(
-        view.update(cx, |v, _| v.video_controls_shown_for_test()),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .video_controls_shown_for_test()),
         "back"
     );
     assert!(cx.debug_bounds("ql-video-controls").is_some());
@@ -331,7 +391,10 @@ fn controls_hide_while_playing(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
     assert!(
-        view.update(cx, |v, _| v.video_controls_shown_for_test()),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .video_controls_shown_for_test()),
         "paused, they stay"
     );
 }
@@ -374,8 +437,8 @@ fn frames_do_not_render_the_pane(cx: &mut TestAppContext) {
             },
         );
     }
-    wait_until(cx, &view, "the last frame", |v| {
-        v.video_frame_for_test() == Some(29 % 3)
+    wait_until_app(cx, &view, "the last frame", |v, cx| {
+        v.preview.read(cx).video_frame_for_test() == Some(29 % 3)
     });
     cx.run_until_parked();
     assert_eq!(
@@ -392,8 +455,8 @@ fn frames_do_not_render_the_pane(cx: &mut TestAppContext) {
             position: 1.,
         },
     );
-    wait_until(cx, &view, "the new time", |v| {
-        v.video_position_for_test() == Some(1.)
+    wait_until_app(cx, &view, "the new time", |v, cx| {
+        v.preview.read(cx).video_position_for_test() == Some(1.)
     });
     cx.run_until_parked();
     assert!(
@@ -425,8 +488,8 @@ fn a_new_size_switches_the_ring(cx: &mut TestAppContext) {
             position: 0.,
         },
     );
-    wait_until(cx, &view, "the new ring's frame", |v| {
-        v.video_frame_for_test() == Some(2)
+    wait_until_app(cx, &view, "the new ring's frame", |v, cx| {
+        v.preview.read(cx).video_frame_for_test() == Some(2)
     });
     assert_eq!(shown(&view, cx), Some(VideoShown::Playing));
 }

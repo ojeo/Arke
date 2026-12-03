@@ -100,7 +100,7 @@ enum Group {
 
 /// The guide's state, shared by every window but shown in one.
 #[derive(Default)]
-struct Guide {
+pub(crate) struct Guide {
     /// Opened by hand (Settings, the palette, What's new); a first run shows it without this.
     reopened: bool,
     step: Step,
@@ -1510,13 +1510,5 @@ impl SettingsStore {
     pub(crate) fn set_first_run_for_test(&mut self, first_run: bool) {
         self.first_run = first_run;
         self.loaded = true;
-    }
-}
-
-#[cfg(test)]
-impl Workspace {
-    /// The guide's step (0 to 3) while it shows, `None` when closed.
-    pub(crate) fn guide_step_for_test(cx: &App) -> Option<usize> {
-        welcome_due(cx).then(|| cx.try_global::<Guide>().map_or(0, |g| g.step.index()))
     }
 }

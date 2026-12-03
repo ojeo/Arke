@@ -193,6 +193,97 @@ fn grid_view_loads_thumbnails_and_icons_without_blocking(cx: &mut TestAppContext
     fs.release_all();
 }
 
+/// A `.ts` file is a recording (MPEG transport stream) or TypeScript: in the grid only the one
+/// whose first bytes are a transport stream's asks Windows for a frame (D703).
+#[gpui::test]
+fn grid_view_tells_ts_recordings_from_typescript(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut stream = vec![0xff; 4 * 188];
+    for packet in 0..4 {
+        stream[packet * 188] = 0x47;
+    }
+    let source = "export const answer = 42;\n".repeat(40).into_bytes();
+    fs.insert_dir(
+        r"C:\rec703",
+        vec![
+            file("app.ts", source.len() as u64),
+            file("tv.ts", stream.len() as u64),
+        ],
+    );
+    fs.set_content(r"C:\rec703\app.ts", source);
+    fs.set_content(r"C:\rec703\tv.ts", stream);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\rec703");
+    wait_until(cx, &view, "load", loaded(r"C:\rec703"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![(PathBuf::from(r"C:\rec703\tv.ts"), MediaKind::Video)];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "recording's frame not loaded: {:?}",
+            loaded_media(&view, cx)
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        *shell.video_thumbs.lock(),
+        [PathBuf::from(r"C:\rec703\tv.ts")],
+        "TypeScript isn't sent to Windows"
+    );
+}
+
+/// Office documents get Windows' thumbnail in the grid, as in File Explorer; one Windows has none
+/// for keeps its icon.
+#[gpui::test]
+fn grid_view_shows_office_thumbnails(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\docs",
+        vec![
+            file("broken.docx", 100),
+            file("budget.xlsx", 100),
+            file("notes.txt", 100),
+            file("report.docx", 100),
+        ],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\docs");
+    wait_until(cx, &view, "load", loaded(r"C:\docs"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![
+        (PathBuf::from(r"C:\docs\budget.xlsx"), MediaKind::Video),
+        (PathBuf::from(r"C:\docs\report.docx"), MediaKind::Video),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected || shell.video_thumbs.lock().len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "office thumbnails not loaded: {:?}",
+            loaded_media(&view, cx)
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut asked = shell.video_thumbs.lock().clone();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(
+        asked,
+        [
+            PathBuf::from(r"C:\docs\broken.docx"),
+            PathBuf::from(r"C:\docs\budget.xlsx"),
+            PathBuf::from(r"C:\docs\report.docx"),
+        ],
+        "documents only"
+    );
+}
+
 /// Grid view: videos get a frame from the shell (asked off the UI thread), shown like a photo. A
 /// video without one keeps its type icon and isn't asked again when it scrolls back into view.
 #[gpui::test]

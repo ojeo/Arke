@@ -24,16 +24,17 @@ use std::sync::Arc;
 use arke_core::remote::{RemoteUrl, Scheme};
 use arke_remote::{HostKey, RemoteError, Remotes};
 use gpui::{
-    AnimationExt, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, SharedString, Subscription, Window, actions, div, prelude::*,
+    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    SharedString, Subscription, Window, actions, div, prelude::*, svg,
 };
 use rust_i18n::t;
 
 use crate::a11y::A11yExt as _;
+use crate::assets::Icon;
 use crate::settings::RemotePlace;
 use crate::shell::{NetConnect, Shell};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 actions!(net_dialog, [NetDialogCancel]);
 
@@ -84,6 +85,10 @@ struct PendingKey {
     changed: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of one dialog: key or password, remember, busy, leaving"
+)]
 pub(crate) struct NetDialog {
     kind: NetDialogKind,
     shell: Arc<dyn Shell>,
@@ -102,6 +107,8 @@ pub(crate) struct NetDialog {
     letter: Option<char>,
     remember: bool,
     busy: bool,
+    /// Cancelled, and fading out until the window drops it.
+    leaving: bool,
     error: Option<SharedString>,
     pending_key: Option<PendingKey>,
     /// Origin of a WebDAV server over plain http waiting for the user to allow it.
@@ -190,6 +197,7 @@ impl NetDialog {
             letter,
             remember: false,
             busy: false,
+            leaving: false,
             error: None,
             pending_key: None,
             pending_insecure: None,
@@ -222,7 +230,12 @@ impl NetDialog {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
         self.clear_password(cx);
+        // The window keeps it a moment to fade out (`Workspace::on_net_dialog`).
+        self.leaving = true;
         cx.emit(NetDialogEvent::Closed);
     }
 
@@ -496,6 +509,7 @@ impl NetDialog {
                             place: RemotePlace {
                                 url: folder.to_path(),
                                 key_file,
+                                other: serde_json::Map::new(),
                             },
                             save,
                         });
@@ -526,101 +540,11 @@ impl NetDialog {
         .detach();
     }
 
-    #[cfg(test)]
-    pub(crate) fn fill_for_test(
-        &mut self,
-        folder: &str,
-        user: &str,
-        password: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.folder
-            .update(cx, |i, cx| i.set_text(folder.to_owned(), cx));
-        self.user
-            .update(cx, |i, cx| i.set_text(user.to_owned(), cx));
-        self.password
-            .update(cx, |i, cx| i.set_text(password.to_owned(), cx));
-        self.submit(cx);
-    }
-
-    /// Fills the remote form (switching to `protocol`) and submits.
-    #[cfg(test)]
-    pub(crate) fn fill_remote_for_test(
-        &mut self,
-        protocol: Protocol,
-        host: &str,
-        port: &str,
-        user: &str,
-        password: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.protocol = protocol;
-        for (input, text) in [
-            (&self.host, host),
-            (&self.port, port),
-            (&self.user, user),
-            (&self.password, password),
-        ] {
-            input.update(cx, |i, cx| i.set_text(text.to_owned(), cx));
-        }
-        self.submit(cx);
-    }
-
-    /// Types into the remote form (switching to `protocol`) without submitting.
-    #[cfg(test)]
-    pub(crate) fn type_remote_for_test(
-        &mut self,
-        protocol: Protocol,
-        fields: [&str; 3],
-        cx: &mut Context<Self>,
-    ) {
-        self.protocol = protocol;
-        for (input, text) in [&self.host, &self.port, &self.path].into_iter().zip(fields) {
-            input.update(cx, |i, cx| i.set_text(text.to_owned(), cx));
-        }
-        cx.notify();
-    }
-
-    /// The port and folder shown dimmed because the Server field holds a URL.
-    #[cfg(test)]
-    pub(crate) fn url_values_for_test(&self, cx: &App) -> Option<(String, String)> {
-        self.url_in_host(cx)
-    }
-
-    /// The location the form describes.
+    /// The location the form describes. Kept for tests: it is only seen once it connects, and
+    /// the tests have no WebDAV server to connect to.
     #[cfg(test)]
     pub(crate) fn remote_url_for_test(&self, cx: &App) -> Result<RemoteUrl, String> {
         self.remote_url(cx)
-    }
-
-    /// What the Port input itself holds (kept while the URL wins).
-    #[cfg(test)]
-    pub(crate) fn port_text_for_test(&self, cx: &App) -> String {
-        self.port.read(cx).text().to_owned()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_for_test(&mut self, cx: &mut Context<Self>) {
-        self.submit(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn error_for_test(&self) -> Option<String> {
-        self.error.as_ref().map(ToString::to_string)
-    }
-
-    /// Whether the plain-http warning is waiting for the user's decision.
-    #[cfg(test)]
-    pub(crate) const fn pending_insecure_for_test(&self) -> bool {
-        self.pending_insecure.is_some()
-    }
-
-    /// Fingerprint waiting for confirmation and whether it changed.
-    #[cfg(test)]
-    pub(crate) fn pending_key_for_test(&self) -> Option<(String, bool)> {
-        self.pending_key
-            .as_ref()
-            .map(|p| (p.key.fingerprint.clone(), p.changed))
     }
 }
 
@@ -648,7 +572,14 @@ fn locked_field(id: &'static str, text: &str) -> gpui::Div {
         .overflow_hidden()
         .text_color(theme::text_disabled())
         .debug_selector(move || id.into())
-        .child(div().truncate().child(text.to_owned()))
+        // Read as "Port, 8080": the value that applies, under the field's label.
+        .child(
+            div()
+                .id(id)
+                .a11y_row_text(text.to_owned().into())
+                .truncate()
+                .child(text.to_owned()),
+        )
 }
 
 /// Label above a field.
@@ -659,21 +590,6 @@ fn labeled(text: impl Into<SharedString>, input: gpui::Div) -> gpui::Div {
         .gap(theme::s_4())
         .child(label(text))
         .child(input)
-}
-
-/// A dialog button, at the dialog size. One that isn't `enabled` is gray with no hover; a click
-/// handler added to it still runs, so the caller checks for itself.
-pub(crate) fn button(
-    id: &'static str,
-    text: impl Into<SharedString>,
-    variant: crate::components::ButtonVariant,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    crate::components::Button::new(id, text)
-        .variant(variant)
-        .size(crate::components::ButtonSize::Regular)
-        .disabled(!enabled)
-        .into_div()
 }
 
 /// One choice in a row of chips (drive letters, protocol, sign-in method).
@@ -704,6 +620,47 @@ fn chip(
             d.text_color(theme::text_muted())
                 .hover(|s| s.bg(theme::wash_strong()))
         })
+        .child(text)
+}
+
+/// The bold first line of a warning box. In the danger color it starts with an icon, so it
+/// doesn't rely on the color alone.
+fn warning_title(text: String, danger: bool) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::s_6())
+        .font_weight(theme::FW_STRONG)
+        .when(danger, |d| {
+            d.text_color(theme::danger()).child(
+                svg()
+                    .path(Icon::Info.path())
+                    .flex_none()
+                    .size(theme::icon())
+                    .text_color(theme::danger()),
+            )
+        })
+        .child(text)
+}
+
+/// A warning's title, read out as it appears: the dialog's button changes with it, and a screen
+/// reader user needs to know why before pressing it.
+fn warning(id: &'static str, title: String, danger: bool) -> gpui::Stateful<gpui::Div> {
+    warning_title(title.clone(), danger)
+        .id(id)
+        .a11y_live(gpui::Role::Alert, title)
+}
+
+/// A warning's muted body text, readable by a screen reader.
+fn warning_body(id: &'static str, text: String) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .a11y_text({
+            let text = text.clone();
+            move || text
+        })
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
         .child(text)
 }
 
@@ -912,18 +869,15 @@ impl NetDialog {
                 .gap(theme::s_4())
                 .rounded(theme::r_8())
                 .bg(theme::danger_surface())
-                .child(
-                    div()
-                        .font_weight(theme::FW_STRONG)
-                        .text_color(theme::danger())
-                        .child(t!("net.insecure_title").into_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_muted())
-                        .child(t!("net.insecure_body").into_owned()),
-                ),
+                .child(warning(
+                    "net-insecure-title",
+                    t!("net.insecure_title").into_owned(),
+                    true,
+                ))
+                .child(warning_body(
+                    "net-insecure-body",
+                    t!("net.insecure_body").into_owned(),
+                )),
         )
     }
 
@@ -941,6 +895,7 @@ impl NetDialog {
                 t!("net.key_new_body").into_owned(),
             )
         };
+        let fingerprint = format!("{} {}", pending.key.algorithm, pending.key.fingerprint);
         Some(
             div()
                 .p(theme::s_12())
@@ -950,41 +905,29 @@ impl NetDialog {
                 .rounded(theme::r_8())
                 .when(pending.changed, |d| d.bg(theme::danger_surface()))
                 .when(!pending.changed, |d| d.bg(theme::wash()))
+                .child(warning("net-key-title", title, pending.changed))
+                .child(warning_body("net-key-body", body))
                 .child(
-                    div()
-                        .font_weight(theme::FW_STRONG)
-                        .when(pending.changed, |d| d.text_color(theme::danger()))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_muted())
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .text_size(theme::fs_12())
-                        .font_family("Cascadia Mono")
-                        .child(format!(
-                            "{} {}",
-                            pending.key.algorithm, pending.key.fingerprint
-                        )),
+                    theme::type_mono(div())
+                        .id("net-key-fingerprint")
+                        .a11y_text({
+                            let fingerprint = fingerprint.clone();
+                            move || fingerprint
+                        })
+                        .child(fingerprint),
                 ),
         )
     }
 }
 
 impl Render for NetDialog {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the dialog's element tree reads top to bottom"
-    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::components::{
+            Button, Checkbox, Dialog, DialogButtons, DialogWidth, Link, error_line,
+        };
         let (title, intro, ok) = self.texts();
         let is_map = matches!(self.kind, NetDialogKind::Map { .. });
         let remote = self.is_remote();
-        let remember = self.remember;
         let (ok, ok_danger) = match &self.pending_key {
             Some(p) if p.changed => (t!("net.key_replace").into_owned(), true),
             Some(_) => (t!("net.key_trust").into_owned(), false),
@@ -993,31 +936,41 @@ impl Render for NetDialog {
             }
             None => (ok, false),
         };
-        let panel = div()
-            .id("net-dialog")
-            .a11y(gpui::Role::Dialog, title.clone())
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &NetDialogCancel, _, cx| this.cancel(cx)))
-            // Clicks on the panel don't close it.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(crate::theme::scaled_px(440.))
-            .p(theme::s_20())
-            .flex()
-            .flex_col()
-            .gap(theme::s_12())
-            .rounded(theme::r_12())
-            .bg(theme::overlay())
-            .shadow(theme::elev_3())
-            .ui_font()
-            .text_size(theme::fs_14())
-            .text_color(theme::text())
-            .child(
-                div()
-                    .text_size(theme::fs_15())
-                    .font_weight(theme::FW_STRONG)
-                    .child(title),
+        let this = cx.entity().downgrade();
+        let buttons = DialogButtons::new(
+            Button::new("net-cancel", t!("confirm.cancel").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+            Button::new(
+                "net-ok",
+                if self.busy {
+                    t!("net.connecting").into_owned()
+                } else {
+                    ok
+                },
             )
+            // While connecting it can't be pressed again (`submit` waits).
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
+        )
+        .danger(ok_danger)
+        .when(is_map && !remote, |d| {
+            d.child(
+                Link::new("net-system-dialog", t!("net.use_system").into_owned())
+                    .key_stop()
+                    .text_size(theme::fs_12())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.clear_password(cx);
+                        cx.emit(NetDialogEvent::UseSystemDialog);
+                    })),
+            )
+        });
+        Dialog::new("net-dialog", title)
+            .width(DialogWidth::Form)
+            .leaving(self.leaving.then(|| "net-dialog-leave".into()))
+            .key_context(CONTEXT)
+            .focus_scope(&self.focus)
+            .on_action(cx.listener(|this, _: &NetDialogCancel, _, cx| this.cancel(cx)))
+            .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.cancel(cx)))
             .when(is_map, |d| d.child(self.render_protocols(cx)))
             .child(div().text_color(theme::text_muted()).child(intro))
             .when(!remote, |d| d.child(self.render_smb_fields(window, cx)))
@@ -1026,113 +979,27 @@ impl Render for NetDialog {
                 d.child(crate::a11y::end_label_scope())
             })
             .child(
-                div()
-                    .id("net-remember")
-                    .a11y(gpui::Role::CheckBox, t!("net.remember"))
-                    .aria_toggled(crate::a11y::toggled(remember))
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(theme::icon())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(theme::r_4())
-                            .border_1()
-                            .when(remember, |d| {
-                                d.bg(theme::signal()).border_color(theme::signal()).child(
-                                    gpui::svg()
-                                        .path(crate::assets::Icon::Check.path())
-                                        .size(theme::icon_sm())
-                                        .text_color(theme::on_signal()),
-                                )
-                            })
-                            .when(!remember, |d| d.border_color(theme::line_strong())),
-                    )
-                    .child(t!("net.remember").into_owned())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.remember = !this.remember;
+                Checkbox::new(
+                    "net-remember",
+                    t!("net.remember").into_owned(),
+                    self.remember,
+                )
+                .key_stop()
+                .on_toggle(move |want, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.remember = want;
                         cx.notify();
-                    })),
+                    });
+                }),
             )
             .children(self.render_host_key())
             .children(self.render_insecure())
+            // Read out as it appears, so a failed connection is heard and not only seen.
             .children(self.error.clone().map(|error| {
-                div()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::danger())
-                    .child(error)
+                error_line(error.clone())
+                    .id("net-error")
+                    .a11y_live(gpui::Role::Alert, error)
             }))
-            .child(
-                div()
-                    .pt(theme::s_4())
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .when(is_map && !remote, |d| {
-                        d.child(
-                            div()
-                                .id("net-system-dialog")
-                                .a11y(gpui::Role::Link, t!("net.use_system"))
-                                .text_size(theme::fs_12())
-                                .text_color(theme::text_subtle())
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme::text()))
-                                .child(t!("net.use_system").into_owned())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.clear_password(cx);
-                                    cx.emit(NetDialogEvent::UseSystemDialog);
-                                })),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        button(
-                            "net-cancel",
-                            t!("confirm.cancel").into_owned(),
-                            crate::components::ButtonVariant::Standard,
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                    )
-                    .child(
-                        button(
-                            "net-ok",
-                            if self.busy {
-                                t!("net.connecting").into_owned()
-                            } else {
-                                ok
-                            },
-                            if ok_danger {
-                                crate::components::ButtonVariant::Danger
-                            } else {
-                                crate::components::ButtonVariant::Primary
-                            },
-                            // While connecting it can't be pressed again (`submit` waits).
-                            !self.busy,
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
-                    ),
-            );
-        // Backdrop: clicking outside cancels.
-        div()
-            .id("net-dialog-veil")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::veil())
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.cancel(cx)),
-            )
-            .child(panel)
-            .with_animation("net-dialog-appear", crate::motion::enter(), |el, t| {
-                crate::motion::slide_in(el, t, 0., 0.)
-            })
+            .buttons(buttons)
     }
 }

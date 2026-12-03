@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arke_core::Entry;
-use arke_core::filetype::{FileKind, file_kind};
+use arke_core::filetype::{FileKind, known_kind};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, WeakEntity, Window, canvas, div,
@@ -39,7 +39,9 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use super::{Explorer, Preview, floating, open_button};
+use super::Preview;
+use super::pane::PreviewPane;
+use super::quick_look::{floating, open_button};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::theme;
@@ -175,7 +177,8 @@ impl Default for Sound {
 /// Whether Quick Look plays this item: a local video with content (an online-only file isn't
 /// downloaded by looking at it, and servers' files aren't Windows').
 fn plays(path: &Path, entry: &Entry) -> bool {
-    file_kind(entry) == FileKind::Video
+    // A `.ts` recording once its preview has read it (D703).
+    known_kind(path, entry) == FileKind::Video
         && !entry.is_dir_like()
         && !entry.is_cloud_placeholder()
         && entry.size > 0
@@ -198,7 +201,7 @@ fn ring(handles: Vec<u64>, width: u32, height: u32) -> gpui::SharedTexture {
     }
 }
 
-impl Explorer {
+impl PreviewPane {
     /// Called on every render: starts the video Quick Look shows, or closes the one it no longer
     /// shows, and makes the window's fullscreen follow the player's. Compares two paths when
     /// nothing changed.
@@ -206,7 +209,7 @@ impl Explorer {
         let wanted = self
             .preview
             .as_ref()
-            .filter(|_| self.quick_look.open)
+            .filter(|_| self.props.look_open)
             .filter(|p| plays(&p.path, &p.entry))
             .map(|p| p.path.as_path());
         let current = self.previewer.video.as_ref().map(|v| v.path.as_path());
@@ -225,7 +228,7 @@ impl Explorer {
     /// The window goes fullscreen while the player is asked to be, and comes back (as it was)
     /// once it isn't, or once there's no video to show.
     fn sync_fullscreen(&mut self, window: &mut Window) {
-        let ready = self.quick_look.open && self.video_ready();
+        let ready = self.props.look_open && self.video_ready();
         let full = &mut self.previewer.full;
         if full.wanted && ready {
             if !full.active {
@@ -247,7 +250,7 @@ impl Explorer {
     }
 
     fn start_video(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let scale = self.measured.screen.1;
+        let scale = self.props.screen.1;
         let device = |v: Pixels| (f32::from(v) * scale).ceil().max(1.) as u32;
         // Fullscreen is the screen's size: frames are made for the larger of the two.
         let screen = window
@@ -519,7 +522,7 @@ impl Explorer {
 
     /// The video Quick Look plays, when it is ready.
     fn playing_video(&mut self) -> Option<(&VideoSession, &mut Playback)> {
-        if !self.quick_look.open {
+        if !self.props.look_open {
             return None;
         }
         let view = self.previewer.video.as_mut()?;
@@ -664,7 +667,7 @@ impl Explorer {
     /// F, the fullscreen button and a double click on the picture: in or out of fullscreen.
     /// Returns whether there was a video to do it to.
     pub(in crate::explorer) fn video_toggle_fullscreen(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.quick_look.open || !self.video_ready() {
+        if !self.props.look_open || !self.video_ready() {
             return false;
         }
         let full = &mut self.previewer.full;
@@ -687,7 +690,7 @@ impl Explorer {
 
     /// Whether the player fills the window.
     pub(super) fn video_fullscreen(&self) -> bool {
-        self.previewer.full.wanted && self.quick_look.open && self.video_ready()
+        self.previewer.full.wanted && self.props.look_open && self.video_ready()
     }
 
     /// The volume slider: `level` 0 to 1; moving it up unmutes.
@@ -1004,7 +1007,7 @@ impl Explorer {
 
 /// The seek bar over the player's buttons, with the time under the pointer above it while the
 /// pointer is on it or drags it.
-fn video_seek_row(view: &VideoView, play: &Playback, this: WeakEntity<Explorer>) -> Div {
+fn video_seek_row(view: &VideoView, play: &Playback, this: WeakEntity<PreviewPane>) -> Div {
     let duration = play.duration.filter(|d| *d > 0.);
     let fraction = duration.map_or(0., |d| (play.position / d) as f32);
     let seek = track(&view.seek, fraction, this, |this, fraction, cx| {
@@ -1063,7 +1066,7 @@ fn player_button(
         .rounded(theme::r_8())
         .cursor_pointer()
         .hover(|s| s.bg(theme::video_wash()))
-        .tooltip(crate::explorer::tooltip(tip))
+        .tooltip(crate::workspace::tooltip(tip))
         .on_click(move |e, window, cx| {
             on_click(e, window, cx);
             cx.stop_propagation();
@@ -1077,7 +1080,7 @@ fn player_button(
 }
 
 /// What dragging a [`track`] does with the position under the pointer (0 to 1).
-type Slide = fn(&mut Explorer, f32, &mut Context<Explorer>);
+type Slide = fn(&mut PreviewPane, f32, &mut Context<PreviewPane>);
 
 /// A thin light bar at `fraction` (0 to 1): a translucent track, the part up to the position in
 /// full ink. Under the pointer it thickens and shows a knob; pressing anywhere jumps there, and
@@ -1085,7 +1088,7 @@ type Slide = fn(&mut Explorer, f32, &mut Context<Explorer>);
 fn track(
     state: &Rc<Track>,
     fraction: f32,
-    this: WeakEntity<Explorer>,
+    this: WeakEntity<PreviewPane>,
     slide: Slide,
 ) -> impl IntoElement {
     let fraction = if fraction.is_finite() {

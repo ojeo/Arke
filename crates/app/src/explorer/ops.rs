@@ -210,6 +210,19 @@ pub(crate) struct CutMarks {
 
 impl Global for CutMarks {}
 
+/// A rename sent to the copy engine and not finished yet. The list still shows the old name
+/// until the watcher reports the new one, so an item opened in that moment (Enter or a double
+/// click right after naming a new folder) would open a path that is about to be gone: it opens
+/// under its new name once the rename is done instead.
+pub(crate) struct RenameInFlight {
+    /// The item, by the name it had.
+    pub(crate) from: PathBuf,
+    /// Where it goes.
+    pub(crate) to: PathBuf,
+    /// Opened meanwhile: whether it is a folder (entered) or not (opened).
+    pub(crate) open: Option<bool>,
+}
+
 /// Item being renamed in place in the list.
 pub(crate) struct Renaming {
     pub(crate) name: Arc<str>,
@@ -285,6 +298,9 @@ pub(crate) struct OpFollowUp {
     /// It ran as administrator (#586): a failure offers neither Retry nor running it as
     /// administrator again.
     elevated: bool,
+    /// It was to run as administrator, and the system's permission prompt was answered no: nothing
+    /// ran, and the card or the dialog asks again.
+    refused: bool,
     /// For a copy or move, the items that failed only because the destination can't keep some
     /// of their properties, placed to run again without them ([`lossy_rerun`]): Arke asks about
     /// them instead of reporting them.
@@ -466,20 +482,20 @@ type JobOutcome = (
 /// own, a Keep both name, or for a folder that merged, the folder's. A copy beside itself is
 /// named by the system, so it isn't known.
 fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
-    use arke_core::path::compare_key;
+    use arke_core::path::key as path_key;
     let (FileOp::Copy { sources, dest } | FileOp::Move { sources, dest }) = &settled.op else {
         return Vec::new();
     };
-    let home = compare_key(dest);
+    let home = path_key(dest);
     let tops: std::collections::HashMap<String, &Landing> = settled
         .items
         .iter()
-        .filter(|item| compare_key(&item.folder) == home)
-        .map(|item| (compare_key(&item.source), &item.landing))
+        .filter(|item| path_key(&item.folder) == home)
+        .map(|item| (path_key(&item.source), &item.landing))
         .collect();
     sources
         .iter()
-        .filter_map(|source| match tops.get(&compare_key(source)) {
+        .filter_map(|source| match tops.get(&path_key(source)) {
             Some(Landing::Renamed(name)) => Some(Arc::from(name.as_str())),
             Some(Landing::Duplicate) => None,
             _ => source
@@ -493,18 +509,18 @@ fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
 /// copies beside themselves, which the system named, the copies it reported making that are
 /// nobody else's ([`pair_copies`]).
 fn settled_copies(settled: &SettledOp, created: &[PathBuf]) -> Vec<(PathBuf, Option<PathBuf>)> {
-    use arke_core::path::compare_key;
+    use arke_core::path::key as path_key;
     let FileOp::Copy { dest, .. } = &settled.op else {
         return Vec::new();
     };
     let known: HashSet<String> = settled
         .items
         .iter()
-        .filter_map(|item| item.target().map(|t| compare_key(&t)))
+        .filter_map(|item| item.target().map(|t| path_key(&t)))
         .collect();
     let others: Vec<PathBuf> = created
         .iter()
-        .filter(|c| !known.contains(&compare_key(c)))
+        .filter(|c| !known.contains(&path_key(c)))
         .cloned()
         .collect();
     let beside: Vec<PathBuf> = settled
@@ -547,10 +563,15 @@ impl JobEnv {
     }
 
     /// Settles the name conflicts of a copy or move with the user before it runs (see
-    /// `conflicts.rs`): `Err` with how the job ends when it was cancelled or nothing is left to
-    /// do. Background thread.
-    fn settle(&self, op: &FileOp, progress: &Arc<OpProgress>) -> Result<SettledOp, OpOutcome> {
-        super::conflicts::settle_with_user(op, &*self.fs, progress, &self.asks)?
+    /// `conflicts.rs`), as `earlier` answered them when they are the same: `Err` with how the job
+    /// ends when it was cancelled or nothing is left to do. Background thread.
+    fn settle(
+        &self,
+        op: &FileOp,
+        progress: &Arc<OpProgress>,
+        earlier: &[(super::conflicts::Conflict, super::conflicts::Choice)],
+    ) -> Result<SettledOp, OpOutcome> {
+        super::conflicts::settle_with_user(op, &*self.fs, progress, &self.asks, earlier)?
             .ok_or(OpOutcome::Done)
     }
 
@@ -587,7 +608,7 @@ impl JobEnv {
             return (result, undo, false, None, None);
         }
         // Once its turn has come, so what it reads is what the destination holds when it runs.
-        let settled = match self.settle(op, progress) {
+        let settled = match self.settle(op, progress, &[]) {
             Ok(settled) => settled,
             // Nothing is left to do (everything skipped): nothing landed.
             Err(OpOutcome::Done) => {
@@ -649,12 +670,14 @@ impl JobEnv {
     }
 
     /// Runs an operation as administrator after waiting for its turn on the drives it touches;
-    /// a copy or move settles its name conflicts with the user first. Also returns, for a copy or
-    /// move, the names its items landed under. Background thread.
+    /// a copy or move settles its name conflicts with the user first, without asking again about
+    /// those the user answered when it ran without permission (`earlier`). Also returns, for a
+    /// copy or move, the names its items landed under. Background thread.
     fn run_elevated(
         &self,
         op: &FileOp,
         progress: &Arc<OpProgress>,
+        earlier: &[(super::conflicts::Conflict, super::conflicts::Choice)],
     ) -> (Result<OpOutcome, ShellError>, Option<Vec<Arc<str>>>) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _turn = match self.turn(&op_paths(op), progress) {
@@ -662,7 +685,7 @@ impl JobEnv {
                 Err(outcome) => return (Ok(outcome), None),
             };
             let settled = if matches!(op, FileOp::Copy { .. } | FileOp::Move { .. }) {
-                match self.settle(op, progress) {
+                match self.settle(op, progress, earlier) {
                     Ok(settled) => settled,
                     Err(outcome) => return (Ok(outcome), None),
                 }
@@ -832,10 +855,7 @@ fn too_big(failure: &crate::shell::ItemFailure) -> bool {
 fn reruns(rerun: &SettledOp, failure: &crate::shell::ItemFailure) -> bool {
     failure.reason == arke_core::failure::FailReason::PropertiesLost
         && rerun.items.iter().any(|item| {
-            arke_core::path::is_same_or_inside(
-                &arke_core::path::unverbatim(&failure.path),
-                &item.source,
-            )
+            arke_core::path::is_within(&arke_core::path::unverbatim(&failure.path), &item.source)
         })
 }
 
@@ -854,7 +874,7 @@ pub(crate) fn lossy_rerun(
     failed: &[crate::shell::ItemFailure],
 ) -> Option<SettledOp> {
     use arke_core::failure::FailReason;
-    use arke_core::path::{compare_key, is_same_or_inside, unverbatim};
+    use arke_core::path::{is_within, key as path_key, unverbatim};
     let (FileOp::Copy { dest, .. } | FileOp::Move { dest, .. }) = &settled.op else {
         return None;
     };
@@ -871,26 +891,26 @@ pub(crate) fn lossy_rerun(
     let mut emptied: Vec<PathBuf> = Vec::new();
     let mut placed_keys = HashSet::new();
     for path in &lost {
-        let key = compare_key(path);
+        let key = path_key(path);
         // Reported twice, or inside another item that runs again (which brings it along).
         if !placed_keys.insert(key.clone())
             || lost
                 .iter()
-                .any(|other| compare_key(other) != key && is_same_or_inside(path, other))
+                .any(|other| path_key(other) != key && is_within(path, other))
         {
             continue;
         }
         let placed = if let Some(item) = settled
             .items
             .iter()
-            .find(|item| compare_key(&item.source) == key)
+            .find(|item| path_key(&item.source) == key)
         {
             item.clone()
         } else {
             let Some(item) = settled
                 .items
                 .iter()
-                .find(|item| is_same_or_inside(path, &item.source))
+                .find(|item| is_within(path, &item.source))
             else {
                 continue;
             };
@@ -907,7 +927,7 @@ pub(crate) fn lossy_rerun(
                 emptied.extend(
                     path.ancestors()
                         .skip(1)
-                        .take_while(|dir| is_same_or_inside(dir, &item.source))
+                        .take_while(|dir| is_within(dir, &item.source))
                         .map(Path::to_path_buf),
                 );
             }
@@ -923,7 +943,7 @@ pub(crate) fn lossy_rerun(
                 settled
                     .emptied
                     .iter()
-                    .filter(|dir| is_same_or_inside(path, dir))
+                    .filter(|dir| is_within(path, dir))
                     .cloned(),
             );
         }
@@ -935,7 +955,7 @@ pub(crate) fn lossy_rerun(
     // Deepest first, each once.
     emptied.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     let mut seen = HashSet::new();
-    emptied.retain(|dir| seen.insert(compare_key(dir)));
+    emptied.retain(|dir| seen.insert(path_key(dir)));
     let sources: Vec<PathBuf> = items.iter().map(|item| item.source.clone()).collect();
     let dest = dest.clone();
     let op = if is_move {
@@ -977,7 +997,7 @@ pub(crate) fn removed_paths(op: &FileOp, result: &Result<OpOutcome, ShellError>)
             .filter(|p| {
                 !failed
                     .iter()
-                    .any(|f| arke_core::path::is_same_or_inside(&f.path, p))
+                    .any(|f| arke_core::path::is_within(&f.path, p))
             })
             .cloned()
             .collect(),
@@ -1009,7 +1029,7 @@ pub(crate) fn pair_copies(
     dest: &Path,
     created: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
-    let folder = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let folder = arke_core::path::key;
     let dest = folder(dest);
     let top: Vec<&PathBuf> = created
         .iter()
@@ -1464,13 +1484,42 @@ impl Explorer {
         if targets.is_empty() {
             return;
         }
-        // Servers have no Recycle Bin: deleting there is permanent, so it always asks.
-        let recycle = recycle && !targets.iter().any(|(p, _)| arke_core::remote::is_remote(p));
         let cursor = self.current_cursor().unwrap_or(0);
         let (paths, names): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
+        let reselect = (!self.search.mode).then_some((names, cursor));
+        self.delete_paths(paths, recycle, reselect, window, cx);
+    }
+
+    /// Files let go on the Recycle Bin (`dnd.rs`): recycled, or deleted permanently, asking first
+    /// as the Delete key does.
+    pub(crate) fn delete_dropped(
+        &mut self,
+        paths: Vec<PathBuf>,
+        recycle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.delete_paths(paths, recycle, None, window, cx);
+    }
+
+    /// Recycles or deletes `paths`; `reselect` is the selection's names and the cursor, for the
+    /// list to select what takes their place.
+    fn delete_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        recycle: bool,
+        reselect: Option<(Vec<Arc<str>>, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Servers have no Recycle Bin: deleting there is permanent, so it always asks.
+        let recycle = recycle && !paths.iter().any(|p| arke_core::remote::is_remote(p));
         let follow = OpFollowUp {
             dest: self.current_path().map(PathBuf::from),
-            deleted: (!self.search.mode).then_some((names, cursor)),
+            deleted: reselect,
             announce: recycle.then_some(Announce::Recycled(paths.len())),
             ..OpFollowUp::default()
         };
@@ -1815,8 +1864,48 @@ impl Explorer {
             self.ask_extension_change(path, new_name, follow, window, cx);
             return false;
         }
+        self.rename_in_flight = Some(RenameInFlight {
+            from: path.clone(),
+            to: dir.join(&new_name),
+            open: None,
+        });
         self.run_op(FileOp::Rename { path, new_name }, follow, cx);
         true
+    }
+
+    /// Opening `path` while it is being renamed: it opens under its new name when the rename is
+    /// done (see [`RenameInFlight`]). Returns whether it was held.
+    pub(super) fn hold_open_for_rename(&mut self, path: &Path, is_dir: bool) -> bool {
+        match self.rename_in_flight.as_mut() {
+            Some(rename) if rename.from == path => {
+                rename.open = Some(is_dir);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A rename finished: opens the item under its new name if it was opened meanwhile. A
+    /// rename that failed or was cancelled opens nothing; its error says why.
+    fn finish_rename_in_flight(&mut self, op: Option<&FileOp>, done: bool, cx: &mut Context<Self>) {
+        let Some(FileOp::Rename { path, .. }) = op else {
+            return;
+        };
+        if self
+            .rename_in_flight
+            .as_ref()
+            .is_none_or(|rename| rename.from != *path)
+        {
+            return;
+        }
+        let Some(rename) = self.rename_in_flight.take() else {
+            return;
+        };
+        match rename.open.filter(|_| done) {
+            Some(true) => self.navigate(rename.to, arke_core::NavKind::New, cx),
+            Some(false) => self.open_file(rename.to, cx),
+            None => {}
+        }
     }
 
     /// Multi-item rename like Explorer: the typed name minus extension becomes the stem, and items
@@ -2251,8 +2340,10 @@ impl Explorer {
     }
 
     /// The error toast for a failed operation, with Retry (also in the operation center) when
-    /// trying again can help, or "Continue as administrator" when items were refused for lack of
-    /// permission and that permission can be asked for (#586).
+    /// trying again can help. Items refused for lack of permission, where that permission can be
+    /// asked for, are asked about instead (#586): on the operation's card (a copy, move or delete,
+    /// listed in the operation center) or in a dialog (a rename or a new item); the toast reports
+    /// only what else failed, if anything did.
     fn show_op_failure(
         &mut self,
         verb: &'static str,
@@ -2263,10 +2354,6 @@ impl Explorer {
     ) {
         // Nothing new to show: don't jump to the cursor later, when something else changes.
         self.scroll_to_cursor = None;
-        let retry = op.and_then(|op| retry_of(op, error));
-        if let (Some(job), Some(op)) = (job, retry.clone()) {
-            crate::op_center::OpCenter::set_retry(cx, job, op);
-        }
         // The toast gives a summary in the user's words; the log keeps every item and the
         // system's text for it.
         if let ShellError::Items { failed } | ShellError::Stopped { failed, .. } = error {
@@ -2279,6 +2366,39 @@ impl Explorer {
                 );
             }
         }
+        // The job keeps every item that failed, whatever the toast goes on to report.
+        let list = crate::shell::failure_list(error);
+        if let (Some(job), Some(list)) = (job, list.clone()) {
+            crate::op_center::OpCenter::set_failures(cx, job, list);
+        }
+        let elevate = op
+            .and_then(|op| super::elevate::elevation_of(op, error))
+            .filter(|op| self.services.shell.can_elevate(&op_paths(op)));
+        let rest;
+        let (error, list) = match elevate {
+            Some(elevate) => {
+                let pane = cx.entity_id();
+                match (job, op) {
+                    (Some(job), Some(op)) => {
+                        let done = crate::op_center::item_count(op)
+                            .saturating_sub(super::elevate::failed_items(op, error));
+                        crate::op_center::OpCenter::ask_admin(cx, job, elevate, done, pane);
+                    }
+                    _ => self.admin_ask = Some(elevate),
+                }
+                // Permission is all it lacked: nothing else to report.
+                let Some(other) = super::elevate::other_failures(error) else {
+                    return;
+                };
+                rest = other;
+                (&rest, crate::shell::failure_list(&rest))
+            }
+            None => (error, list),
+        };
+        let retry = op.and_then(|op| retry_of(op, error));
+        if let (Some(job), Some(op)) = (job, retry.clone()) {
+            crate::op_center::OpCenter::set_retry(cx, job, op);
+        }
         let summary = match (error, op) {
             (
                 ShellError::Items { failed },
@@ -2290,30 +2410,10 @@ impl Explorer {
             ) => crate::shell::items_failed_in(failed, roots),
             _ => error.to_string(),
         };
-        let elevate = op
-            .and_then(|op| super::elevate::elevation_of(op, error))
-            .filter(|op| self.services.shell.can_elevate(&op_paths(op)));
-        let mut text = t!("ops.failed", op = t!(verb), error = summary).into_owned();
-        if let Some(elevate) = &elevate {
-            let needed = t!("elevate.needed");
-            crate::shell::add_sentence(&mut text, &needed);
-            if let Some(job) = job {
-                crate::op_center::OpCenter::set_elevate(cx, job, elevate.clone(), &needed);
-            }
-        }
-        if let Some(list) = crate::shell::failure_list(error) {
-            if let Some(job) = job {
-                crate::op_center::OpCenter::set_failures(cx, job, list.clone());
-            }
-            self.error_failures = Some((text.clone(), list));
-        } else {
-            self.error_failures = None;
-        }
+        let text = t!("ops.failed", op = t!(verb), error = summary).into_owned();
+        self.error_failures = list.map(|list| (text.clone(), list));
         self.error = Some(text);
-        self.error_action = match elevate {
-            Some(op) => Some(super::ErrorAction::Elevate(Box::new(op))),
-            None => retry.map(|op| super::ErrorAction::RetryOp(Box::new(op))),
-        };
+        self.error_action = retry.map(|op| super::ErrorAction::RetryOp(Box::new(op)));
     }
 
     /// Runs a failed operation again on the items that failed (the error toast's and the
@@ -2338,27 +2438,50 @@ impl Explorer {
 
     /// Runs an operation as administrator (#586): a copy or move settles its name conflicts with
     /// the user first, on the job's thread (`conflicts.rs`); the system's permission prompt is its
-    /// only window, it is listed in the operation center like a copy or delete (even a rename, so
-    /// something shows while the system asks), and there is nothing to undo (see
-    /// `Shell::file_op_elevated`).
-    pub(super) fn run_elevated(&mut self, op: FileOp, cx: &mut Context<Self>) {
+    /// only window, and there is nothing to undo (see `Shell::file_op_elevated`). `job` is the
+    /// card's job, which runs again with this progress handle; without one (a rename or a new
+    /// item, from its dialog) it isn't listed in the operation center: the dialog shows the wait.
+    /// `answers` are the job's answers about names taken, which it doesn't ask about again.
+    pub(super) fn run_elevated(
+        &mut self,
+        op: FileOp,
+        job: Option<(u64, Arc<crate::shell::OpProgress>)>,
+        answers: super::Answers,
+        cx: &mut Context<Self>,
+    ) {
         let env = self.job_env(false, cx);
         let tx = self.events_tx.clone();
         self.running.start();
         self.notice.text = None;
         let verb = op.verb();
-        let (job, progress) = self.track_op(verb, op.subject(), true, cx);
+        let (job, progress) = match job {
+            Some((id, progress)) => {
+                self.running.progress = Some((Arc::clone(&progress), verb));
+                (Some(id), progress)
+            }
+            None => self.track_op(verb, op.subject(), false, cx),
+        };
         let dest = match &op {
             FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } => Some(dest.clone()),
             _ => None,
         };
+        // A renamed or new item is selected once it is there, as after any rename.
+        let select = match &op {
+            FileOp::Rename { new_name, .. } => vec![Arc::from(new_name.as_str())],
+            FileOp::NewFolder { name, .. } | FileOp::NewFile { name, .. } => {
+                vec![Arc::from(name.as_str())]
+            }
+            _ => Vec::new(),
+        };
         let follow = OpFollowUp {
             dest: self.current_path().map(PathBuf::from),
+            select,
             elevated: true,
             ..OpFollowUp::default()
         };
         spawn_thread("file-op-elevated", move || {
-            let (result, landed) = env.run_elevated(&op, &progress);
+            let (result, landed) = env.run_elevated(&op, &progress, &answers);
+            let refused = progress.refused.load(std::sync::atomic::Ordering::Relaxed);
             let _ = tx.send(AppEvent::OpFinished {
                 verb,
                 result,
@@ -2366,6 +2489,7 @@ impl Explorer {
                     job,
                     arrive: dest.zip(landed),
                     op: Some(Box::new(op)),
+                    refused,
                     ..follow
                 }),
             });
@@ -2377,7 +2501,7 @@ impl Explorer {
     /// again, without those properties, into the same places. Recorded for Ctrl+Z like any
     /// operation.
     pub(super) fn run_without_properties(&mut self, ask: PropertiesAsk, cx: &mut Context<Self>) {
-        use arke_core::path::compare_key;
+        use arke_core::path::key as path_key;
         let PropertiesAsk { rerun, dest, .. } = ask;
         let env = self.job_env(false, cx);
         let tx = self.events_tx.clone();
@@ -2389,11 +2513,11 @@ impl Explorer {
         // destination under its own name (then it reads as one).
         let plain = match &rerun.op {
             FileOp::Copy { dest: into, .. } | FileOp::Move { dest: into, .. } => {
-                let into = compare_key(into);
+                let into = path_key(into);
                 rerun
                     .items
                     .iter()
-                    .all(|i| i.landing == Landing::Free && compare_key(&i.folder) == into)
+                    .all(|i| i.landing == Landing::Free && path_key(&i.folder) == into)
             }
             _ => false,
         };
@@ -2488,6 +2612,17 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.running.finish();
+        if follow.refused {
+            match follow.job {
+                Some(id) => crate::op_center::OpCenter::admin_refused(cx, id),
+                None => self.admin_dialog_answered(true),
+            }
+            cx.notify();
+            return;
+        }
+        if follow.elevated && follow.job.is_none() {
+            self.admin_dialog_answered(false);
+        }
         // Delete, copy and move change free space, so refresh the sidebar capacity bars.
         self.refresh_disk_space();
         // Shelf items may have been moved or deleted.
@@ -2524,6 +2659,11 @@ impl Explorer {
             self.notice.undo = undo_id.map(|id| (text.clone(), id));
             self.notice.text = Some(text);
         }
+        self.finish_rename_in_flight(
+            follow.op.as_deref(),
+            matches!(result, Ok(OpOutcome::Done)),
+            cx,
+        );
         let here = follow.dest.is_none() || follow.dest.as_deref() == self.current_path();
         // Servers send no change notifications: relist to show what the operation changed.
         if self

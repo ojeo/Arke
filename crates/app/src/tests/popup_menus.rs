@@ -8,6 +8,23 @@ use gpui::{AnyWindowHandle, Bounds, Modifiers, MouseButton, point, px, size};
 use super::*;
 use crate::popup::{Monitor, ScreenRect};
 
+/// Moves the context menu's highlight to the row labelled `label` with ↓, as a keyboard user
+/// does, in the level the keys move in. Which row is highlighted is read the way a screen reader
+/// is told it: as the focused item.
+pub(super) fn highlight_row(cx: &mut VisualTestContext, label: &str) {
+    screen::connect(cx);
+    for _ in 0..200 {
+        let highlighted = screen::Screen::read(cx)
+            .focused()
+            .is_some_and(|n| n.role() == "MenuItem" && n.label() == label);
+        if highlighted {
+            return;
+        }
+        cx.simulate_keystrokes("down");
+    }
+    panic!("no menu row {label:?} can be highlighted with the arrow keys");
+}
+
 /// The popup windows open now.
 fn popups(cx: &mut VisualTestContext) -> Vec<AnyWindowHandle> {
     cx.update(|_, cx| {
@@ -216,20 +233,7 @@ fn open_send_to(
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let more = format!("{} ›", t!("menu.more_options"));
-    let slot = menu_labels(view, cx)
-        .unwrap()
-        .iter()
-        .position(|l| *l == more)
-        .unwrap();
-    view.update(cx, |v, cx| {
-        v.context_menu
-            .open
-            .as_mut()
-            .unwrap()
-            .highlight_for_test(slot);
-        cx.notify();
-    });
+    highlight_row(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     // "Open", then "Compress with 7-Zip", then "Send to".
@@ -288,10 +292,9 @@ fn the_tab_menu_opens_in_a_window_of_its_own(cx: &mut TestAppContext) {
     fs.insert_dir(r"C:\a", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| ws.open_tab_menu_for_test(0, cx));
-    cx.run_until_parked();
+    side_menus::open_tab_menu(cx, 0);
     let popup = ws
-        .update(cx, |ws, _| ws.sidebar_menu_window_for_test())
+        .update(cx, |ws, _| ws.menu_window())
         .expect("the menu has a window");
     assert_eq!(popups(cx), [popup]);
     press(cx, point(px(600.), px(400.)));
@@ -304,13 +307,11 @@ fn the_tab_menu_opens_in_a_window_of_its_own(cx: &mut TestAppContext) {
 fn a_settings_dropdown_closes_on_a_press_beside_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.simulate_resize(size(px(1400.), px(3000.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-    });
+    settings_category(cx, &t!("settings.about"));
     cx.run_until_parked();
     for id in ["update", "update-channel"] {
         let at = cx.debug_bounds(id).expect(id).center();
@@ -347,17 +348,14 @@ fn open_language_dropdown_scrolled(
         ..gpui::ScrollEvent::default()
     });
     cx.run_until_parked();
-    let scrolled = ws
-        .update(cx, |ws, _| ws.settings_scroll_for_test())
-        .unwrap()
-        .0;
+    let scrolled = read_settings(ws, cx, |p, _| p.scroll_for_test()).unwrap().0;
     assert!(scrolled < px(-100.), "the page scrolled: {scrolled:?}");
     let button = cx.debug_bounds("language").expect("Language drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
     let control = cx.update(|window, _| crate::popup::rect_to_screen(window, button));
-    let placed = ws
-        .update(cx, |ws, _| ws.settings_dropdown_placed_for_test())
+    let placed = read_settings(ws, cx, |p, _| p.dropdown_placed_for_test())
+        .flatten()
         .expect("the list is placed");
     (control, placed)
 }
@@ -394,8 +392,8 @@ fn a_dropdown_that_slides_in_rests_where_it_was_placed(cx: &mut TestAppContext) 
         let _ = popup.update(cx, |_, window, _| window.refresh());
     });
     cx.run_until_parked();
-    let drawn = ws
-        .update(cx, |ws, _| ws.settings_dropdown_drawn_for_test())
+    let drawn = read_settings(&ws, cx, |p, _| p.dropdown_drawn_for_test())
+        .flatten()
         .expect("the list is drawn");
     crate::motion::force_for_test(false);
     assert_eq!(drawn, placed, "{control:?}");
@@ -410,7 +408,8 @@ fn a_settings_dropdown_opened_with_the_mouse_shows_no_keyboard_cursor(cx: &mut T
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
     let _ = open_language_dropdown_scrolled(&ws, cx);
     let cursor = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.settings_dropdown_cursor_for_test())
+        read_settings(&ws, cx, |p, _| p.dropdown_cursor_for_test())
+            .flatten()
             .expect("open")
     };
     // The current choice is "Follow system", the first row.
@@ -568,8 +567,8 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
     let button = cx.debug_bounds("language").expect("Language drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
-    let placed = ws
-        .update(cx, |ws, _| ws.settings_dropdown_placed_for_test())
+    let placed = read_settings(&ws, cx, |p, _| p.dropdown_placed_for_test())
+        .flatten()
         .expect("the list is placed");
     assert!(
         placed.left >= seam,
@@ -677,7 +676,7 @@ fn the_path_bar_lists_the_drives_before_the_first_segment(cx: &mut TestAppContex
     cx.simulate_keystrokes("up up up enter");
     cx.run_until_parked();
     assert!(
-        ws.update(cx, |ws, cx| ws.home_favorites_for_test(cx).is_some()),
+        shown_page(cx) == Some(t!("home.title").into_owned()),
         "Home opens"
     );
 }
@@ -718,11 +717,7 @@ fn a_menu_opened_from_the_keyboard_shows_its_access_keys(cx: &mut TestAppContext
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert_eq!(cues_and_depth(&view, cx), Some((true, 0)));
 }
@@ -751,11 +746,7 @@ fn shift_with_deletes_key_asks_to_delete_permanently(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
     cx.simulate_keystrokes("down");
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert!(cues_and_depth(&view, cx).is_some());
     cx.simulate_keystrokes("shift-d");
@@ -947,11 +938,7 @@ fn in_a_folders_menu_t_opens_the_terminal(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
     cx.simulate_keystrokes("down");
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert!(cues_and_depth(&view, cx).is_some());
     cx.simulate_keystrokes("t");
@@ -1049,11 +1036,7 @@ fn icon_buttons_show_their_key_beside_the_icon_only_with_the_underlines(cx: &mut
     assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
 
     // And while it is: opened from the keyboard, T cuts.
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert_eq!(
         icon_row(&view, cx),
@@ -1125,10 +1108,6 @@ fn wheel_down(popup_cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
 /// kept on it; its rows scroll by the wheel a notch at a time and by the keys, every row can be
 /// reached, and the buttons at its bottom stay in view below them.
 #[gpui::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one menu, reached by the wheel and by each key in turn"
-)]
 fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mut TestAppContext) {
     let work = ScreenRect::new(0, 0, 1600, 300);
     crate::popup::set_test_monitors(one_monitor(work));
@@ -1223,11 +1202,7 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
     // Opened from the keyboard (Shift+F10) too: on the screen, the buttons whole in the panel.
     cx.simulate_keystrokes("escape");
     assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     let (popup, placed) = level_popup(&view, cx, 0).expect("placed");
     assert!(
@@ -1253,20 +1228,7 @@ fn open_more_options(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let more = format!("{} ›", t!("menu.more_options"));
-    let slot = menu_labels(view, cx)
-        .unwrap()
-        .iter()
-        .position(|l| *l == more)
-        .unwrap();
-    view.update(cx, |v, cx| {
-        v.context_menu
-            .open
-            .as_mut()
-            .unwrap()
-            .highlight_for_test(slot);
-        cx.notify();
-    });
+    highlight_row(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     assert_eq!(

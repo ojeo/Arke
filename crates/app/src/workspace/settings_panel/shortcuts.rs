@@ -10,7 +10,7 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use super::Workspace;
+use super::SettingsPanel;
 use crate::a11y::A11yExt as _;
 use crate::commands::{self, COMMANDS, Command, Overrides};
 use crate::keynav::KeyStop as _;
@@ -36,7 +36,7 @@ struct Recording {
 }
 
 impl Page {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsPanel>) -> Self {
         let search = cx.new(|cx| TextInput::new(t!("shortcuts.search").to_string(), cx).key_stop());
         let subscription = cx.subscribe_in(&search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Changed) {
@@ -51,12 +51,14 @@ impl Page {
     }
 }
 
-impl Workspace {
+/// The page: the search box with "Reset all", then a row per command.
+pub(super) fn draw(p: &super::Page<'_>, cx: &mut Context<SettingsPanel>) -> Vec<AnyElement> {
+    section(&p.s.shortcuts, &p.panel.shortcuts, p.window, cx)
+}
+
+impl SettingsPanel {
     /// Starts recording a new key for `id`, instead of any recording before.
-    pub(super) fn record_shortcut(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.pages.settings else {
-            return;
-        };
+    fn record_shortcut(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let keys = cx.intercept_keystrokes(move |event, _, cx| {
             cx.stop_propagation();
@@ -64,7 +66,7 @@ impl Workspace {
             // The page may be closed by now; the key then goes nowhere.
             let _ = this.update(cx, |this, cx| this.shortcut_pressed(&key, cx));
         });
-        page.shortcuts.recording = Some(Recording {
+        self.shortcuts.recording = Some(Recording {
             id,
             conflict: None,
             _keys: keys,
@@ -73,21 +75,14 @@ impl Workspace {
     }
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if let Some(page) = &mut self.pages.settings {
-            page.shortcuts.recording = None;
-        }
+        self.shortcuts.recording = None;
         cx.notify();
     }
 
     /// A key pressed while recording: Esc gives up, Backspace clears, a key that cannot be a shortcut is ignored,
     /// one that is free is taken, one that another command has waits for a choice.
     fn shortcut_pressed(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
-        let Some(recording) = self
-            .pages
-            .settings
-            .as_mut()
-            .and_then(|p| p.shortcuts.recording.as_mut())
-        else {
+        let Some(recording) = self.shortcuts.recording.as_mut() else {
             return;
         };
         if key.key == "escape" && !key.modifiers.modified() {
@@ -129,20 +124,6 @@ impl Workspace {
             store.update(|s| commands::assign(&mut s.shortcuts, id, &chord, swap), cx);
         });
     }
-
-    #[cfg(test)]
-    pub(crate) fn shortcuts_search_for_test(&self) -> Option<Entity<TextInput>> {
-        self.pages
-            .settings
-            .as_ref()
-            .map(|p| p.shortcuts.search.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shortcut_recording_for_test(&self) -> Option<(&'static str, bool)> {
-        let recording = self.pages.settings.as_ref()?.shortcuts.recording.as_ref()?;
-        Some((recording.id, recording.conflict.is_some()))
-    }
 }
 
 fn button(
@@ -165,7 +146,7 @@ pub(super) fn section(
     overrides: &Overrides,
     page: &Page,
     window: &Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> Vec<AnyElement> {
     let query = page.search.read(cx).committed_text();
     let shown: Vec<(usize, &'static Command)> = {
@@ -173,8 +154,12 @@ pub(super) fn section(
         let texts: Vec<String> = all
             .iter()
             .map(|(_, c)| {
-                let key = commands::shown_key(c, overrides).unwrap_or_default();
-                format!("{} {key}", c.label())
+                // Every key the row shows, so a command is found by its second key too.
+                let keys: Vec<String> = commands::keys_of(c, overrides)
+                    .iter()
+                    .map(|k| commands::display(k))
+                    .collect();
+                format!("{} {}", c.label(), keys.join(" "))
             })
             .collect();
         arke_core::filter::rank_paths(&texts, &query)
@@ -184,6 +169,7 @@ pub(super) fn section(
     };
 
     let field = crate::components::field(&page.search, window, cx)
+        .debug_selector(|| "shortcuts-search".to_owned())
         .flex_1()
         .min_w_0();
     let reset_all = (!overrides.is_empty()).then(|| {
@@ -247,7 +233,7 @@ fn command_row(
     command: &'static Command,
     overrides: &Overrides,
     recording: Option<&Recording>,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let id = command.id;
     let mine = recording.filter(|r| r.id == id);
@@ -351,7 +337,7 @@ fn command_row(
                 t!("shortcuts.swap"),
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.stop_recording(cx);
-                    Workspace::assign_shortcut(id, chord.clone(), true, cx);
+                    SettingsPanel::assign_shortcut(id, chord.clone(), true, cx);
                 }),
             ))
             .child(button(
