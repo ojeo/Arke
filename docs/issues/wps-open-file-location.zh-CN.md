@@ -1,6 +1,6 @@
 # 开启「在 Arke 中打开文件夹」后，WPS Office「打开文件位置」报「Windows 无法访问指定设备、路径或文件」
 
-> 英文版（可直接贴到 GitHub）见同目录的 `issue-wps-open-file-location.md`，建议提交英文版。
+> 英文版（可直接贴到 GitHub）见同目录的 `wps-open-file-location.md`，建议提交英文版。
 
 ## 现象
 
