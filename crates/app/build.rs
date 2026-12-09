@@ -15,6 +15,7 @@
     reason = "A failing build script should panic; cargo shows the message and stops"
 )]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
@@ -60,6 +61,70 @@ fn pending_changesets(manifest: &std::path::Path, channel: &str) {
         joined.join("\n\u{1e}\n"),
     ) {
         panic!("writing pending_changesets.txt: {e}");
+    }
+}
+
+/// The highlights' pictures for What's new, built into the exe: the last released version with
+/// highlights' in `assets/whats_new` (`cargo xtask version` puts them there), and for an RC or
+/// nightly build
+/// also its pending highlights' in `.changeset/media`. `OUT_DIR/whats_new_media.rs` lists them as
+/// `(name, light WebP, dark WebP)` for `whats_new.rs` (`name.webp` and `name-dark.webp`).
+fn whats_new_media(manifest: &Path, channel: &str) {
+    let released = manifest.join("assets/whats_new");
+    // A folder that doesn't exist would rerun the script on every build: then watch its parent.
+    let watched = if released.is_dir() {
+        released.clone()
+    } else {
+        manifest.join("assets")
+    };
+    println!("cargo:rerun-if-changed={}", watched.display());
+    let mut dirs = vec![released];
+    if matches!(channel, "rc" | "nightly") {
+        // Watched with the changesets (`pending_changesets`).
+        dirs.push(manifest.join("../../.changeset/media"));
+    }
+    let mut media: std::collections::BTreeMap<String, [Option<PathBuf>; 2]> =
+        std::collections::BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".webp"))
+            else {
+                continue;
+            };
+            let (name, slot) = stem.strip_suffix("-dark").map_or((stem, 0), |n| (n, 1));
+            media.entry(name.to_owned()).or_default()[slot] = Some(path.clone());
+        }
+    }
+    let bytes = |path: Option<&PathBuf>| {
+        path.map_or_else(
+            || "None".to_owned(),
+            |p| {
+                format!(
+                    "Some(include_bytes!({:?}) as &[u8])",
+                    p.display().to_string()
+                )
+            },
+        )
+    };
+    let mut code = String::from("&[\n");
+    for (name, [light, dark]) in &media {
+        let _ = writeln!(
+            code,
+            "    ({name:?}, {}, {}),",
+            bytes(light.as_ref()),
+            bytes(dark.as_ref())
+        );
+    }
+    code.push_str("]\n");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
+    if let Err(e) = std::fs::write(out.join("whats_new_media.rs"), code) {
+        panic!("writing whats_new_media.rs: {e}");
     }
 }
 
@@ -147,8 +212,13 @@ fn common_dir(git: &Path) -> PathBuf {
 }
 
 fn main() {
-    // Arke uses Windows APIs throughout: say so up front instead of failing deep in the build.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    // Arke runs on Windows only for now: say so up front. On other systems the platform layer is
+    // stand-ins that answer "unsupported" (`platform/unported.rs`), enough for CI to check that
+    // shared code builds there, not for an app that works. `ARKE_UNPORTED=1` builds it anyway.
+    println!("cargo:rerun-if-env-changed=ARKE_UNPORTED");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        && std::env::var_os("ARKE_UNPORTED").is_none()
+    {
         println!(
             "cargo::error=Arke builds for Windows only for now. See \"Will there be a Linux or \
              macOS version?\" in the README: https://github.com/Koimsurai/Arke#faq"
@@ -188,6 +258,7 @@ fn main() {
     }
 
     pending_changesets(&manifest, &channel);
+    whats_new_media(&manifest, &channel);
     delay_load();
 
     println!("cargo:rerun-if-changed=arke.rc");

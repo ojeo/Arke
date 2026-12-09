@@ -336,15 +336,11 @@ fn target_of(link: &IShellLinkW) -> Option<PathBuf> {
 /// (`SHCNE_ASSOCCHANGED`), what Chromium sends after it rewrites shortcuts. That happens once per
 /// ID at most. Background thread.
 pub fn announce(updated: &[PathBuf]) {
-    use windows::Win32::UI::Shell::{
-        SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHChangeNotify,
-    };
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
     if updated.is_empty() {
         return;
     }
-    for path in updated {
-        crate::windows::fast_recycle::send(SHCNE_UPDATEITEM, path);
-    }
+    crate::windows::shell_notify::tell_updated(updated);
     // SAFETY: an event without items, as the documentation asks for SHCNE_ASSOCCHANGED.
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }

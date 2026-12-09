@@ -10,12 +10,15 @@
 //! Esc or clicking outside cancels. The dialog owns the keyboard while it is open: nothing reaches
 //! the list behind it.
 //! Permanent delete always asks here, so the Windows copy engine never shows its own prompt.
+//!
+//! The keys are [`ConfirmKeys`], given to the dialog by [`confirm_keys`]: the Recycle Bin's
+//! confirmation uses the same, so both answer the keyboard alike (#844).
 
 use std::path::PathBuf;
 
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions, anchored,
-    deferred, point, prelude::*, px,
+    App, ClickEvent, Context, FocusHandle, KeyBinding, KeyDownEvent, KeyUpEvent, SharedString,
+    Window, actions, anchored, deferred, point, prelude::*, px,
 };
 use rust_i18n::t;
 
@@ -44,9 +47,170 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 /// One of the dialog's buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConfirmButton {
+pub(crate) enum ConfirmButton {
     Ok,
     Cancel,
+}
+
+/// The keyboard in a confirmation with a confirm and a cancel button (see the module docs): its
+/// focus handles, and the button Space is held down on.
+pub(crate) struct ConfirmKeys {
+    /// The dialog's own focus, which keeps Tab inside; it has the keyboard after a click on the
+    /// panel, and then the confirm button acts as the default.
+    pub(crate) scope: FocusHandle,
+    pub(crate) ok: FocusHandle,
+    pub(crate) cancel: FocusHandle,
+    /// Space went down on this button: drawn pressed, and its release presses it.
+    space_down: Option<ConfirmButton>,
+}
+
+impl ConfirmKeys {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            scope: cx.focus_handle(),
+            ok: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            space_down: None,
+        }
+    }
+
+    /// The button the keyboard is on.
+    fn keyboard_on(&self, window: &Window) -> Option<ConfirmButton> {
+        if self.cancel.is_focused(window) {
+            Some(ConfirmButton::Cancel)
+        } else if self.ok.is_focused(window) || self.scope.is_focused(window) {
+            Some(ConfirmButton::Ok)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `button` is drawn pressed: Space is held down on it.
+    pub(crate) fn pressed(&self, button: ConfirmButton) -> bool {
+        self.space_down == Some(button)
+    }
+
+    /// Lets a held Space go without pressing anything. Returns whether one was held.
+    pub(crate) const fn let_go(&mut self) -> bool {
+        self.space_down.take().is_some()
+    }
+}
+
+/// Gives a confirmation's panel its keys (see the module docs), for the view `T` that shows it:
+/// `keys` finds the open confirmation's [`ConfirmKeys`] (`None` while none is open, one fading
+/// out included), and `press` presses one of its buttons. The same code for every such dialog,
+/// so they all answer the keyboard alike (#844).
+pub(crate) fn confirm_keys<T: 'static>(
+    dialog: crate::components::Dialog,
+    keys: fn(&mut T) -> Option<&mut ConfirmKeys>,
+    press: fn(&mut T, ConfirmButton, &mut Window, &mut Context<T>),
+    cx: &mut Context<T>,
+) -> crate::components::Dialog {
+    dialog
+        .key_context(CONTEXT)
+        .on_action(cx.listener(move |this, _: &ConfirmOk, window, cx| {
+            press(this, ConfirmButton::Ok, window, cx);
+        }))
+        .on_action(cx.listener(move |this, _: &ConfirmCancel, window, cx| {
+            press(this, ConfirmButton::Cancel, window, cx);
+        }))
+        // A key bound to moving the focus reaches the dialog as its action, not as a key: it
+        // lets a held Space go too, and the focus still moves.
+        .capture_action(cx.listener(move |this, _: &DialogNext, _, cx| {
+            let_space_go(this, keys, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &DialogPrev, _, cx| {
+            let_space_go(this, keys, cx);
+        }))
+        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            confirm_key_down(this, (keys, press), event, window, cx);
+        }))
+        .capture_key_up(cx.listener(move |this, event: &KeyUpEvent, window, cx| {
+            confirm_key_up(this, (keys, press), event, window, cx);
+        }))
+}
+
+/// How [`confirm_keys`] reaches a view's confirmation: its keys, and pressing a button.
+type ConfirmOf<T> = (
+    fn(&mut T) -> Option<&mut ConfirmKeys>,
+    fn(&mut T, ConfirmButton, &mut Window, &mut Context<T>),
+);
+
+/// Lets a held Space go without pressing anything.
+fn let_space_go<T: 'static>(
+    this: &mut T,
+    keys: fn(&mut T) -> Option<&mut ConfirmKeys>,
+    cx: &mut Context<T>,
+) {
+    if keys(this).is_some_and(ConfirmKeys::let_go) {
+        cx.notify();
+    }
+}
+
+/// Space and Enter press the button the keyboard is on, never one it isn't on (#564): Enter on
+/// the press, like a default button, Space on the release, like a button in Windows. Taken
+/// before the button sees the key (the capture phase), so the button doesn't press itself too,
+/// and kept from the list behind (Quick Look). Another key lets a held Space go.
+fn confirm_key_down<T: 'static>(
+    this: &mut T,
+    (keys, press): ConfirmOf<T>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let Some(confirm) = keys(this) else {
+        return;
+    };
+    let plain = !event.keystroke.modifiers.modified();
+    match event.keystroke.key.as_str() {
+        "space" if plain => {
+            cx.stop_propagation();
+            // The button shows pressed while the key is down (a held key repeats: once).
+            if confirm.space_down.is_none()
+                && let Some(button) = confirm.keyboard_on(window)
+            {
+                confirm.space_down = Some(button);
+                cx.notify();
+            }
+        }
+        "enter" if plain => {
+            if let Some(button) = confirm.keyboard_on(window) {
+                cx.stop_propagation();
+                press(this, button, window, cx);
+            }
+        }
+        _ => {
+            if confirm.let_go() {
+                cx.notify();
+            }
+        }
+    }
+}
+
+/// The release of a Space that went down in the dialog presses the button it went down on, if
+/// the keyboard is still there. A release alone presses nothing.
+fn confirm_key_up<T: 'static>(
+    this: &mut T,
+    (keys, press): ConfirmOf<T>,
+    event: &KeyUpEvent,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    if event.keystroke.key != "space" {
+        return;
+    }
+    let Some(confirm) = keys(this) else {
+        return;
+    };
+    let Some(pressed) = confirm.space_down.take() else {
+        return;
+    };
+    cx.stop_propagation();
+    if confirm.keyboard_on(window) == Some(pressed) {
+        press(this, pressed, window, cx);
+    } else {
+        cx.notify();
+    }
 }
 
 /// Operation to run on confirm.
@@ -116,26 +280,8 @@ pub(crate) struct Confirm {
     /// Use the danger color for the confirm button (delete)
     danger: bool,
     action: ConfirmAction,
-    /// The dialog's own focus, which keeps Tab inside; it has the keyboard after a click on the
-    /// panel, and then the confirm button acts as the default.
-    focus: FocusHandle,
-    ok_focus: FocusHandle,
-    cancel_focus: FocusHandle,
-    /// Space went down on this button: drawn pressed, and its release presses it.
-    space_down: Option<ConfirmButton>,
-}
-
-impl Confirm {
-    /// The button the keyboard is on.
-    fn keyboard_on(&self, window: &Window) -> Option<ConfirmButton> {
-        if self.cancel_focus.is_focused(window) {
-            Some(ConfirmButton::Cancel)
-        } else if self.ok_focus.is_focused(window) || self.focus.is_focused(window) {
-            Some(ConfirmButton::Ok)
-        } else {
-            None
-        }
-    }
+    /// Its focus handles and the button Space is held on.
+    keys: ConfirmKeys,
 }
 
 /// The confirmation dialog's own state: the one open and a cancelled one fading out. Only this
@@ -175,19 +321,16 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ok_focus = cx.focus_handle();
+        let keys = ConfirmKeys::new(cx);
         // The keyboard starts on the confirm button, as in File Explorer.
-        window.focus(&ok_focus, cx);
+        window.focus(&keys.ok, cx);
         self.confirm_dialog.open = Some(Confirm {
             title: title.into(),
             body: body.into(),
             ok: ok.into(),
             danger,
             action,
-            focus: cx.focus_handle(),
-            ok_focus,
-            cancel_focus: cx.focus_handle(),
-            space_down: None,
+            keys,
         });
         cx.notify();
     }
@@ -553,86 +696,19 @@ impl Explorer {
         }
     }
 
-    /// Space and Enter press the button the keyboard is on, never one it isn't on (#564): Enter on
-    /// the press, like a default button, Space on the release, like a button in Windows. Taken
-    /// before the button sees the key (the capture phase), so the button doesn't press itself
-    /// too, and kept from the list behind (Quick Look). Another key lets a held Space go.
-    fn confirm_key_down(
-        &mut self,
-        event: &gpui::KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(confirm) = self.confirm_dialog.open.as_mut() else {
-            return;
-        };
-        let plain = !event.keystroke.modifiers.modified();
-        match event.keystroke.key.as_str() {
-            "space" if plain => {
-                cx.stop_propagation();
-                // The button shows pressed while the key is down (a held key repeats: once).
-                if confirm.space_down.is_none()
-                    && let Some(button) = confirm.keyboard_on(window)
-                {
-                    confirm.space_down = Some(button);
-                    cx.notify();
-                }
-            }
-            "enter" if plain => {
-                if let Some(button) = confirm.keyboard_on(window) {
-                    cx.stop_propagation();
-                    self.press_confirm_button(button, window, cx);
-                }
-            }
-            _ => {
-                if confirm.space_down.take().is_some() {
-                    cx.notify();
-                }
-            }
-        }
-    }
-
-    /// Lets a held Space go without pressing anything.
-    fn let_space_go(&mut self, cx: &mut Context<Self>) {
-        if let Some(confirm) = self.confirm_dialog.open.as_mut()
-            && confirm.space_down.take().is_some()
-        {
-            cx.notify();
-        }
-    }
-
-    /// Whether a button of the dialog is drawn pressed: Space is held down on it.
+    /// Whether a button of the dialog is drawn pressed: Space is held down on it. Kept for tests:
+    /// the pressed look is only a fill, which isn't in what a screen reader reads.
     #[cfg(test)]
     pub(crate) fn confirm_pressed_for_test(&self) -> bool {
         self.confirm_dialog
             .open
             .as_ref()
-            .is_some_and(|c| c.space_down.is_some())
+            .is_some_and(|c| c.keys.space_down.is_some())
     }
 
-    /// The release of a Space that went down in the dialog presses the button it went down on,
-    /// if the keyboard is still there. A release alone presses nothing.
-    fn confirm_key_up(
-        &mut self,
-        event: &gpui::KeyUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.key != "space" {
-            return;
-        }
-        let Some(confirm) = self.confirm_dialog.open.as_mut() else {
-            return;
-        };
-        let Some(pressed) = confirm.space_down.take() else {
-            return;
-        };
-        cx.stop_propagation();
-        if confirm.keyboard_on(window) == Some(pressed) {
-            self.press_confirm_button(pressed, window, cx);
-        } else {
-            cx.notify();
-        }
+    /// The open confirmation's keys, for [`confirm_keys`].
+    fn open_confirm_keys(&mut self) -> Option<&mut ConfirmKeys> {
+        self.confirm_dialog.open.as_mut().map(|c| &mut c.keys)
     }
 
     /// Cancel (Esc, the button, clicking outside): the dialog fades out. Confirming closes it at
@@ -732,59 +808,48 @@ impl Explorer {
             _ => None,
         };
         let waiting = admin.is_some_and(|d| d.wait != AdminWait::Asking);
+        let dialog = Dialog::new("confirm", confirm.title.clone())
+            .alert(true)
+            .when(admin.is_none(), |d| d.message(confirm.body.clone()))
+            .children(admin.map(|dialog| admin_item(dialog, waiting)))
+            .viewport(viewport)
+            .leaving(leaving)
+            .focus_scope(&confirm.keys.scope);
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
-                Dialog::new("confirm", confirm.title.clone())
-                    .alert(true)
-                    .when(admin.is_none(), |d| d.message(confirm.body.clone()))
-                    .children(admin.map(|dialog| admin_item(dialog, waiting)))
-                    .viewport(viewport)
-                    .leaving(leaving)
-                    .key_context(CONTEXT)
-                    .focus_scope(&confirm.focus)
-                    .on_action(cx.listener(Self::confirm_ok))
-                    .on_action(cx.listener(Self::confirm_cancel))
-                    // A key bound to moving the focus reaches the dialog as its action, not as a
-                    // key: it lets a held Space go too, and the focus still moves.
-                    .capture_action(cx.listener(|this, _: &DialogNext, _, cx| {
-                        this.let_space_go(cx);
+                confirm_keys(
+                    dialog,
+                    Self::open_confirm_keys,
+                    Self::press_confirm_button,
+                    cx,
+                )
+                .when(admin.is_none(), |d| {
+                    d.on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                        this.confirm_cancel(&ConfirmCancel, window, cx);
                     }))
-                    .capture_action(cx.listener(|this, _: &DialogPrev, _, cx| {
-                        this.let_space_go(cx);
-                    }))
-                    .capture_key_down(cx.listener(Self::confirm_key_down))
-                    .capture_key_up(cx.listener(Self::confirm_key_up))
-                    .when(admin.is_none(), |d| {
-                        d.on_dismiss(cx.listener(
-                            |this, _: &gpui::MouseDownEvent, window, cx| {
+                })
+                .buttons(
+                    DialogButtons::new(
+                        Button::new("confirm-cancel", confirm.action.cancel_label())
+                            .disabled(waiting)
+                            .track_focus(&confirm.keys.cancel)
+                            .when(confirm.keys.pressed(ConfirmButton::Cancel), |b| {
+                                b.bg(theme::wash_strong())
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.confirm_cancel(&ConfirmCancel, window, cx);
-                            },
-                        ))
-                    })
-                    .buttons(
-                        DialogButtons::new(
-                            Button::new("confirm-cancel", confirm.action.cancel_label())
-                                .disabled(waiting)
-                                .track_focus(&confirm.cancel_focus)
-                                .when(confirm.space_down == Some(ConfirmButton::Cancel), |b| {
-                                    b.bg(theme::wash_strong())
-                                })
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.confirm_cancel(&ConfirmCancel, window, cx);
-                                })),
-                            Button::new("confirm-ok", confirm.ok.clone())
-                                .when(admin.is_some(), Button::uac_shield)
-                                .disabled(waiting)
-                                .track_focus(&confirm.ok_focus)
-                                .when(confirm.space_down == Some(ConfirmButton::Ok), |b| {
-                                    b.bg(pressed)
-                                })
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.confirm_ok(&ConfirmOk, window, cx);
-                                })),
-                        )
-                        .danger(confirm.danger),
-                    ),
+                            })),
+                        Button::new("confirm-ok", confirm.ok.clone())
+                            .when(admin.is_some(), Button::uac_shield)
+                            .disabled(waiting)
+                            .track_focus(&confirm.keys.ok)
+                            .when(confirm.keys.pressed(ConfirmButton::Ok), |b| b.bg(pressed))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.confirm_ok(&ConfirmOk, window, cx);
+                            })),
+                    )
+                    .danger(confirm.danger),
+                ),
             ),
         )
         .with_priority(2)

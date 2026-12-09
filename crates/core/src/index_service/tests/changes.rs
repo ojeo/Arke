@@ -278,3 +278,47 @@ fn lost_watch_events_soon_after_a_rebuild_are_caught_up_later() {
     });
     assert_eq!(svc.last_rebuild(), Some(Rebuild::WatchOverflow));
 }
+
+/// #884: a folder reported changed over and over (a program adding to it every few seconds) is
+/// listed again to find what left it at most once per wait, not on every change; what left is
+/// still found once the wait is over.
+#[test]
+fn a_folder_changing_all_the_time_is_listed_once_per_wait() {
+    let me = Path::new(r"C:\Users\me");
+    let big = me.join("big");
+    let file = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
+    let fs = FakeFs::new();
+    fs.insert_dir(me, vec![Entry::new("big", EntryKind::Dir, 0, None, 0)]);
+    fs.insert_dir(&big, vec![file("alpha.txt"), file("beta.txt")]);
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    let folder_changed = || fs.emit(Path::new(r"C:\"), &WatchEvent::Changed(vec![big.clone()]));
+
+    // Gone without a record of its own: found by listing the folder.
+    fs.remove(&big, "beta.txt");
+    folder_changed();
+    wait("beta gone", || found(&svc, "beta").is_empty());
+
+    // Listed a moment ago (as a folder of a million entries would make it wait): more changes
+    // come, and none lists it before its turn.
+    svc.shared
+        .relist_after
+        .lock()
+        .insert(big.clone(), Instant::now() + Duration::from_secs(1));
+    let calls = fs.read_dir_calls();
+    fs.remove(&big, "alpha.txt");
+    for _ in 0..5 {
+        folder_changed();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(fs.read_dir_calls(), calls, "not listed before its turn");
+    assert_eq!(found(&svc, "alpha").len(), 1, "not yet");
+    wait("alpha gone once its turn came", || {
+        found(&svc, "alpha").is_empty()
+    });
+    assert_eq!(
+        fs.read_dir_calls() - calls,
+        1,
+        "listed once for all the changes"
+    );
+}

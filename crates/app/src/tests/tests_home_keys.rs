@@ -45,12 +45,30 @@ fn key(cx: &mut VisualTestContext, keys: &str) {
     refresh(cx);
 }
 
-fn stop(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
-    cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx))
+fn stop(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    super::sidebar_keys::keyboard_stop(cx)
 }
 
-fn cursor(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
-    ws.update(cx, |ws, cx| ws.home_cursor_for_test(cx))
+/// The card or recent file a screen reader reports as focused while Home has the keyboard: its
+/// name, without the details after it (a drive's space, a file's folder).
+fn cursor(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    let screen = screen::Screen::read(cx);
+    if !screen.focus_holder()?.made_as("home-scroll") {
+        return None;
+    }
+    let label = screen.focused()?.label();
+    Some(label.split(", ").next().unwrap_or(label).to_owned())
+}
+
+/// The recent files Home lists, by name.
+fn recent_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    let screen = screen::Screen::read(cx);
+    screen
+        .in_order()
+        .into_iter()
+        .filter(|n| n.role() == "Button" && n.element().contains("\"home-recent\""))
+        .map(|n| n.label().split(", ").next().unwrap_or_default().to_owned())
+        .collect()
 }
 
 fn bounds(cx: &mut VisualTestContext, selector: &str) -> gpui::Bounds<gpui::Pixels> {
@@ -105,21 +123,53 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, Arc<FakeShell>, &mut V
             );
         });
     });
+    screen::connect(cx);
     open_home(cx, false);
-    settle(cx, "the recent files", |cx| {
-        ws.update(cx, |ws, cx| ws.home_recent_for_test(cx))
-            .is_some_and(|r| r.len() == 2)
-    });
+    settle(cx, "the recent files", |cx| recent_rows(cx).len() == 2);
     (ws, shell, cx)
 }
 
-const MUSIC: &str = r"home-quick-C:\music";
-const WORK: &str = r"home-quick-C:\work";
-const GAMES: &str = r"home-quick-D:\games";
-const DRIVE_C: &str = "home-drive-0";
-const DRIVE_D: &str = "home-drive-1";
-const RECENT_A: &str = r"C:\work\a.txt";
-const RECENT_B: &str = r"C:\work\b.txt";
+// The cards and recent files as a screen reader names them.
+const MUSIC: &str = "music";
+const WORK: &str = "work";
+const GAMES: &str = "games";
+const DRIVE_C: &str = "Local Disk (C:)";
+const DRIVE_D: &str = "Local Disk (D:)";
+const RECENT_A: &str = "a.txt";
+const RECENT_B: &str = "b.txt";
+
+/// #696: a recent file's menu has "Remove from recent files": the row goes at once, its shortcut
+/// is taken off the list through the shell, and the other file stays.
+#[gpui::test]
+fn a_recent_file_is_removed_from_the_recent_files(cx: &mut TestAppContext) {
+    let (ws, shell, cx) = window(cx);
+    key(cx, "end");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(RECENT_B));
+    key(cx, "shift-f10");
+    let labels = ws
+        .update(cx, |ws, _| ws.menu_labels())
+        .expect("the file's menu is open");
+    assert_eq!(
+        labels.last().cloned(),
+        Some(t!("menu.remove_recent").into_owned())
+    );
+    key(cx, "end");
+    key(cx, "enter");
+    settle(cx, "the row goes", |cx| recent_rows(cx) == [RECENT_A]);
+    // The shell is told on a thread of its own, after the row went.
+    settle(cx, "the shell is told", |_| {
+        !shell.recent_removed.lock().is_empty() && shell.recent.lock().len() == 1
+    });
+    assert_eq!(
+        *shell.recent_removed.lock(),
+        [PathBuf::from(r"C:\work\b.txt")]
+    );
+    assert_eq!(
+        shell.recent.lock().len(),
+        1,
+        "the file stays off the list when it is read again"
+    );
+}
 
 /// Tab brings the keyboard to Home with a ring on the first card; the arrows walk the grid of
 /// cards (Left and Right inside a section, Up and Down to the nearest card above or below, into
@@ -208,7 +258,10 @@ fn enter_opens_the_home_card(cx: &mut TestAppContext) {
     assert_eq!(cursor(&ws, cx).as_deref(), Some(RECENT_B));
     key(cx, "enter");
     settle(cx, "the file opens", |_| {
-        shell.opened.lock().contains(&PathBuf::from(RECENT_B))
+        shell
+            .opened
+            .lock()
+            .contains(&PathBuf::from(r"C:\work\b.txt"))
     });
     assert!(cursor(&ws, cx).is_some(), "Home stays");
 
@@ -236,7 +289,8 @@ fn the_first_key_shows_the_ring(cx: &mut TestAppContext) {
     assert_eq!(cursor(&ws, cx).as_deref(), Some(DRIVE_C), "now it moves");
 }
 
-/// Shift+F10 (or the Menu key) opens the card's menu, the one its right click opens.
+/// Shift+F10 (or the Menu key) opens the card's menu, the one its right click opens, and Esc
+/// closes it back on the card.
 #[gpui::test]
 fn shift_f10_opens_the_home_cards_menu(cx: &mut TestAppContext) {
     let (ws, _shell, cx) = window(cx);
@@ -249,6 +303,9 @@ fn shift_f10_opens_the_home_cards_menu(cx: &mut TestAppContext) {
     key(cx, "shift-f10");
     let labels = menu(&ws, cx).expect("the favorite's menu");
     assert!(!labels.is_empty());
+    // The menu has the keys while it is open (#795); Esc gives them back to the card.
+    key(cx, "escape");
+    assert_eq!(menu(&ws, cx), None);
     assert_eq!(cursor(&ws, cx).as_deref(), Some(WORK), "on the same card");
 }
 
@@ -356,4 +413,162 @@ fn tab_walks_the_home_sections_then_leaves_the_page(cx: &mut TestAppContext) {
     distinct.sort();
     distinct.dedup();
     assert!(distinct.len() > 2, "{distinct:?}");
+}
+
+/// #836: Shift+Alt with the arrows moves the favorite card the ring is on, as dragging it does:
+/// the order is saved (the sidebar's), the ring stays on the card and a screen reader is told
+/// where it went. Home and End go to the first or last place; a recent file doesn't move.
+#[gpui::test]
+fn shift_alt_arrows_move_a_favorite_card(cx: &mut TestAppContext) {
+    let (ws, _shell, cx) = window(cx);
+    let p = |s: &str| PathBuf::from(s);
+    let order = |cx: &mut VisualTestContext| settings(cx).favorites.unwrap_or_default();
+    let told = |cx: &mut VisualTestContext, position: &str| {
+        let text = t!("a11y.position", position = position, count = "3").into_owned();
+        screen::Screen::read(cx)
+            .with_role("Status")
+            .any(|n| n.label() == text)
+    };
+    key(cx, "home");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(MUSIC));
+
+    key(cx, "alt-shift-right");
+    assert_eq!(order(cx), [p(r"C:\work"), p(r"C:\music"), p(r"D:\games")]);
+    assert_eq!(
+        cursor(&ws, cx).as_deref(),
+        Some(MUSIC),
+        "the ring stays on it"
+    );
+    assert!(ring_on(cx, "home-favorite music"));
+    assert!(told(cx, "2"));
+    key(cx, "alt-shift-end");
+    assert_eq!(order(cx), [p(r"C:\work"), p(r"D:\games"), p(r"C:\music")]);
+    assert!(told(cx, "3"));
+    key(cx, "alt-shift-down");
+    assert_eq!(
+        order(cx),
+        [p(r"C:\work"), p(r"D:\games"), p(r"C:\music")],
+        "already last"
+    );
+    key(cx, "alt-shift-home");
+    assert_eq!(order(cx), [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(MUSIC));
+    assert!(told(cx, "1"));
+    key(cx, "alt-shift-up");
+    assert_eq!(
+        order(cx),
+        [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")],
+        "already first"
+    );
+
+    // A recent file isn't a favorite: nothing moves.
+    key(cx, "end");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(RECENT_B));
+    key(cx, "alt-shift-home");
+    assert_eq!(order(cx), [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(RECENT_B));
+}
+
+/// #836: in rows of cards, Shift+Alt+Up and Down move a favorite to where Up and Down alone take
+/// the keyboard, a row up or down, not one place.
+#[gpui::test]
+fn shift_alt_up_and_down_move_a_card_a_row(cx: &mut TestAppContext) {
+    let (ws, _shell, cx) = window(cx);
+    let p = |s: &str| PathBuf::from(s);
+    let order = |cx: &mut VisualTestContext| settings(cx).favorites.unwrap_or_default();
+    // Narrow enough that the third card goes to a second row, under the first.
+    let top = |cx: &mut VisualTestContext, card: &str| bounds(cx, card).top();
+    let two_rows = (0..40).map(|n| 1100. - 20. * n as f32).any(|width| {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        refresh(cx);
+        let music = top(cx, "home-favorite music");
+        top(cx, "home-favorite work") == music && top(cx, "home-favorite games") > music
+    });
+    assert!(two_rows, "a width with two cards in the first row");
+    key(cx, "home");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(MUSIC));
+    key(cx, "down");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(GAMES), "Down goes a row");
+    key(cx, "up");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(MUSIC));
+
+    key(cx, "alt-shift-down");
+    assert_eq!(order(cx), [p(r"C:\work"), p(r"D:\games"), p(r"C:\music")]);
+    assert_eq!(
+        cursor(&ws, cx).as_deref(),
+        Some(MUSIC),
+        "the ring stays on it"
+    );
+    key(cx, "alt-shift-up");
+    assert_eq!(order(cx), [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+    key(cx, "alt-shift-up");
+    assert_eq!(
+        order(cx),
+        [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")],
+        "no row above"
+    );
+}
+
+/// A window on `D:\`, a drive's root, with drives `C:` and `D:` on Home's list.
+fn drive_root_window(
+    cx: &mut TestAppContext,
+) -> (Entity<Workspace>, Arc<FakeShell>, &mut VisualTestContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\", vec![dir("music")]);
+    fs.insert_dir(r"D:\", vec![dir("games")]);
+    let shell = Arc::new(FakeShell::default());
+    shell.extra_places.lock().extend([drive('C'), drive('D')]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"D:\");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", |v| {
+        loaded(r"D:\")(v) && v.places.len() > 2
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    screen::connect(cx);
+    (ws, shell, cx)
+}
+
+/// #878: Up in a drive's root has no folder to go to, so it opens Home in this tab with the
+/// keyboard on the drive that was left, which a screen reader reads out. The key and the button do
+/// the same.
+#[gpui::test]
+fn up_in_a_drive_root_opens_home_on_that_drive(cx: &mut TestAppContext) {
+    let (ws, _shell, cx) = drive_root_window(cx);
+    assert!(cx.debug_bounds("home-path-row").is_none(), "a folder shows");
+
+    key(cx, "alt-up");
+    settle(cx, "Home opens", |cx| {
+        cx.debug_bounds("home-path-row").is_some()
+    });
+    settle(cx, "the drive is focused", |cx| {
+        cursor(&ws, cx).as_deref() == Some(DRIVE_D)
+    });
+    assert_eq!(stop(&ws, cx), "list0", "the page has the keyboard");
+
+    // Back is the folder, and the Up button there works too.
+    key(cx, "alt-left");
+    settle(cx, "the folder is back", |cx| {
+        cx.debug_bounds("home-path-row").is_none()
+    });
+    click_drawn_with(cx, "up", gpui::Modifiers::none());
+    settle(cx, "Home opens from the button", |cx| {
+        cx.debug_bounds("home-path-row").is_some() && cursor(&ws, cx).as_deref() == Some(DRIVE_D)
+    });
+}
+
+/// #878: nothing is above Home, so Alt+Up there leaves it as it is, rather than going back to the
+/// drive it was opened from.
+#[gpui::test]
+fn up_on_home_stays_on_home(cx: &mut TestAppContext) {
+    let (_ws, _shell, cx) = drive_root_window(cx);
+    key(cx, "alt-up");
+    settle(cx, "Home opens", |cx| {
+        cx.debug_bounds("home-path-row").is_some()
+    });
+    key(cx, "alt-up");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("home-path-row").is_some(),
+        "Home still shows"
+    );
 }

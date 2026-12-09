@@ -5,8 +5,9 @@
 //! belongs to. A popup is never activated and never takes focus: keys still go to that window,
 //! which keeps the menu's key context and actions, and a text box keeps editing. The panel is
 //! drawn as before (rounded, shadow, fade) with room around it for the shadow, and the window is
-//! sized to it. It can reach past the main window, up to the edge of the monitor's work area,
-//! like a Windows menu.
+//! sized to it. Only the panel takes the mouse: a press on the room for the shadow acts on what is
+//! below it, as beside a Windows menu. It can reach past the main window, up to the edge of the
+//! monitor's work area, like a Windows menu.
 //!
 //! Placement is done in physical screen pixels, so monitors with different scales line up:
 //! - at a point (a right-click): below and right of it, flipped up or left only where it doesn't
@@ -28,18 +29,22 @@ use gpui::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOpt
 use crate::theme::UiFont as _;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, Size,
-    Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
-    point, px, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels,
+    PlatformInput, Point, Render, Size, Styled as _, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 
-/// Room around a panel for its shadow. Menus use `theme::elev_menu` (3 px down, sigma 10) and the
-/// tab ghost `theme::elev_float` (at most 3 px down, sigma 6, so it ends about 18 px out at the
-/// sides, 15 above and 21 below). The margins hold all of the tab ghost's shadow and the visible
-/// part of a menu's: what they cut off of its tail darkens by about 1% or less.
-const SHADOW_X: f32 = 24.;
-const SHADOW_TOP: f32 = 16.;
-const SHADOW_BOTTOM: f32 = 32.;
+/// Room around a panel for its shadow. Menus use `theme::elev_menu`, whose widest layer in the
+/// dark theme is 6 px down with sigma 12 (#798), and the tab ghost `theme::elev_float` (at most
+/// 3 px down, sigma 6). The margins hold the visible part of a menu's shadow, about two sigmas
+/// past the panel on every side once its offset is counted: what they cut off of its tail darkens
+/// by well under 1%. Only the panel takes the mouse (`os_popup::set_hit_area`), so the larger room
+/// doesn't take clicks from what is under it.
+pub(crate) const SHADOW_X: f32 = 28.;
+/// Room above the panel (the shadows are offset down, so less is needed than below).
+pub(crate) const SHADOW_TOP: f32 = 20.;
+/// Room below the panel.
+pub(crate) const SHADOW_BOTTOM: f32 = 36.;
 /// A submenu overlaps its parent level by this much, as before.
 const OVERLAP: f32 = 2.;
 /// Space between a control and the dropdown under it.
@@ -197,6 +202,18 @@ pub(crate) fn place_below(
     ScreenRect::new(x, y, width, height)
 }
 
+/// Whether a panel placed at `panel` for `anchor` opened upward. At a point: when more of it is
+/// above the point than below, which is the case for a menu flipped up to fit ([`place_at`]) and
+/// for one too tall to fit either way that ends up mostly above the point. Under a control: when
+/// it went above it ([`place_below`]). A submenu never does: it is lined up with its row.
+fn opens_up(anchor: &Anchor, panel: ScreenRect) -> bool {
+    match anchor {
+        Anchor::At(_, y) => i64::from(panel.top) + i64::from(panel.bottom) < 2 * i64::from(*y),
+        Anchor::Below { control, .. } => panel.bottom <= control.top,
+        Anchor::Beside { .. } => false,
+    }
+}
+
 /// Where a popup goes.
 pub enum Anchor {
     /// Its top-left corner at a point (a right-click), in physical screen pixels.
@@ -257,10 +274,16 @@ pub struct PopupState {
     /// The window's place (the panel and the room for its shadow).
     frame: Cell<Option<ScreenRect>>,
     left: Cell<bool>,
+    /// Whether it opened upward, away from where it was asked to open: set when it is first
+    /// placed and kept, so a menu that grows later doesn't change its mind ([`Self::opened_up`]).
+    opened_up: Cell<Option<bool>>,
     window: Cell<Option<AnyWindowHandle>>,
     group: Group,
     /// A popup opened at a point that was moved since (a drag image following the pointer).
     moved_to: Cell<Option<Moved>>,
+    /// The button of a press beside the panel that was handed to the window below (see
+    /// `PopupView`), whose release goes there too.
+    passing: Cell<Option<MouseButton>>,
 }
 
 /// Where a moved popup goes (physical screen pixels): its top-left corner at `at`, or, where it
@@ -332,7 +355,7 @@ impl PopupState {
             // Not now: the window answers the move at once, while the app is busy with the event
             // that moved it.
             cx.foreground_executor()
-                .spawn(async move { crate::win_popup::move_popup(hwnd, moved) })
+                .spawn(async move { crate::os_popup::move_popup(hwnd, moved) })
                 .detach();
         }
     }
@@ -345,6 +368,15 @@ impl PopupState {
     /// The popup's window, once it is open.
     pub const fn window(&self) -> Option<AnyWindowHandle> {
         self.window.get()
+    }
+
+    /// Whether it opened upward when it was first placed (`None` until then): a menu opened at a
+    /// point ([`Anchor::At`]) that had to flip up to fit, or that covers the point with more of it
+    /// above than below; a dropdown placed above its control. Decided once: a menu whose rows
+    /// come in later and that is placed again keeps the answer, so what it draws by it (the
+    /// context menu's icon row, #671) doesn't jump from one end to the other.
+    pub const fn opened_up(&self) -> Option<bool> {
+        self.opened_up.get()
     }
 
     /// The panel's place on the screen (physical pixels), once placed.
@@ -420,6 +452,9 @@ impl PopupState {
         let Some((panel, left)) = self.target(bounds.size) else {
             return;
         };
+        if self.opened_up.get().is_none() {
+            self.opened_up.set(Some(opens_up(&self.anchor, panel)));
+        }
         if self.placed.get() == Some(panel) && self.left.get() == left {
             return;
         }
@@ -437,9 +472,18 @@ impl PopupState {
         self.frame.set(Some(frame));
         self.left.set(left);
         if let Some(hwnd) = hwnd_of(window) {
+            // Only the panel takes the mouse: a press on the room around it for the shadow
+            // reaches what is below, as beside a File Explorer menu (#600).
+            let area = ScreenRect {
+                left: panel.left - frame.left,
+                top: panel.top - frame.top,
+                right: panel.right - frame.left,
+                bottom: panel.bottom - frame.top,
+            };
+            crate::os_popup::set_hit_area(hwnd, area);
             // Not now: the window answers the move at once, and GPUI is drawing it.
             cx.foreground_executor()
-                .spawn(async move { crate::win_popup::move_popup(hwnd, frame) })
+                .spawn(async move { crate::os_popup::move_popup(hwnd, frame) })
                 .detach();
         }
         self.group.refresh(cx);
@@ -449,6 +493,45 @@ impl PopupState {
     fn on_panel(&self, position: Point<Pixels>) -> bool {
         self.panel.get().is_some_and(|b| b.contains(&position))
     }
+
+    /// Where `position` (in this popup's window) is in window `main`, in its logical pixels;
+    /// `None` when it is outside that window or the popup isn't placed yet.
+    fn in_window(
+        &self,
+        position: Point<Pixels>,
+        main: AnyWindowHandle,
+        cx: &mut App,
+    ) -> Option<Point<Pixels>> {
+        let frame = self.frame.get()?;
+        let scale = self.monitor.get().scale;
+        let screen = (
+            frame.left as f32 + f32::from(position.x) * scale,
+            frame.top as f32 + f32::from(position.y) * scale,
+        );
+        main.update(cx, |_, window, _| {
+            let origin = window.bounds().origin;
+            let main_scale = window.scale_factor();
+            let at = point(
+                px(screen.0 / main_scale) - origin.x,
+                px(screen.1 / main_scale) - origin.y,
+            );
+            Bounds::new(Point::default(), window.viewport_size())
+                .contains(&at)
+                .then_some(at)
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+/// Dispatches `event` in window `main` after the current one, as if it had happened there.
+fn pass_to(main: AnyWindowHandle, event: PlatformInput, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = main.update(cx, |_, window, cx| {
+            let _ = window.dispatch_event(event, cx);
+            window.refresh();
+        });
+    });
 }
 
 fn phys(logical: f32, scale: f32) -> i32 {
@@ -492,9 +575,11 @@ pub fn open(
         placed: Cell::new(None),
         frame: Cell::new(None),
         left: Cell::new(false),
+        opened_up: Cell::new(None),
         window: Cell::new(None),
         group: group.clone(),
         moved_to: Cell::new(None),
+        passing: Cell::new(None),
     });
     // Made hidden over the monitor's work area, where it gets that monitor's scale, and large
     // enough for the panel's natural size; its first frame fits and places it, and shows it.
@@ -542,6 +627,7 @@ pub fn open(
                 state: view_state,
                 content,
                 dismiss,
+                main: owner,
                 owner: reads_owner.then_some(owner),
             })
         })
@@ -741,6 +827,8 @@ pub struct PopupView {
     state: Rc<PopupState>,
     content: Content,
     dismiss: Dismiss,
+    /// The window the popup belongs to, which takes the presses beside the panel.
+    main: AnyWindowHandle,
     /// The window whose views the content reads, drawn again after this popup draws.
     owner: Option<AnyWindowHandle>,
 }
@@ -760,11 +848,38 @@ impl Render for PopupView {
             return div().into_any_element();
         };
         let measured = Rc::clone(&self.state);
-        let beside = |state: Rc<PopupState>, dismiss: Dismiss| {
-            move |e: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                if !state.on_panel(e.position) {
-                    dismiss(cx);
-                }
+        // A press on the shadow around the panel is outside the menu, on what is below it: the
+        // menu closes and the window the popup belongs to takes the press and its release, so a
+        // right press there opens the menu of what is under it, as beside File Explorer's menus
+        // (#600). Windows lets such presses through the popup (`win_popup::set_hit_area`); these
+        // are for the ones that still come here.
+        let main = self.main;
+        let state = Rc::clone(&self.state);
+        let dismiss = Rc::clone(&self.dismiss);
+        let down = move |e: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            if state.on_panel(e.position) {
+                return;
+            }
+            let at = state.in_window(e.position, main, cx);
+            dismiss(cx);
+            let Some(at) = at else {
+                return;
+            };
+            state.passing.set(Some(e.button));
+            let mut event = e.clone();
+            event.position = at;
+            pass_to(main, PlatformInput::MouseDown(event), cx);
+        };
+        let state = Rc::clone(&self.state);
+        let up = move |e: &MouseUpEvent, _: &mut Window, cx: &mut App| {
+            if state.passing.get() != Some(e.button) {
+                return;
+            }
+            state.passing.set(None);
+            if let Some(at) = state.in_window(e.position, main, cx) {
+                let mut event = e.clone();
+                event.position = at;
+                pass_to(main, PlatformInput::MouseUp(event), cx);
             }
         };
         div()
@@ -774,14 +889,8 @@ impl Render for PopupView {
             .text_color(crate::theme::text())
             .ui_font()
             .text_size(crate::theme::fs_14())
-            // A left press on the shadow around the panel is outside the menu.
-            .on_mouse_down(
-                MouseButton::Left,
-                beside(Rc::clone(&self.state), Rc::clone(&self.dismiss)),
-            )
-            // A right press there keeps the menu open, as File Explorer's does (#600): only a
-            // left press on the shadow closes it.
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_any_mouse_down(down)
+            .capture_any_mouse_up(up)
             .child(
                 div()
                     .absolute()
@@ -825,7 +934,7 @@ pub fn rect_to_screen(window: &Window, bounds: Bounds<Pixels>) -> ScreenRect {
 /// Lets the mouse through popup `window` (a menu fading out): presses reach Arke's window below.
 pub fn pass_mouse_through(window: &Window) {
     if let Some(hwnd) = hwnd_of(window) {
-        crate::win_popup::pass_mouse_through(hwnd);
+        crate::os_popup::pass_mouse_through(hwnd);
     }
 }
 
@@ -858,7 +967,7 @@ fn hwnd_of(window: &Window) -> Option<isize> {
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn monitors() -> Vec<Monitor> {
-    crate::win_popup::monitors()
+    crate::os_popup::monitors()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -920,6 +1029,34 @@ mod tests {
         );
         // Taller than the work area: starts at its top (the level scrolls).
         assert_eq!(place_at((500, 500), (240, 1200), WORK).top, 0);
+    }
+
+    /// A menu tells whether it opened up from the point (#671): not when it hangs below it, yes
+    /// when it flipped up, and, too tall for either, by which side of the point most of it is on.
+    #[test]
+    fn a_menu_opened_up_only_when_most_of_it_is_above_the_point() {
+        let at = |x: i32, y: i32, size: (i32, i32)| {
+            super::opens_up(&super::Anchor::At(x, y), place_at((x, y), size, WORK))
+        };
+        assert!(!at(500, 300, (240, 400)), "below the pointer");
+        assert!(at(500, 900, (240, 400)), "flipped up near the bottom");
+        assert!(
+            at(500, 900, (240, 960)),
+            "kept inside, mostly above the pointer"
+        );
+        assert!(
+            !at(500, 100, (240, 1000)),
+            "kept inside, mostly below the pointer"
+        );
+        let control = ScreenRect::new(300, 900, 120, 32);
+        let above = place_below(control, (200, 300), WORK, false, 4);
+        assert!(super::opens_up(
+            &super::Anchor::Below {
+                control,
+                align_right: false
+            },
+            above
+        ));
     }
 
     #[test]

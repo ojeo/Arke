@@ -1,7 +1,7 @@
 //! The Ctrl+T palette (Ctrl+Shift+P for commands) over the window: what it lists from this
 //! window, and what a choice does.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arke_core::NavKind;
@@ -127,7 +127,7 @@ impl Workspace {
             .map(|c| Command {
                 id: c.id,
                 label: c.label(),
-                shortcut: crate::commands::shown_key(c, &settings.shortcuts),
+                shortcut: crate::commands::shown_key(c, &settings.shortcuts, cx),
             })
             .collect();
         let palette = cx.new(|cx| {
@@ -156,6 +156,26 @@ impl Workspace {
             crate::motion::Leaving::start(self, palette, |this| &mut this.palette.closing, cx);
         }
         self.close_palette(window, cx);
+    }
+
+    /// Opens `path` in the side of tab `tab_ix` that isn't `from_pane`, splitting the tab first
+    /// when it isn't (the palette's Shift+Enter, a folder's "Open in split pane").
+    pub(super) fn open_in_split(
+        &mut self,
+        tab_ix: usize,
+        from_pane: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs[tab_ix].is_split() {
+            let other = 1 - from_pane.min(1);
+            let view = self.tabs[tab_ix].panes[other].view.clone();
+            view.update(cx, |e, cx| e.navigate(path, NavKind::New, cx));
+            self.activate_pane(tab_ix, other, window, cx);
+        } else {
+            self.split(tab_ix, path, window, cx);
+        }
     }
 
     fn on_palette_event(
@@ -195,16 +215,9 @@ impl Workspace {
         };
 
         if *split {
-            // Already split: open on the other side.
             let tab_ix = self.active;
-            if self.tabs[tab_ix].is_split() {
-                let other = 1 - self.tabs[tab_ix].active_pane.min(1);
-                let view = self.tabs[tab_ix].panes[other].view.clone();
-                view.update(cx, |e, cx| e.navigate(path, NavKind::New, cx));
-                self.activate_pane(tab_ix, other, window, cx);
-            } else {
-                self.split(tab_ix, path, window, cx);
-            }
+            let from_pane = self.tabs[tab_ix].active_pane;
+            self.open_in_split(tab_ix, from_pane, path, window, cx);
         } else {
             let at = self.tabs.len();
             if crate::explorer::same_folder(&path, &self.current_dir(cx)) {

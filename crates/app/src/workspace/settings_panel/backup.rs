@@ -1,4 +1,5 @@
-//! Settings > About > Backup: export settings to `.json` for another machine, or import a backup.
+//! Settings > General > Settings data > Backup: export settings to `.json` for another machine, or
+//! import a backup.
 //!
 //! - Exports go to Downloads under a unique name and can be revealed in Arke afterwards.
 //! - Import with Browse (the Windows "Open" dialog, run in its own process so its shell
@@ -108,7 +109,7 @@ impl Workspace {
         }
     }
 
-    /// Context menu "Import Arke settings" on a `.json`: opens Settings > About and imports it.
+    /// Context menu "Import Arke settings" on a `.json`: opens Settings > General and imports it.
     pub(in crate::workspace) fn import_settings_from_menu(
         &mut self,
         path: PathBuf,
@@ -118,7 +119,7 @@ impl Workspace {
         self.open_settings(&super::OpenSettings, window, cx);
         let panel = self.pages.settings.as_ref().map(|page| {
             page.panel.update(cx, |panel, cx| {
-                panel.category = super::ABOUT;
+                panel.category = super::GENERAL;
                 panel.expanded.insert("backup");
                 cx.notify();
             });

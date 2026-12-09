@@ -213,6 +213,11 @@ impl Sidebar {
             .a11y_open_close(open, self.workspace.clone(), |this: &mut Workspace, _, cx| {
                 this.toggle_shelf(cx);
             })
+            // Where the layout editor finds the Shelf (`layout/marks.rs`).
+            .map(|d| {
+                use crate::layout::marks::{Mark, mark};
+                mark(d, Mark::Item(crate::layout::Item::Shelf))
+            })
             .relative()
             .h(theme::h_row_side())
             .flex()

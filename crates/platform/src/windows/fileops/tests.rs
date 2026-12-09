@@ -14,6 +14,72 @@ use super::recorder::Recorder;
 use crate::types::{FileOp, Landing, OpOutcome, Placed, PutBack, Undo};
 use crate::windows::purge;
 
+/// #1005: a cancel stops the Windows engine in the middle of a big file, not after it, and leaves
+/// the original whole and nothing at the destination. `ARKE_BIG_TO` is a folder on another drive
+/// for the move (a move on one drive is a rename). By hand: writes up to 8 GB for a moment.
+#[test]
+#[ignore = "copies a file of 8 GB until it is cancelled; run by hand"]
+#[expect(
+    clippy::print_stderr,
+    reason = "a by-hand measurement prints what it found"
+)]
+fn a_cancel_stops_in_the_middle_of_a_big_file() {
+    const LEN: u64 = 8 << 30;
+    let sb = Sandbox::new("bigcancel");
+    let big = sb.0.join("big.bin");
+    fs::File::create(&big).unwrap().set_len(LEN).unwrap();
+    let other = std::env::var_os("ARKE_BIG_TO").map(|dir| {
+        tempfile::Builder::new()
+            .prefix("arke-fileop-test-bigcancel-")
+            .tempdir_in(dir.to_string_lossy().replace('/', r"\"))
+            .unwrap()
+    });
+    let here = sb.0.join("to");
+    fs::create_dir(&here).unwrap();
+    let mut runs = vec![(false, here)];
+    if let Some(other) = &other {
+        runs.push((false, other.path().to_path_buf()));
+        runs.push((true, other.path().to_path_buf()));
+    }
+    for (moving, dest) in runs {
+        let (sources, to) = (vec![big.clone()], dest.clone());
+        let op = if moving {
+            FileOp::Move { sources, dest: to }
+        } else {
+            FileOp::Copy { sources, dest: to }
+        };
+        let progress = Arc::new(crate::types::OpProgress::default());
+        let (stop, target) = (Arc::clone(&progress), dest.join("big.bin"));
+        let cancel = std::thread::spawn(move || {
+            // Not before the file is being written.
+            let start = std::time::Instant::now();
+            while !target.exists() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            stop.cancel.store(true, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+        // Straight to the engine: the fast paths, which check as they go, don't take it.
+        let settled = crate::types::SettledOp::unchecked(op);
+        let (result, _) = super::perform::engine_settled(&settled, None, &progress, false);
+        let ended = std::time::Instant::now();
+        let after = ended.saturating_duration_since(cancel.join().unwrap());
+        let left = fs::read_dir(&dest).unwrap().count();
+        eprintln!(
+            "moving {moving} to {dest:?}: {result:?} {after:?} after the cancel, {left} left"
+        );
+        assert!(matches!(result, Ok(OpOutcome::Cancelled)), "{result:?}");
+        assert!(after < Duration::from_secs(1), "{after:?}");
+        assert_eq!(left, 0, "no half file");
+        assert_eq!(
+            fs::metadata(&big).unwrap().len(),
+            LEN,
+            "the original is whole"
+        );
+    }
+}
+
 /// Temp folder under %TEMP%, deleted afterwards. Real file operations in tests happen only
 /// here, never on user files.
 struct Sandbox(

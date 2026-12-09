@@ -138,7 +138,9 @@ fn the_list_agrees_with_the_keys_bound_by_default(cx: &mut TestAppContext) {
 fn every_command_is_named_in_every_language() {
     for command in COMMANDS {
         let key = format!("cmd.{}", command.id);
-        for locale in ["en", "zh-TW", "zh-CN", "ja", "de", "es", "pt-BR"] {
+        for locale in [
+            "en", "zh-TW", "zh-CN", "ja", "de", "es", "pt-BR", "ru", "fr", "ko",
+        ] {
             let name = t!(&key, locale = locale).into_owned();
             assert_ne!(name, key, "{key} has no {locale} name");
         }
@@ -316,6 +318,75 @@ fn a_recorded_key_is_stored_and_works_at_once(cx: &mut TestAppContext) {
     assert_eq!(shown.first(), Some(&Some("Ctrl+Shift+U".to_owned())));
 }
 
+/// Waits for the folder to be `path` (folders load on their own thread).
+fn wait_for_folder(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while current(ws, cx) != Path::new(path) && Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// #883: Windows reports Ctrl+Shift+- as the key `_` with no Shift. That is what is stored (the
+/// key map matches it that way) and it fires; what is shown is the keys pressed.
+#[gpui::test]
+fn a_recorded_shifted_symbol_is_stored_as_the_keyboard_reports_it_and_fires(
+    cx: &mut TestAppContext,
+) {
+    let (ws, cx) = start(cx);
+    open_shortcuts(cx, "up one");
+    click(cx, "shortcut-key-go_up");
+    cx.simulate_keystrokes("ctrl-_");
+    cx.run_until_parked();
+    assert_eq!(recording(cx), None);
+    assert_eq!(
+        shortcuts(cx),
+        Overrides::from([("go_up".to_owned(), vec!["ctrl-_".to_owned()])])
+    );
+    cx.simulate_keystrokes("ctrl-_");
+    wait_for_folder(&ws, cx, r"C:\a");
+    assert_eq!(current(&ws, cx), PathBuf::from(r"C:\a"));
+}
+
+/// #883: a letter with Ctrl+Shift is recorded and shown as before.
+#[gpui::test]
+fn a_recorded_shifted_letter_is_unchanged(cx: &mut TestAppContext) {
+    let (_ws, cx) = start(cx);
+    open_shortcuts(cx, "up one");
+    click(cx, "shortcut-key-go_up");
+    // A free letter (Ctrl+Shift+N is New folder's, which would ask about the clash instead).
+    cx.simulate_keystrokes("ctrl-shift-u");
+    cx.run_until_parked();
+    assert_eq!(
+        shortcuts(cx),
+        Overrides::from([("go_up".to_owned(), vec!["ctrl-shift-u".to_owned()])])
+    );
+    let shown = cx.update(|_, cx| crate::commands::display("ctrl-shift-u", cx));
+    assert_eq!(shown, "Ctrl+Shift+U");
+}
+
+/// #883: a key saved before the fix, `ctrl-_`, is read as it was and still fires.
+#[gpui::test]
+fn a_saved_shifted_symbol_key_still_loads_and_fires(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |store, cx| {
+            store.update(
+                |s| crate::commands::assign(&mut s.shortcuts, "go_up", "ctrl-_", false),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        crate::commands::canonical("ctrl-_").as_deref(),
+        Some("ctrl-_")
+    );
+    cx.simulate_keystrokes("ctrl-_");
+    wait_for_folder(&ws, cx, r"C:\a");
+    assert_eq!(current(&ws, cx), PathBuf::from(r"C:\a"));
+}
+
 #[gpui::test]
 fn a_command_is_found_by_its_second_key(cx: &mut TestAppContext) {
     let (_ws, cx) = start(cx);
@@ -377,7 +448,7 @@ fn backspace_clears_a_key_and_reset_brings_it_back(cx: &mut TestAppContext) {
             .settings
             .shortcuts
             .clone();
-        crate::commands::shown_key(crate::commands::find("go_up").unwrap(), &overrides)
+        crate::commands::shown_key(crate::commands::find("go_up").unwrap(), &overrides, cx)
     });
     assert_eq!(shown, None);
 
@@ -399,6 +470,47 @@ fn backspace_clears_a_key_and_reset_brings_it_back(cx: &mut TestAppContext) {
     click(cx, "shortcuts-reset-all");
     assert!(shortcuts(cx).is_empty());
     assert_eq!(go_up_keys(cx), default);
+}
+
+/// #508: Space opening Quick Look is the key of a command in the list, so clearing it turns the
+/// key off, and Reset brings it back.
+#[gpui::test]
+fn clearing_the_quick_look_key_stops_space_opening_it(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let open = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.quick_look.open);
+    cx.simulate_keystrokes("down space");
+    assert!(open(cx), "Space opens Quick Look by default");
+    cx.simulate_keystrokes("space");
+    assert!(!open(cx), "and closes it");
+    cx.simulate_keystrokes("shift-space");
+    assert!(
+        open(cx),
+        "Shift+Space opens it too, as before it was a command"
+    );
+    cx.simulate_keystrokes("space");
+    assert!(!open(cx));
+
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| crate::commands::clear(&mut st.shortcuts, "quick_look"),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    assert!(!open(cx), "no key: Space does nothing");
+
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.shortcuts.clear(), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    assert!(open(cx), "the default key is back");
 }
 
 /// #604: only a lone Backspace clears; with a modifier it is an ordinary key to record or ignore.
@@ -708,6 +820,69 @@ fn open_in_terminal_and_duplicate_tab_are_commands_without_a_key(cx: &mut TestAp
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
     }
+}
+
+/// #880: "Show or hide file name extensions" is a command with no key by default, in the palette
+/// and in Settings > Keyboard shortcuts; running it flips the setting the view options' switch
+/// flips.
+#[gpui::test]
+fn the_extensions_command_toggles_the_setting_and_is_listed(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    let command = COMMANDS
+        .iter()
+        .find(|c| c.id == "toggle_extensions")
+        .expect("toggle_extensions is a command");
+    assert!(command.default_keys().is_empty() && !command.changes_files);
+    let shown = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.show_extensions)
+    };
+    let before = shown(cx);
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.simulate_input("name extensions");
+    cx.run_until_parked();
+    assert_eq!(
+        labels(&ws, cx).first(),
+        Some(&t!("cmd.toggle_extensions").into_owned())
+    );
+    assert_eq!(
+        palette(&ws, cx)
+            .update(cx, |p, _| p.row_shortcuts())
+            .first(),
+        Some(&None),
+        "no key"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(shown(cx), !before);
+
+    open_shortcuts(cx, "extensions");
+    assert!(cx.debug_bounds("shortcut-key-toggle_extensions").is_some());
+}
+
+/// #878: "Go to Home" is a command, with no key by default (File Explorer on Windows 11 gives
+/// Alt+Home nothing).
+#[gpui::test]
+fn go_to_home_is_a_command(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.simulate_input("go to home");
+    cx.run_until_parked();
+    assert_eq!(
+        labels(&ws, cx).first(),
+        Some(&t!("cmd.go_home").into_owned())
+    );
+    assert_eq!(
+        palette(&ws, cx)
+            .update(cx, |p, _| p.row_shortcuts())
+            .first(),
+        Some(&None)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-path-row").is_some(), "Home shows");
 }
 
 #[gpui::test]

@@ -92,6 +92,10 @@ impl Drop for Turn<'_> {
 impl Queue {
     /// Waits until this job may start (see [`State::may_start`]). `None` if it was cancelled while
     /// waiting. Background thread.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock is held across the wait loop; every exit drops it before notifying"
+    )]
     pub(crate) fn enter(
         &self,
         keys: Vec<String>,
@@ -106,6 +110,8 @@ impl Queue {
             keys,
             serialize,
         });
+        // The jobs already waiting have a new line length to show.
+        self.changed.notify_all();
         loop {
             if progress.cancel.load(Ordering::Relaxed) {
                 state.take_waiter(ticket);
@@ -126,6 +132,18 @@ impl Queue {
                     ticket,
                 });
             }
+            let place = state
+                .waiting
+                .iter()
+                .position(|w| w.ticket == ticket)
+                .map_or(0, |ix| ix + 1);
+            progress
+                .queue_place
+                .store(u32::try_from(place).unwrap_or(u32::MAX), Ordering::Relaxed);
+            progress.queue_total.store(
+                u32::try_from(state.waiting.len()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
             progress.queued.store(true, Ordering::Relaxed);
             self.changed.wait_for(&mut state, POLL);
         }
@@ -310,6 +328,44 @@ mod tests {
         third.cancel.store(true, Ordering::Relaxed);
         queue.wake();
         assert!(cancelled.join().unwrap());
+    }
+
+    #[test]
+    fn waiting_jobs_know_their_place_in_line() {
+        let queue = Arc::new(Queue::default());
+        let first = OpProgress::default();
+        let turn = queue.enter(vec!["disk2".into()], true, &first);
+        let mut handles = Vec::new();
+        let mut jobs = Vec::new();
+        for _ in 0..3 {
+            let job = Arc::new(OpProgress::default());
+            let (shared, waiter) = (Arc::clone(&queue), Arc::clone(&job));
+            handles.push(std::thread::spawn(move || {
+                shared.enter(vec!["disk2".into()], true, &waiter).is_some()
+            }));
+            // One at a time, so the arrival order is the order they were made in.
+            while !job.queued.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            jobs.push(job);
+        }
+        let places = |jobs: &[Arc<OpProgress>]| -> Vec<u32> {
+            jobs.iter()
+                .map(|j| j.queue_place.load(Ordering::Relaxed))
+                .collect()
+        };
+        // The ones that were waiting first learn of the later ones on the wake-up.
+        while !jobs
+            .iter()
+            .all(|j| j.queue_total.load(Ordering::Relaxed) == 3)
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(places(&jobs), [1, 2, 3]);
+        drop(turn);
+        for handle in handles {
+            assert!(handle.join().expect("job thread"));
+        }
     }
 
     #[test]

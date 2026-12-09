@@ -107,6 +107,9 @@ pub struct WindowsWindowState {
     /// Arke: the window's placement when it went fullscreen, put back when it leaves.
     fullscreen_placement: Cell<Option<WINDOWPLACEMENT>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
+    /// Arke: how a window opened to be shown is shown, once its accessibility adapter exists
+    /// (`show_pending`).
+    pending_show: Cell<Option<WINDOWPLACEMENT>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
@@ -133,6 +136,9 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) popup: bool,
     /// Arke: mouse input goes to the window below this popup (see `set_popup_mouse_passthrough`).
     pub(crate) mouse_passthrough: Cell<bool>,
+    /// Arke: the part of this popup that takes the mouse, in client pixels; elsewhere it goes to
+    /// the window below (see `set_popup_hit_area`). `None`: all of it.
+    pub(crate) hit_area: Cell<Option<RECT>>,
 }
 
 impl WindowsWindowState {
@@ -219,6 +225,7 @@ impl WindowsWindowState {
             fullscreen: Cell::new(fullscreen),
             fullscreen_placement: Cell::new(None),
             initial_placement: Cell::new(initial_placement),
+            pending_show: Cell::new(None),
             hwnd,
             invalidate_devices,
             draw_coordinator,
@@ -339,6 +346,7 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             popup: context.popup,
             mouse_passthrough: Cell::new(false),
+            hit_area: Cell::new(None),
         }))
     }
 
@@ -466,7 +474,7 @@ pub(crate) struct Callbacks {
     pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
-    pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -497,6 +505,14 @@ struct WindowCreateContext {
 }
 
 impl WindowsWindow {
+    /// Arke: shows the window as it was opened to be shown, if it waits for that (see
+    /// `pending_show`); once.
+    fn show_pending(&self) {
+        if let Some(placement) = self.state.pending_show.take() {
+            unsafe { SetWindowPlacement(self.0.hwnd, &placement) }.log_err();
+        }
+    }
+
     /// `popup_owner`: for a `WindowKind::AnchoredPopup`, the window of `PopupOptions::parent`.
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -704,10 +720,19 @@ impl WindowsWindow {
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
-            if !params.focus {
+            if params.maximized && params.focus {
+                // Arke: shown maximized from the first frame (placement's normal rect is the
+                // restore bounds), not shown at those bounds and maximized by `zoom` after (#244).
+                placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+            } else if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
+            // Arke: shown once the accessibility adapter exists (`show_pending`, from
+            // `a11y_init` or `show_deferred`). Shown before it, a screen reader that asked as the
+            // window appeared got the bare window, decided it wasn't a UI Automation window and
+            // ignored its focus from then on: NVDA read nothing as the keyboard moved, now and
+            // then (a race with NVDA's first look).
+            this.state.pending_show.set(Some(placement));
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
@@ -756,13 +781,8 @@ impl Drop for WindowsWindow {
                 if !unsafe { IsWindow(Some(handle)) }.as_bool() {
                     return;
                 }
-                unsafe {
-                    // Arke: popups take no drops (see `WindowsWindow::new`).
-                    if !this.popup {
-                        RevokeDragDrop(handle).log_err();
-                    }
-                    DestroyWindow(handle).log_err();
-                }
+                // Arke: `WM_DESTROY` revokes the drop target (`handle_destroy_msg`).
+                unsafe { DestroyWindow(handle).log_err() };
             })
             .detach();
     }
@@ -835,7 +855,13 @@ impl PlatformWindow for WindowsWindow {
             if let Err(err) = GetCursorPos(&mut point) {
                 log::debug!("no cursor position: {err}");
             }
-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+            // Arke: a window that is already destroyed (GPUI asks for the pointer while it
+            // closes) fails with "invalid window handle"; only a live window is worth an error.
+            if let Err(err) = ScreenToClient(self.0.hwnd, &mut point).ok()
+                && IsWindow(Some(self.0.hwnd)).as_bool()
+            {
+                log::error!("failed to convert the pointer to client coordinates: {err}");
+            }
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
@@ -1106,7 +1132,10 @@ impl PlatformWindow for WindowsWindow {
 
     // Arke: the window follows the pointer, as if the title bar (`HTCAPTION`) had been pressed.
     // Posted rather than sent, since this runs inside the handler of a mouse move and the move
-    // loop must not start in the middle of it.
+    // loop must not start in the middle of it. `WM_SYSCOMMAND` with `SC_MOVE | HTCAPTION` (the
+    // title bar's drag) goes straight to `DefWindowProc`; a posted `WM_NCLBUTTONDOWN` would be
+    // handed to the app as a press first, and the element under the pointer (a text box) takes
+    // it, so the move never starts.
     fn start_window_move(&self) {
         let mut at = POINT::default();
         // SAFETY: `at` is a valid `POINT` that `GetCursorPos` fills in.
@@ -1116,14 +1145,14 @@ impl PlatformWindow for WindowsWindow {
         }
         // SAFETY: releases the mouse capture of this thread; it takes no arguments.
         unsafe { ReleaseCapture().log_err() };
-        // The screen position goes in the low and high words of `lparam`, as in `WM_NCLBUTTONDOWN`.
+        // The screen position goes in the low and high words of `lparam`, as for `WM_SYSCOMMAND`.
         let lparam = LPARAM(((at.y as u16 as isize) << 16) | (at.x as u16 as isize));
         // SAFETY: posts a message to this window, which is valid for as long as `self`.
         unsafe {
             PostMessageW(
                 Some(self.0.hwnd),
-                WM_NCLBUTTONDOWN,
-                WPARAM(HTCAPTION as usize),
+                WM_SYSCOMMAND,
+                WPARAM((SC_MOVE | HTCAPTION) as usize),
                 lparam,
             )
             .log_err();
@@ -1213,7 +1242,9 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.close.set(Some(callback));
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {}
+
+    fn on_hit_test_window_control_at(&self, callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>) {
         self.0
             .state
             .callbacks
@@ -1325,10 +1356,36 @@ impl PlatformWindow for WindowsWindow {
         *self.state.a11y.borrow_mut() = Some(A11yState {
             adapter,
             activation_handler,
+            told_focused: is_focused,
         });
+        self.show_pending();
+    }
+
+    fn show_deferred(&self) {
+        self.show_pending();
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        // Arke: the adapter is told the window's focus by `WM_ACTIVATE`, which skips telling it
+        // while the adapter is borrowed (a screen reader asking for the tree as the window comes
+        // up). It then believed the window never had focus and raised no focus events: NVDA,
+        // running before the window opened, read nothing as the keyboard moved through the list
+        // (only its first focus). Each update first makes it agree with the window again.
+        let active = self.state.active.get();
+        let focus_events = {
+            let mut a11y = self.state.a11y.borrow_mut();
+            a11y.as_mut().and_then(|a11y| {
+                if a11y.told_focused == active {
+                    return None;
+                }
+                a11y.told_focused = active;
+                log::info!("a11y: window focus {active} told late");
+                a11y.adapter.update_window_focus_state(active)
+            })
+        };
+        if let Some(events) = focus_events {
+            events.raise();
+        }
         let events = {
             let mut a11y = self.state.a11y.borrow_mut();
             a11y.as_mut()
@@ -1352,6 +1409,8 @@ impl PlatformWindow for WindowsWindow {
 pub(crate) struct A11yState {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
+    /// Arke: whether the adapter was last told the window is focused (see `a11y_tree_update`).
+    pub(crate) told_focused: bool,
 }
 
 pub(crate) struct A11yActivationHandler {
@@ -1960,6 +2019,24 @@ pub fn set_popup_mouse_passthrough(hwnd: isize, passthrough: bool) {
         && window.popup
     {
         window.mouse_passthrough.set(passthrough);
+    }
+}
+
+/// Arke: where popup `hwnd` (`WindowKind::AnchoredPopup`) takes the mouse: `(left, top, right,
+/// bottom)` in its client area's physical pixels, right and bottom exclusive. Elsewhere (the room
+/// left around a menu's panel for its shadow) presses and moves go to the window below in this
+/// thread, as if the popup weren't there. `None` makes all of it take the mouse again. Other
+/// windows are left alone.
+pub fn set_popup_hit_area(hwnd: isize, area: Option<(i32, i32, i32, i32)>) {
+    if let Some(window) = window_from_hwnd(HWND(hwnd as _))
+        && window.popup
+    {
+        window.hit_area.set(area.map(|(left, top, right, bottom)| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }));
     }
 }
 

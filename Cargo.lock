@@ -39,8 +39,6 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "106c2b961215864d1c2e703ee63269c25c4e80a577ffb2c1017b9c17dcdf83a1"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -293,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "arke-app"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "accesskit",
  "arke-core",
@@ -330,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "arke-core"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "aho-corasick",
  "arke-formats",
@@ -364,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "arke-formats"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "jiff",
  "log",
@@ -376,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "arke-indexd"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "arke-core",
  "env_logger",
@@ -390,11 +388,11 @@ dependencies = [
 
 [[package]]
 name = "arke-notes"
-version = "0.11.1"
+version = "0.12.1"
 
 [[package]]
 name = "arke-platform"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "arke-core",
  "arke-remote",
@@ -414,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "arke-remote"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "arke-core",
  "base64",
@@ -436,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "arke-ui"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "arke-core",
  "gpui-pre",
@@ -2516,14 +2514,14 @@ dependencies = [
 
 [[package]]
 name = "genfiles"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "image",
 ]
 
 [[package]]
 name = "genicon"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "ico",
  "resvg 0.49.0",
@@ -6460,9 +6458,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",
@@ -8557,7 +8555,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.11.1"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "arke-notes",
@@ -8565,6 +8563,7 @@ dependencies = [
  "minisign",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

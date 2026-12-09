@@ -39,9 +39,9 @@ struct Swipe {
     done: bool,
 }
 
-/// A row of an open menu, held by a test.
+/// A row of an open menu, held by a test (`Workspace::menu_row_for_test`).
 #[cfg(test)]
-pub(crate) struct MenuRow(super::sidebar::SidebarAction);
+pub(crate) struct MenuRow(pub(in crate::workspace) super::sidebar::SidebarAction);
 
 /// A pause longer than this starts a new swipe.
 const SWIPE_GAP: Duration = Duration::from_millis(250);
@@ -213,22 +213,10 @@ impl Workspace {
         });
     }
 
-    /// Opens the back (or forward) history menu for `view`, as a right click on the button does.
-    #[cfg(test)]
-    pub(crate) fn open_history_menu_for_test(
-        &mut self,
-        view: &gpui::Entity<crate::explorer::Explorer>,
-        back: bool,
-        position: gpui::Point<gpui::Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_history_menu(view, back, position, cx);
-    }
-
     /// The menu of a back or forward button: the folders of `view`'s history, nearest first.
     /// With back and forward across tabs, when the button would first go to another tab, that
-    /// comes first, so the top row is always what the button does. Nothing opens when there is
-    /// nothing to list.
+    /// comes first, so the top row is always what the button does. The rows that move the
+    /// navigation group end it (R-6).
     pub(super) fn open_history_menu(
         &mut self,
         view: &gpui::Entity<crate::explorer::Explorer>,
@@ -255,6 +243,14 @@ impl Workspace {
                     )
                 }),
         );
+        // Under the folders, where else the navigation group can go (R-6, #707): the menu opens
+        // for that even with nothing to list.
+        let item = if back {
+            crate::layout::Item::Back
+        } else {
+            crate::layout::Item::Forward
+        };
+        items.extend(super::arrange::nav_rows(item, cx));
         if items.is_empty() {
             self.menu = None;
             cx.notify();
@@ -409,12 +405,6 @@ impl Workspace {
             self.menu = None;
             cx.notify();
         }
-    }
-
-    /// Row `ix` of the open menu, to choose later (as a click that comes after other events).
-    #[cfg(test)]
-    pub(crate) fn menu_row_for_test(&self, ix: usize) -> Option<MenuRow> {
-        self.sidebar_menu_action_for_test(ix).map(MenuRow)
     }
 
     /// Chooses a row taken earlier with [`Self::menu_row_for_test`].

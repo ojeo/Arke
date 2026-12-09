@@ -20,7 +20,11 @@ use crate::bench::BenchMode;
 
 /// How long the resident process waits for the window to open before replying failure so the sender
 /// opens its own.
-pub(crate) const SERVER_ACK_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Long enough for a resident paged out while idle, or on a busy PC, to come back: at 2 s a second
+/// Arke and window opened beside the one that was still coming (#933).
+pub(crate) const SERVER_ACK_TIMEOUT: Duration = Duration::from_millis(8000);
+/// Timeout for handing a window or a selection over to the resident process, past its own wait.
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_millis(9000);
 /// Timeout for the sender's whole exchange (connect plus waiting for the ack).
 pub(crate) const CLIENT_TIMEOUT: Duration = Duration::from_millis(3000);
 

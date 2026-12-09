@@ -6,10 +6,11 @@
 //! (`explorer/filters.rs`) and, for "this PC", index status (building, live updates, rebuild,
 //! background service).
 //!
-//! Keyboard: Tab (Shift+Tab) moves from the box into the panel's first (last) row; arrows move
-//! inside it ([`PanelItem`], [`step`]), Tab and Shift+Tab go row by row and back to the box, Enter
-//! or Space activates, Delete removes a filter, Esc closes a menu and then the panel. The scopes
-//! are a radio group: Left and Right select. Typing goes on into the box.
+//! Keyboard: Tab passes the panel by, from the box to the window's next stop, as in File
+//! Explorer (#795). Alt+Down, or Enter in the empty box, moves into it on the selected scope;
+//! arrows move inside it ([`PanelItem`], [`step`]), Tab leaves it for the next stop and Shift+Tab
+//! for the box, Enter or Space activates, Delete removes a filter, Esc closes a menu and then the
+//! panel. The scopes are a radio group: Left and Right select. Typing goes on into the box.
 //!
 //! "This PC" reuses the subfolder search result list with an empty root and the full path in `rel`,
 //! so open, open location, context menu and preview need no separate code.
@@ -43,6 +44,7 @@ actions!(
     explorer,
     [
         PanelEnter,
+        BoxNext,
         PanelUp,
         PanelDown,
         PanelLeft,
@@ -64,9 +66,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
     let filter = Some("FilterBar");
     let panel = Some(PANEL_CONTEXT);
     cx.bind_keys([
-        // Tab in the filter box moves into the search panel, and on past its last row to the
-        // window's next stop. Shift+Tab goes to the previous stop (`workspace.rs`).
-        KeyBinding::new("tab", PanelEnter, filter),
+        // Tab in the filter box goes on to the window's next stop, past the search panel, as
+        // File Explorer's search box does: the keyboard reaches the list without stopping in
+        // the panel (#795). Alt+Down, the key that opens a drop-down, moves into the panel (and
+        // so does Enter in the empty box, `on_filter_event`). Shift+Tab goes to the previous
+        // stop (`workspace.rs`).
+        KeyBinding::new("tab", BoxNext, filter),
+        KeyBinding::new("alt-down", PanelEnter, filter),
         KeyBinding::new("up", PanelUp, panel),
         KeyBinding::new("down", PanelDown, panel),
         KeyBinding::new("left", PanelLeft, panel),
@@ -106,17 +112,17 @@ pub(super) struct SearchPanel {
     /// Whether that row is lit: only once a key moved it or the menu was opened with the keys.
     /// Opened with the mouse, the row under the pointer is the only one lit.
     pub(super) menu_keys: bool,
-    /// Keyboard focus inside the panel (Tab from the box). Mouse use keeps focus in the box so
+    /// Keyboard focus inside the panel (Alt+Down from the box). Mouse use keeps focus in the box so
     /// typing goes on there.
     pub(super) focus: FocusHandle,
     /// Keyboard position in the panel.
     pub(super) cursor: PanelItem,
     /// Where the panel and its filter buttons were drawn (to place a filter's menu).
     pub(super) geometry: Rc<RefCell<PanelGeometry>>,
-    /// Esc closed the panel; it stays closed until the box is focused again or Tab.
+    /// Esc closed the panel; it stays closed until the box is focused again or Alt+Down.
     pub(super) dismissed: bool,
-    /// The scope strip collapses once typing starts so it doesn't cover the list. Tab or the
-    /// scope chip reopens it.
+    /// The scope strip collapses once typing starts so it doesn't cover the list. Alt+Down or
+    /// the scope chip reopens it.
     pub(super) strip_open: bool,
 }
 
@@ -142,7 +148,7 @@ impl SearchPanel {
         self.cursor = at;
     }
 
-    /// Esc: closed until the box is focused again or Tab.
+    /// Esc: closed until the box is focused again or Alt+Down.
     const fn dismiss(&mut self) {
         self.dismissed = true;
         self.strip_open = false;
@@ -313,7 +319,16 @@ impl PcQuery {
 }
 
 impl Explorer {
+    /// The scope the box shows: the one waiting for the first character, else the one in use.
     pub(crate) const fn scope(&self) -> Scope {
+        match self.search.waiting {
+            Some(scope) => scope,
+            None => self.active_scope(),
+        }
+    }
+
+    /// The scope searched right now: `Here` while a chosen scope waits for something to search.
+    pub(crate) const fn active_scope(&self) -> Scope {
         match (self.search.mode, self.search.global) {
             (false, _) => Scope::Here,
             (true, false) => Scope::Subfolders,
@@ -321,9 +336,24 @@ impl Explorer {
         }
     }
 
-    /// Change scope: keep the typed text and rerun for the new scope.
+    /// Change scope: keep the typed text and rerun for the new scope. With nothing typed yet,
+    /// subfolders and this PC wait for the first character and the list stays the folder's, as
+    /// File Explorer's search box does: the keyboard goes on from the box to the files (#795).
     pub(crate) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        if scope == self.scope() {
+        let waited = self.search.waiting.take();
+        if scope != Scope::Here && !self.search.mode && self.nothing_to_search() {
+            self.search.waiting = Some(scope);
+            if waited != Some(scope) {
+                self.refresh_placeholders(&rust_i18n::locale(), cx);
+                cx.notify();
+            }
+            return;
+        }
+        if waited.is_some() {
+            self.refresh_placeholders(&rust_i18n::locale(), cx);
+            cx.notify();
+        }
+        if scope == self.active_scope() {
             // "Subfolders" again while searching one folder ("Search in this folder"): back to
             // the whole folder shown.
             if scope == Scope::Subfolders && self.search.within.take().is_some() {
@@ -372,11 +402,13 @@ impl Explorer {
         self.search.within = (!here).then_some(dir);
         // Walk again from the new root.
         self.search.root = None;
-        if self.scope() == Scope::Subfolders {
+        if self.active_scope() == Scope::Subfolders {
             self.refresh_placeholders(&rust_i18n::locale(), cx);
             self.update_search(cx);
         } else {
             self.set_scope(Scope::Subfolders, cx);
+            // Already waiting for subfolders: the box names the new root all the same.
+            self.refresh_placeholders(&rust_i18n::locale(), cx);
         }
         self.panel.cursor = PanelItem::Scope(Scope::Subfolders);
         self.focus_filter_input(window, cx);
@@ -404,12 +436,6 @@ impl Explorer {
         ))
     }
 
-    /// Tests: search the folders below `dir`, so the chip names it.
-    #[cfg(test)]
-    pub(crate) fn search_in_for_test(&mut self, dir: PathBuf) {
-        self.search.within = Some(dir);
-    }
-
     /// Keep focus in the box after a scope change (without selecting all, so typing doesn't
     /// overwrite).
     pub(crate) fn keep_filter_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,9 +448,18 @@ impl Explorer {
 
     pub(super) fn bind_scope_actions<E: InteractiveElement>(el: E, cx: &mut Context<Self>) -> E {
         el.on_action(cx.listener(|this, _: &PanelEnter, window, cx| {
-            let at = PanelItem::Scope(this.scope());
-            this.focus_panel(at, window, cx);
+            this.enter_panel(window, cx);
         }))
+        .on_action(cx.listener(|_, _: &BoxNext, _, cx| {
+            cx.emit(ExplorerEvent::StepStop(true));
+        }))
+    }
+
+    /// Keyboard focus into the panel, on the selected scope (Alt+Down, or Enter in the empty
+    /// box).
+    pub(super) fn enter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = PanelItem::Scope(self.scope());
+        self.focus_panel(at, window, cx);
     }
 
     /// Keyboard stops of the panel, row by row, as drawn.
@@ -684,7 +719,7 @@ impl Explorer {
         self.pc_query.task = Some(cx.spawn(async move |this, cx| {
             let found = search.await;
             let _ = this.update(cx, |this, cx| {
-                if this.pc_query.serial != serial || this.scope() != Scope::Computer {
+                if this.pc_query.serial != serial || this.active_scope() != Scope::Computer {
                     return;
                 }
                 let results =
@@ -706,7 +741,7 @@ impl Explorer {
             return;
         };
         self.pc_query.watch = Some(cx.observe(&global, |this: &mut Self, global, cx| {
-            if this.scope() != Scope::Computer {
+            if this.active_scope() != Scope::Computer {
                 return;
             }
             let count = global.read(cx).total_count();
@@ -934,6 +969,9 @@ impl Explorer {
     ) {
         self.set_scope(scope, cx);
         self.write_query(text, None, true, window, cx);
+        // Typed text closes the scope strip, as typing in the folder's own box does; `write_query`
+        // opens it for the panel's own picks.
+        self.panel.strip_open = false;
     }
 
     /// The name of the folder this pane shows (a drive's full path).
@@ -971,15 +1009,18 @@ impl Explorer {
         .into_owned()
     }
 
+    /// `always`: the chip leading the search box in the path box (tabs in the title bar), shown
+    /// whatever the scope, with a ▾ saying it opens the search panel.
     pub(super) fn render_scope_chip(
         &self,
         focused: bool,
+        always: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let scope = self.scope();
         let here = scope == Scope::Here;
         // "This folder" shows while the box holds a query, so the box says where it filters.
-        if here && self.query.is_empty() {
+        if here && self.query.is_empty() && !always {
             return None;
         }
         Some(
@@ -1015,7 +1056,27 @@ impl Explorer {
                             theme::signal()
                         }),
                 )
-                .child(self.scope_chip_label())
+                .when(!always, |d| d.child(self.scope_chip_label()))
+                // In the path box a long folder name is cut short, so the query keeps its room.
+                .when(always, |d| {
+                    d.max_w(crate::theme::scaled_px(160.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.scope_chip_label()),
+                        )
+                        .child(
+                            svg()
+                                .path(Icon::ChevronRight.path())
+                                .size(theme::icon_sm())
+                                .flex_none()
+                                .with_transformation(gpui::Transformation::rotate(
+                                    gpui::radians(std::f32::consts::FRAC_PI_2),
+                                ))
+                                .text_color(theme::text_subtle()),
+                        )
+                })
                 // No tooltip while the strip it opens is showing: it would cover the strip.
                 .when(
                     !(focused && (self.query.is_empty() || self.panel.strip_open)),
@@ -1137,7 +1198,7 @@ impl Explorer {
             .child(if keyboard {
                 t!("scope.keys_hint").into_owned()
             } else {
-                t!("scope.tab_hint").into_owned()
+                t!("scope.open_hint").into_owned()
             });
         let panel = div()
             .id("search-panel")
@@ -1256,25 +1317,9 @@ impl Explorer {
         )
     }
 
-    /// Whether the panel has focus, the keyboard position, and the open menu with its cursor.
-    pub(crate) fn panel_state_for_test(
-        &self,
-        window: &Window,
-    ) -> (bool, PanelItem, Option<(Facet, usize)>) {
-        (
-            self.panel.focus.is_focused(window),
-            self.panel.cursor,
-            self.panel.menu.map(|f| (f, self.panel.menu_cursor)),
-        )
-    }
-
     /// Whether the open filter menu's keyboard row is lit.
     pub(crate) const fn filter_menu_keys_for_test(&self) -> bool {
         self.panel.menu_keys
-    }
-
-    pub(crate) const fn panel_dismissed_for_test(&self) -> bool {
-        self.panel.dismissed
     }
 }
 

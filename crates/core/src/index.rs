@@ -570,6 +570,33 @@ impl Index {
         &self.roots
     }
 
+    /// Items under each root (the root itself included), in the order of [`Self::roots`]; 0 for
+    /// a root the build couldn't list. One pass over the nodes, so not for the UI thread.
+    pub fn count_per_root(&self) -> Vec<usize> {
+        // A parent always comes before its children, so each node's top folder is its parent's.
+        let mut top: Vec<u32> = Vec::with_capacity(self.nodes.len());
+        let mut tops: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (id, node) in self.nodes.iter().enumerate() {
+            let id = u32::try_from(id).unwrap_or(u32::MAX);
+            let parent = node.parent();
+            let root = if parent == NO_PARENT {
+                id
+            } else {
+                top.get(parent as usize).copied().unwrap_or(id)
+            };
+            top.push(root);
+            *tops.entry(root).or_default() += 1;
+        }
+        let mut counts = vec![0; self.roots.len()];
+        for (id, count) in tops {
+            let path = self.path_of(id);
+            if let Some(i) = self.roots.iter().position(|r| crate::path::same(r, &path)) {
+                counts[i] += count;
+            }
+        }
+        counts
+    }
+
     /// When building this index started.
     pub fn built_at(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(self.built_at)
@@ -802,9 +829,16 @@ pub fn roots_label(roots: &[PathBuf]) -> String {
 /// duplicates), not cloud placeholder folders (listing recalls from the cloud), not
 /// hidden+system folders or the recycle bin.
 pub fn descends_into(entry: &Entry) -> bool {
+    lists_into(entry) && !entry.is_cloud_placeholder()
+}
+
+/// Whether a whole-volume listing (the index service reads the NTFS MFT) keeps what is inside
+/// this folder: the same folders as [`descends_into`] plus cloud placeholder folders (OneDrive,
+/// Dropbox). The listing only reads file system metadata, so nothing is fetched from the cloud,
+/// and the placeholders inside are found by name like any other item (#827).
+pub fn lists_into(entry: &Entry) -> bool {
     entry.kind == EntryKind::Dir
         && !is_skipped_dir(&entry.sort_key)
-        && !entry.is_cloud_placeholder()
         && (!entry.is_hidden() || !entry.is_system())
 }
 

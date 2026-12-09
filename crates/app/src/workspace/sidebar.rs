@@ -30,7 +30,6 @@ use crate::assets::Icon;
 use crate::explorer::drop_policy::Target as DropTarget;
 use crate::explorer::{Added, DropPlace, Explorer, TakesDrops as _};
 use crate::redraw::Stores;
-use crate::settings::SidebarSection;
 use crate::shell::{KnownFolder, PlaceKind};
 use crate::text_input::TextInput;
 use crate::theme;
@@ -54,7 +53,7 @@ mod tiles;
 mod tree;
 
 pub(super) use favorites::favorite_tiles;
-pub(super) use layout::{TABS_GIVE_WAY, scrolling};
+pub(super) use layout::{SectionRuns, TABS_GIVE_WAY, scrolling};
 pub(super) use menu::{MenuFor, SidebarMenu, file_menu};
 pub(super) use sections::{section_hidden, section_menu};
 pub(super) use tabs::tab_layout_button;
@@ -88,11 +87,41 @@ pub(super) enum SidebarAction {
     DuplicateTab(usize),
     CloseOtherTabs(usize),
     CloseAllTabs,
+    /// Closes the unpinned tabs after this one (to its right, or below it in the vertical list).
+    CloseTabsAfter(usize),
+    /// Closes the tabs showing a folder an earlier tab shows (#440).
+    CloseDuplicateTabs,
+    /// Names a pinned tab in place.
+    RenameTab(usize),
     TogglePinTab(usize),
     ReopenClosedTab,
     Unsplit(usize),
     /// Close a split tab's active side (Ctrl+W).
     CloseSide(usize),
+    /// A tab picked in the title row's "All tabs" list (tabs in the title bar).
+    SwitchToTab(usize),
+    /// A new tab, from the "All tabs" list when the title row had no room for "+".
+    NewTab,
+    /// The Workspaces panel, from the "All tabs" list when the title row had no room for its
+    /// button.
+    OpenWorkspaces,
+    /// "Save tabs as workspace…" in a tab's menu and the Tabs heading's: the Workspaces panel,
+    /// its name box offering a name made from the tabs.
+    SaveWorkspace,
+    /// A saved workspace listed in a tab's menu, opened in one step; `tabs`: how many it has,
+    /// shown beside its name.
+    OpenWorkspace {
+        name: String,
+        tabs: usize,
+    },
+    /// "More workspaces…" after the saved workspaces a tab's menu lists, when there are more:
+    /// the Workspaces panel.
+    MoreWorkspaces,
+    /// The command palette (Ctrl+Shift+P), from a tab's menu with the tabs in the title bar.
+    OpenCommandPalette,
+    /// The tabs go to the sidebar, from a tab's menu with the tabs in the title bar (the strip's
+    /// own row has a button for it).
+    TabsToSide,
     /// Windows "Map network drive" dialog.
     MapDrive,
     /// Windows "Disconnect network drive" dialog.
@@ -118,14 +147,14 @@ pub(super) enum SidebarAction {
     WindowClose,
     OpenSettings,
     OpenRecycleInNewTab,
+    /// "Empty Recycle Bin" from the Recycle Bin row's menu (#679): opens the page, which asks
+    /// first as its own button does.
+    EmptyRecycleBin,
+    /// "Restore all" from the same menu, asked first the same way.
+    RestoreAllRecycled,
     SetRecyclePinned(bool),
     /// The collapsed sidebar opens over the content on hover (#122).
     SetSidebarPeek(bool),
-    /// Hide a section of the sidebar (its heading's menu, #323).
-    HideSection(SidebarSection),
-    /// A section's row in the menu of the sidebar's empty space, checked while it is shown
-    /// (`true`): picked, it is hidden or shown again (#323).
-    ShowSection(SidebarSection, bool),
     /// "Expand to open folder" in the menu of the sidebar's empty space, checked while the tree
     /// follows the current folder (`true`): picked, it is turned off or on (#416).
     ToggleFollow(bool),
@@ -141,6 +170,8 @@ pub(super) enum SidebarAction {
     /// properties.
     OpenFile(PathBuf),
     RevealFile(PathBuf),
+    /// Takes a recent file off Windows' recent list and off Home at once (#696).
+    RemoveRecent(PathBuf),
     CopyPath(PathBuf),
     /// Properties of a folder (`true`: no need to ask the disk) or a file.
     Properties(PathBuf, bool),
@@ -151,6 +182,8 @@ pub(super) enum SidebarAction {
     FormatDrive(PathBuf),
     /// Windows' Disk Cleanup for a drive.
     DiskCleanup(PathBuf),
+    /// Arranging a region: a row of its menu (`workspace/arrange.rs`).
+    Layout(super::arrange::LayoutAction),
 }
 
 /// One row of a sidebar or Home menu.
@@ -197,6 +230,8 @@ pub(super) struct SidebarProps {
     pub(super) settings_open: bool,
     /// What's New is showing in the active tab: Back closes it.
     pub(super) whats_new_open: bool,
+    /// The welcome page is showing in the active tab: Back closes it, changing nothing.
+    pub(super) welcome_open: bool,
     /// The window's active pane, whose places the sidebar lists and whose icons it draws.
     pub(super) view: Option<Entity<Explorer>>,
     /// Back's and Forward's tooltips, naming the folders they go to (`Workspace::nav_tip`).
@@ -208,10 +243,14 @@ pub(super) struct SidebarProps {
 }
 
 impl SidebarProps {
-    /// A page (Home, Settings, the Recycle Bin, What's New) covers the active tab: the folder
-    /// under it isn't where the user is (#98).
+    /// A page (Home, Settings, the Recycle Bin, What's New, the welcome page) covers the active
+    /// tab: the folder under it isn't where the user is (#98).
     pub(super) const fn page_shown(&self) -> bool {
-        self.home_open || self.settings_open || self.recycle_open || self.whats_new_open
+        self.home_open
+            || self.settings_open
+            || self.recycle_open
+            || self.whats_new_open
+            || self.welcome_open
     }
 }
 
@@ -241,6 +280,43 @@ impl TabRow {
     /// Two panes side by side.
     pub(super) const fn is_split(&self) -> bool {
         self.titles.len() > 1
+    }
+
+    /// The tab's whole name, as the drag card and the "All tabs" list give it: each side of a
+    /// split tab, joined as `a | b`.
+    pub(super) fn full_title(&self) -> SharedString {
+        self.titles
+            .iter()
+            .map(SharedString::as_ref)
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .into()
+    }
+
+    /// What hovering the tab shows. A pinned tab is drawn narrow and may carry a name of its
+    /// own, so it starts with its full title, then the full paths where they say more; the
+    /// others show the paths alone.
+    pub(super) fn hover_text(&self) -> Option<String> {
+        if !self.pinned {
+            return self.tip.clone();
+        }
+        let title = self.full_title();
+        Some(match &self.tip {
+            Some(tip) if tip.as_str() != title.as_ref() => format!("{title}\n{tip}"),
+            _ => title.to_string(),
+        })
+    }
+
+    /// What a screen reader adds to the tab's name: that it is pinned, then the paths.
+    pub(super) fn description(&self) -> Option<String> {
+        if !self.pinned {
+            return self.tip.clone();
+        }
+        let pinned = rust_i18n::t!("sidebar.tab_pinned");
+        Some(match &self.tip {
+            Some(tip) => format!("{pinned}\n{tip}"),
+            None => pinned.into_owned(),
+        })
     }
 }
 
@@ -312,16 +388,26 @@ pub(crate) struct Sidebar {
     pub(super) tabs_scroll: gpui::ScrollHandle,
     /// The places list's scrollbar (#427): the tab list's, on the list above it.
     pub(super) places_bar: crate::scrollbar::ScrollbarDrag,
+    /// The sections arranged below the tabs (`layout.rs`): their list and its scrollbar.
+    pub(super) places_below_scroll: gpui::ScrollHandle,
+    pub(super) places_below_bar: crate::scrollbar::ScrollbarDrag,
+    /// Whether the favorites and This PC were drawn below the tabs last frame: the lists their
+    /// tiles and rows scroll in.
+    pub(super) placed_below: std::cell::Cell<(bool, bool)>,
     /// The vertical tab list's scrollbar (#323), and the tab last scrolled into view there (the
     /// active one, once each time it changes or the list changes height).
     pub(super) tabs_bar: crate::scrollbar::ScrollbarDrag,
     pub(super) tabs_revealed: std::cell::Cell<Option<(usize, gpui::Pixels)>>,
     pub(super) rail_places_scroll: gpui::ScrollHandle,
     pub(super) rail_tabs_scroll: gpui::ScrollHandle,
+    /// The column of icons' buttons for the sections arranged below the tabs.
+    pub(super) rail_below_scroll: gpui::ScrollHandle,
     /// The mapped drive or network place being renamed in place.
     pub(super) place_rename: Option<super::place_rename::PlaceRename>,
     /// The favorite being renamed in place (#259).
     pub(super) favorite_rename: Option<FavoriteRename>,
+    /// The pinned tab being renamed in place.
+    pub(super) tab_rename: Option<super::tab_rename::TabRename>,
     /// Folders the tree expanded by itself to show the current folder (#241). They collapse again
     /// once the current folder moves elsewhere; folders the user expands are never in here.
     pub(super) tree_auto: std::collections::HashSet<PathBuf>,
@@ -337,6 +423,9 @@ pub(crate) struct Sidebar {
     /// last frame: that favorite is the selected one, not the folder's row under This PC, and
     /// following has nothing to open for it (#424).
     pub(super) fav_here: std::cell::Cell<bool>,
+    /// The window's scale factor as of the last frame: what a favorite's icon is asked for at
+    /// (#761). The active view's own is only set while it draws a list, which a page hides.
+    pub(super) window_scale: std::cell::Cell<f32>,
     /// Tests: how many follows were scheduled after a frame.
     #[cfg(test)]
     pub(super) follows_scheduled: std::cell::Cell<usize>,
@@ -368,6 +457,12 @@ pub(crate) struct Sidebar {
     pub(super) places_glide: crate::motion::Glide<PathBuf>,
     /// The highlight of the active tab, in the sidebar's list or on the strip, the same way.
     pub(super) tabs_glide: crate::motion::Glide<u64>,
+    /// While the layout editor is open, the rows of the places' lists slide to their new places
+    /// as its sections change order (`edit_layout.rs`), each known by its section and its place
+    /// in it.
+    pub(super) sections_flip: std::rc::Rc<crate::motion::Flip<(crate::layout::Item, usize)>>,
+    /// Whether [`Self::sections_flip`] notes where the rows are (the editor is open).
+    pub(super) sections_flip_on: std::cell::Cell<bool>,
 }
 
 impl Sidebar {
@@ -392,18 +487,24 @@ impl Sidebar {
             places_scroll: ScrollHandle::new(),
             tabs_scroll: ScrollHandle::new(),
             places_bar: crate::scrollbar::ScrollbarDrag::default(),
+            places_below_scroll: ScrollHandle::new(),
+            places_below_bar: crate::scrollbar::ScrollbarDrag::default(),
+            placed_below: std::cell::Cell::new((false, false)),
             tabs_bar: crate::scrollbar::ScrollbarDrag::default(),
             tabs_revealed: std::cell::Cell::new(None),
             rail_places_scroll: ScrollHandle::new(),
             rail_tabs_scroll: ScrollHandle::new(),
+            rail_below_scroll: ScrollHandle::new(),
             place_rename: None,
             favorite_rename: None,
+            tab_rename: None,
             tree_auto: HashSet::new(),
             followed: None,
             follow_pending: std::cell::Cell::new(false),
             follow_cancel: None,
             reveal: std::cell::Cell::new(false),
             fav_here: std::cell::Cell::new(false),
+            window_scale: std::cell::Cell::new(1.),
             #[cfg(test)]
             follows_scheduled: std::cell::Cell::new(0),
             here_row: std::cell::Cell::new(None),
@@ -417,6 +518,8 @@ impl Sidebar {
             keys: super::sidebar_keys::SidebarKeys::default(),
             places_glide: crate::motion::Glide::default(),
             tabs_glide: crate::motion::Glide::default(),
+            sections_flip: std::rc::Rc::default(),
+            sections_flip_on: std::cell::Cell::new(false),
         }
     }
 
@@ -428,9 +531,40 @@ impl Sidebar {
             .map(|r| r.input.clone())
     }
 
-    /// Scrolls the places so the cursor's row (drawn at `row` last frame) is in view.
-    pub(super) fn reveal_row(&self, row: Bounds<Pixels>) {
-        let scroll = &self.places_scroll;
+    /// The box of the rename in progress, if it is for the tab `id`.
+    pub(crate) fn tab_rename_input(&self, id: u64) -> Option<Entity<TextInput>> {
+        self.tab_rename
+            .as_ref()
+            .filter(|r| r.id == id)
+            .map(|r| r.input.clone())
+    }
+
+    /// The list the favorites' tiles scroll in: the places above the tabs, or the ones below.
+    pub(super) fn tiles_scroll(&self) -> &ScrollHandle {
+        if self.placed_below.get().0 {
+            &self.places_below_scroll
+        } else {
+            &self.places_scroll
+        }
+    }
+
+    /// The list This PC's rows scroll in.
+    pub(super) fn this_pc_scroll(&self) -> &ScrollHandle {
+        if self.placed_below.get().1 {
+            &self.places_below_scroll
+        } else {
+            &self.places_scroll
+        }
+    }
+
+    /// Scrolls the places so the cursor's row (drawn at `row` last frame, in the places below the
+    /// tabs when `below`) is in view.
+    pub(super) fn reveal_row(&self, row: Bounds<Pixels>, below: bool) {
+        let scroll = if below {
+            &self.places_below_scroll
+        } else {
+            &self.places_scroll
+        };
         let view = scroll.bounds();
         let offset = scroll.offset();
         let shift = if row.top() < view.top() {
@@ -751,6 +885,11 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// The name a pinned tab was given (`tab_rename.rs`), if it has one.
+    pub(super) fn own_name(tab: &Tab) -> Option<&str> {
+        tab.name.as_deref().filter(|_| tab.pinned)
+    }
+
     /// What the sidebar draws from the window's state this frame: the pages over the active tab,
     /// the active pane, the tabs. The sidebar redraws only when it changed.
     pub(super) fn sidebar_props(&self, cx: &mut App) -> SidebarProps {
@@ -758,7 +897,7 @@ impl Workspace {
         for (ix, tab) in self.tabs.iter().enumerate() {
             // Tabs showing Home, Settings or the Recycle Bin use that page's name and icon.
             let pages = self.pane_pages(tab);
-            let titles: Vec<SharedString> = tab
+            let mut titles: Vec<SharedString> = tab
                 .panes
                 .iter()
                 .zip(&pages)
@@ -769,6 +908,13 @@ impl Workspace {
                     )
                 })
                 .collect();
+            // A pinned tab's own name takes the place of its folder's.
+            if let Some(name) = Self::own_name(tab)
+                && let [only] = titles.as_mut_slice()
+                && pages.first().is_some_and(Option::is_none)
+            {
+                *only = name.to_owned().into();
+            }
             rows.push(TabRow {
                 id: tab.id,
                 page: pages
@@ -796,6 +942,7 @@ impl Workspace {
             recycle_open: self.recycle_open(),
             settings_open: self.settings_open(),
             whats_new_open: self.whats_new_open(),
+            welcome_open: self.welcome_open(),
             view: Some(self.active_view().clone()),
             nav_tips: (self.nav_tip(true, cx), self.nav_tip(false, cx)),
             workspace_name: self.shown_workspace_name(cx),
@@ -843,7 +990,12 @@ impl Sidebar {
             .flex()
             .flex_col()
             .children(self.render_brand_row(cx))
-            .children(self.render_home_button(cx))
+            // Above the places while it is the first section (R-10); among them otherwise.
+            .children(
+                Self::home_sticky(cx)
+                    .then(|| self.render_home_button(false, cx))
+                    .flatten(),
+            )
             .child(self.render_places_and_tabs(cx))
             .child(self.render_sidebar_footer(cx));
         self.expand_cue.slide(
@@ -859,6 +1011,19 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::redraw::drawing(cx.entity_id());
+        self.window_scale.set(window.scale_factor());
+        // The layout editor open: the places' rows note where they are, to slide when the
+        // sections change order.
+        let editing = crate::layout::marks::on();
+        if editing != self.sections_flip_on.get() {
+            if editing {
+                self.sections_flip.start();
+            } else {
+                self.sections_flip.stop();
+            }
+            self.sections_flip_on.set(editing);
+        }
+        self.sections_flip.frame();
         let collapsed = theme::sidebar_collapsed();
         // The column takes its new width at once (see `Workspace::slide_sidebar`): only the full
         // sidebar slides, so the panes are laid out once, at their new size.
@@ -886,16 +1051,6 @@ impl Workspace {
     /// The sidebar, which tests read and drive as a view of its own.
     pub(crate) const fn sidebar(&self) -> &Entity<Sidebar> {
         &self.sidebar
-    }
-
-    /// A quick access tile or tree row was clicked.
-    pub(crate) fn sidebar_open_for_test(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_active(path, window, cx);
     }
 }
 
@@ -953,5 +1108,44 @@ pub(crate) fn leave_drive_everywhere(drive: &Path, cx: &mut App) {
         if let Some(workspace) = window.downcast::<Workspace>() {
             let _ = workspace.update(cx, |ws, _, cx| ws.leave_drive(drive, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_row_tests {
+    use super::*;
+
+    fn row(titles: &[&str], pinned: bool, tip: Option<&str>) -> TabRow {
+        TabRow {
+            id: 1,
+            titles: titles
+                .iter()
+                .map(|t| SharedString::from((*t).to_owned()))
+                .collect(),
+            page: None,
+            pinned,
+            active_pane: 0,
+            tip: tip.map(str::to_owned),
+            flash: None,
+            drop_folder: None,
+            view: gpui::WeakEntity::new_invalid(),
+        }
+    }
+
+    /// #873: a pinned tab's hover starts with its full title (both sides of a split tab); the
+    /// other tabs keep showing the paths alone.
+    #[test]
+    fn a_pinned_tab_hover_starts_with_its_full_title() {
+        let pinned = row(&["Work", "Docs"], true, Some("C:\\a\nC:\\b"));
+        assert_eq!(
+            pinned.hover_text().as_deref(),
+            Some("Work | Docs\nC:\\a\nC:\\b")
+        );
+        let plain = row(&["Work"], false, Some("C:\\a"));
+        assert_eq!(plain.hover_text().as_deref(), Some("C:\\a"));
+        let page = row(&["Home"], true, Some("Home"));
+        assert_eq!(page.hover_text().as_deref(), Some("Home"));
+        let no_tip = row(&["Work"], true, None);
+        assert_eq!(no_tip.hover_text().as_deref(), Some("Work"));
     }
 }

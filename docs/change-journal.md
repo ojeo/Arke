@@ -23,7 +23,7 @@ about 10 to 40 seconds for a few million files. The previous index keeps answeri
 meanwhile. This is expected and not an error; the log says why it happened
 (`global search: rebuilding C:\: ...`).
 
-Leaving Arke running in the tray (Settings › Startup › Keep running after closing windows) means it
+Leaving Arke running in the tray (Settings › General › Keep running after closing windows) means it
 keeps reading as changes happen, so this rarely comes up.
 
 ## Why Arke no longer offers to make the journal larger

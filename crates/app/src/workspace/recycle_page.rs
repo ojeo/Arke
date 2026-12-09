@@ -1,9 +1,7 @@
 //! Recycle Bin page. Opened from its row in the sidebar's pinned list; replaces the panes, like Settings.
 //! The page itself is in `recycle_bin.rs`; this handles open/close, the top bar, and yielding on navigation.
 
-use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, svg,
-};
+use gpui::{AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*};
 use rust_i18n::t;
 use std::sync::Arc;
 
@@ -59,6 +57,20 @@ impl Workspace {
         }
     }
 
+    /// "Empty Recycle Bin" or "Restore all" from the sidebar row's menu (#679): opens the page (or
+    /// goes to it), which asks as its own buttons do, once the whole bin is listed.
+    pub(super) fn ask_recycle_whole(
+        &mut self,
+        job: crate::recycle_bin::Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_recycle(false, window, cx);
+        if let Some(page) = &self.pages.recycle {
+            page.view.update(cx, |bin, cx| bin.ask_whole(job, cx));
+        }
+    }
+
     /// Shows the Recycle Bin page over the active tab (`new_tab`: the tab was opened for it).
     /// The history is the caller's: this only draws the page.
     pub(super) fn show_recycle(
@@ -69,6 +81,9 @@ impl Workspace {
     ) {
         let shell = Arc::clone(&self.services.shell);
         let view = cx.new(|cx| RecycleBin::new(shell, window, cx));
+        // The tab's list, which hears the drops of what is dragged out of the page (#739).
+        let runner = self.active_view().downgrade();
+        view.update(cx, |page, _| page.set_runner(runner));
         let events = cx.subscribe_in(&view, window, Self::on_recycle_event);
         self.pages.recycle = Some(RecyclePage {
             view,
@@ -166,46 +181,48 @@ impl Workspace {
         let pinned = SettingsStore::global(cx).read(cx).settings.recycle_pinned;
         // The search box, where a folder's is (#559).
         let search = page.view.read(cx).search_box();
-        let top_bar = div()
-            .h(theme::h_bar())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(theme::s_2())
-            .pr(theme::s_8())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .px(theme::s_8())
-                    .child(
-                        svg()
-                            .path(Icon::Trash.path())
-                            .size(theme::icon())
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .font_weight(theme::FW_STRONG)
-                            .child(t!("recycle.title").into_owned()),
-                    ),
+        // Unpinned from the sidebar: offer to pin it back.
+        let pin = || {
+            crate::explorer::ghost_button(
+                "recycle-pin",
+                Icon::Pin,
+                true,
+                t!("sidebar.add_favorite"),
+                |_: &ClickEvent, _: &mut Window, cx: &mut App| Self::set_recycle_pinned(true, cx),
             )
-            .child(super::drag_area("recycle-drag", cx).flex_1().h_full())
-            .children(search.map(crate::page_filter::title_slot))
-            .child(super::drag_area("recycle-drag-end", cx).flex_1().h_full())
-            // Unpinned from the sidebar: offer to pin it back.
-            .when(!pinned, |d| {
-                d.child(crate::explorer::ghost_button(
-                    "recycle-pin",
-                    Icon::Pin,
-                    true,
-                    t!("sidebar.add_favorite"),
-                    |_: &ClickEvent, _: &mut Window, cx: &mut App| Self::set_recycle_pinned(true, cx),
-                ))
-            })
-            .child(crate::explorer::caption_buttons(window));
+        };
+        // Tabs in the title bar: no title row of the page's own (the window's has the tabs); the
+        // search box is the paper's first row, where a folder tab's path box is.
+        let in_title = Self::tabs_in_title(cx);
+        let search_row = search.clone().filter(|_| in_title).map(|s| {
+            crate::explorer::page_search_row(
+                s.into_any_element(),
+                (!pinned).then(|| pin().into_any_element()),
+                cx,
+            )
+        });
+        let top_bar = (!in_title).then(|| {
+            let middle = Self::page_title_middle(
+                t!("recycle.title").into_owned(),
+                Icon::Trash,
+                search.map(IntoElement::into_any_element),
+                ["recycle-drag", "recycle-drag-end"],
+                &cx.entity().downgrade(),
+                window,
+                cx,
+            );
+            div()
+                .h(theme::h_bar())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(theme::s_2())
+                .pr(theme::s_8())
+                .children(Self::page_lead(cx))
+                .children(middle)
+                .when(!pinned, |d| d.child(pin()))
+                .children(Self::page_caption(window, cx))
+        });
         Some(
             div()
                 .id("recycle-page")
@@ -214,7 +231,7 @@ impl Workspace {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(top_bar)
+                .children(top_bar)
                 .children(self.tab_strip_under_bar(window, cx))
                 .child(
                     // Same paper surface as the file list.
@@ -230,7 +247,8 @@ impl Workspace {
                         .bg(theme::paper())
                         .shadow(theme::elev_2())
                         .overflow_hidden()
-                        .child(page.view.clone()),
+                        .children(search_row)
+                        .child(div().flex().flex_1().min_h_0().child(page.view.clone())),
                 )
                 .into_any_element(),
         )

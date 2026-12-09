@@ -174,7 +174,7 @@ impl Sidebar {
             ))
             .on_click(self.on_window(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.close_tab(ix, window, cx);
+                this.close_tab_with_mouse(ix, window, cx);
             }))
     }
 
@@ -284,7 +284,7 @@ impl Sidebar {
                 self.on_window(move |this, _: &MouseDownEvent, window, cx| {
                     // Pinned tabs don't close by accident; unpin first.
                     if !this.tabs.get(ix).is_some_and(|t| t.pinned) {
-                        this.close_tab(ix, window, cx);
+                        this.close_tab_with_mouse(ix, window, cx);
                     }
                 }),
             )
@@ -296,20 +296,20 @@ impl Sidebar {
                 }),
             );
         // Title on the drag preview; both sides for dual pane.
-        let drag_title: SharedString = titles
-            .iter()
-            .map(SharedString::as_ref)
-            .collect::<Vec<_>>()
-            .join(" | ")
-            .into();
+        let drag_title = tab.full_title();
         let workspace = self.workspace.clone();
         let row = row
             .a11y(gpui::Role::Tab, drag_title.clone())
             .aria_selected(active)
             // A tab's title is only the folder's name (cut off in a narrow tab): the full path is
-            // on hover, in the sidebar and on the strip alike.
-            .when_some(tab.tip.clone(), |d, tip| {
-                d.aria_description(tip.clone()).tooltip(crate::workspace::tooltip(tip))
+            // on hover, in the sidebar and on the strip alike. A pinned tab, drawn narrow, shows
+            // its full title there too (#873) and tells a screen reader that it is pinned.
+            .when_some(
+                tab.description(),
+                gpui::StatefulInteractiveElement::aria_description,
+            )
+            .when_some(tab.hover_text(), |d, tip| {
+                d.tooltip(crate::workspace::tooltip(tip))
             });
         let row = row.on_drag(
             DraggedTab {
@@ -342,14 +342,18 @@ impl Sidebar {
                     .into_any_element(),
                 None => kind_icon(FileKind::Folder, theme::icon()),
             };
-            row.gap(theme::s_8()).child(icon).child(
-                div()
+            // A pinned tab being renamed: the title is the box it is typed in.
+            let title = match self.tab_rename_input(tab.id) {
+                Some(input) => crate::place_names::rename_box(input),
+                None => div()
                     .debug_selector(move || format!("tab-title-{ix}"))
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(title),
-            )
+                    .child(title)
+                    .into_any_element(),
+            };
+            row.gap(theme::s_8()).child(icon).child(title)
         };
         let row = if tab.pinned {
             // Pinned: a pin instead of the close button, always shown; clicking it unpins.

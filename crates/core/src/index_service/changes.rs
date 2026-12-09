@@ -9,8 +9,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use super::{
-    MOVED_IN_MAX, NEEDLESS_REMOVALS_EVERY, OVERLAY_MAX, RESCAN_MIN_GAP, Rebuild, SETTLE, Shared,
-    spawn,
+    MOVED_IN_MAX, NEEDLESS_REMOVALS_EVERY, OVERLAY_MAX, RELIST_COST_FACTOR, RELIST_KEPT,
+    RELIST_WAIT_MAX, RESCAN_MIN_GAP, Rebuild, SETTLE, Shared, spawn,
 };
 use crate::fs::WatchEvent;
 use crate::index::{Seen, descends_into, is_indexable};
@@ -209,6 +209,9 @@ impl Shared {
             // reported (their records name a parent that's gone), so these are compared with the
             // index once the batch is in.
             let mut dirs: Vec<PathBuf> = Vec::new();
+            // For the index status: changes per folder, once per batch under one lock. Only
+            // what got here counts, so folders the index skips (exclusions) never do.
+            self.count_changes(&paths);
             // What the folders walked just now hold (lowercase names), so they aren't listed again.
             let mut listed: HashMap<PathBuf, HashSet<String>> = HashMap::new();
             for (path, moved_in) in paths {
@@ -359,11 +362,82 @@ impl Shared {
         true
     }
 
+    /// Whether `dir` may be listed again now. If not, it is handed back in as a change when it is
+    /// due (however many changes come meanwhile), so what left it is still found, only later. One
+    /// timer thread hands back all the folders waiting.
+    fn relist_due(self: &Arc<Self>, dir: &Path, now: Instant) -> bool {
+        let Some(at) = self
+            .relist_after
+            .lock()
+            .get(dir)
+            .copied()
+            .filter(|&at| at > now)
+        else {
+            return true;
+        };
+        self.relist_waiting
+            .lock()
+            .entry(dir.to_path_buf())
+            .or_insert(at);
+        if !self.relist_timer.swap(true, Ordering::AcqRel) {
+            let weak = Arc::downgrade(self);
+            spawn("index-relist", &self.opts.thread_init, move || {
+                Self::hand_back_relists(&weak);
+            });
+        }
+        false
+    }
+
+    /// The timer of [`Shared::relist_due`]: sleeps until the next folder is due, hands back those
+    /// that are, and ends when none is left.
+    fn hand_back_relists(weak: &Weak<Self>) {
+        loop {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let now = Instant::now();
+            let (due, next) = {
+                let mut waiting = shared.relist_waiting.lock();
+                let due: Vec<PathBuf> = waiting
+                    .iter()
+                    .filter(|&(_, &at)| at <= now)
+                    .map(|(dir, _)| dir.clone())
+                    .collect();
+                for dir in &due {
+                    waiting.remove(dir);
+                }
+                let next = waiting.values().min().copied();
+                if next.is_none() {
+                    // Let go under the lock: a folder added after this starts a new timer.
+                    shared.relist_timer.store(false, Ordering::Release);
+                }
+                drop(waiting);
+                (due, next)
+            };
+            if !due.is_empty() {
+                shared.enqueue(due.into_iter().map(|dir| (dir, false)));
+            }
+            let Some(next) = next else {
+                return;
+            };
+            if shared.stopped.load(Ordering::Relaxed) {
+                shared.relist_timer.store(false, Ordering::Release);
+                return;
+            }
+            drop(shared);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    }
+
     /// For folders that changed: whatever the index or the overlay still has inside one of them
     /// that's no longer there is recorded as removed. A folder deleted and made again (or replaced
     /// by one moved in) is reported only as the folder itself, so this is where its old contents
     /// go. Folders that can't be listed are left as they are.
-    fn forget_what_is_gone(&self, dirs: &[PathBuf], listed: &HashMap<PathBuf, HashSet<String>>) {
+    fn forget_what_is_gone(
+        self: &Arc<Self>,
+        dirs: &[PathBuf],
+        listed: &HashMap<PathBuf, HashSet<String>>,
+    ) {
         if dirs.is_empty() {
             return;
         }
@@ -378,6 +452,16 @@ impl Shared {
             .filter(|d| seen.insert(*d))
             .map(Path::to_path_buf)
             .collect();
+        // A folder listed a moment ago waits its turn (#884), unless its contents were just
+        // walked anyway: listing it on every change inside costs far more than the change.
+        let now = Instant::now();
+        let dirs: Vec<PathBuf> = dirs
+            .into_iter()
+            .filter(|dir| listed.contains_key(dir) || self.relist_due(dir, now))
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
         let indexed = index.children_of(&dirs, &self.stopped);
         let mut known: HashMap<&Path, Vec<String>> = HashMap::new();
         for (dir, children) in &indexed {
@@ -398,12 +482,23 @@ impl Shared {
             let here: HashSet<String> = if let Some(here) = listed.get(dir) {
                 here.clone()
             } else {
+                let start = Instant::now();
                 let Ok(iter) = self.fs.read_dir(dir) else {
                     continue;
                 };
-                iter.filter_map(Result::ok)
+                let here = iter
+                    .filter_map(Result::ok)
                     .map(|e| e.name.to_lowercase())
-                    .collect()
+                    .collect();
+                let wait = start.elapsed().saturating_mul(RELIST_COST_FACTOR);
+                let now = Instant::now();
+                let mut after = self.relist_after.lock();
+                // Only folders still waiting matter: the rest go once there are many.
+                if after.len() >= RELIST_KEPT {
+                    after.retain(|_, at| *at > now);
+                }
+                after.insert(dir.to_path_buf(), now + wait.min(RELIST_WAIT_MAX));
+                here
             };
             let mut overlay = self.overlay.lock();
             for name in names {

@@ -42,7 +42,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
 
-use arke_core::takeover::{Route, Target};
+use arke_core::takeover::{Repeat, Route, Target};
 
 use crate::instance::{self, OpenRequest, Page, Request, SendOutcome};
 
@@ -252,20 +252,45 @@ pub(crate) fn forward_until_idle() {
     }
 }
 
+/// Hands `target` to File Explorer, unless it keeps coming back to Arke through the folder verb
+/// (`open_request::hand_back`, #913): then it is left alone, and that is logged once.
+fn hand_to_explorer(target: &str) {
+    match crate::open_request::hand_back(target) {
+        Repeat::Go => {
+            crate::platform::windows::open_in_explorer(target);
+        }
+        Repeat::Stop { first } => {
+            if first {
+                log::warn!("folder COM: {}", crate::open_request::stopped_text(target));
+            }
+        }
+    }
+}
+
 /// Routes one folder from `Execute` like a folder argument (`lib.rs`) and hands it to the
 /// resident Arke.
 fn open(name: &str) {
     let (path, page) = match arke_core::takeover::route_argument(name) {
         Route::Explorer(target) => {
-            crate::platform::windows::open_in_explorer(&target);
+            hand_to_explorer(&target);
             return;
         }
         Route::Arke(Target::Home) if !crate::settings::home_opens_arke() => {
-            crate::platform::windows::open_in_explorer(name);
+            hand_to_explorer(name);
             return;
         }
         Route::Arke(Target::Home) => (None, None),
         Route::Arke(Target::RecycleBin) => (None, Some(Page::RecycleBin)),
+        // A drive Arke handed to File Explorer (a blank disc it burns, #470) stays there.
+        Route::Arke(Target::Folder(path))
+            if crate::platform::windows::takeover::handed_to_explorer(&path) =>
+        {
+            log::info!("folder COM: {name} is on a drive handed to Explorer, opening it there");
+            // Not counted: File Explorer opens folders on it many times while it burns, and a
+            // drive folder opened through `explorer.exe` doesn't come back.
+            crate::platform::windows::open_in_explorer(name);
+            return;
+        }
         Route::Arke(Target::Folder(path)) => (Some(path), None),
     };
     // "Show in folder" looks the folder's window up next: the stand-in collects what it selects.
@@ -273,7 +298,7 @@ fn open(name: &str) {
         let _ = crate::platform::windows::openinfolder::start(folder, |folder, items| {
             let count = items.len();
             let outcome =
-                instance::send(&Request::Select { folder, items }, instance::CLIENT_TIMEOUT);
+                instance::send(&Request::Select { folder, items }, instance::OPEN_TIMEOUT);
             log::info!("shell window: {count} selected items forwarded: {outcome:?}");
         });
     }
@@ -288,7 +313,7 @@ fn open(name: &str) {
     let deadline = Instant::now() + PIPE_WAIT;
     loop {
         touch();
-        match instance::send(&request, instance::CLIENT_TIMEOUT) {
+        match instance::send(&request, instance::OPEN_TIMEOUT) {
             SendOutcome::NoServer if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(100));
             }

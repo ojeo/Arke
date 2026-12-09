@@ -33,15 +33,117 @@ use crate::error::PlatformError;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
-/// Deletes the trees at `paths`. Failures are reported as an error listing the items and why
-/// (with the programs holding in-use files); everything else is still deleted.
-pub(crate) fn purge(paths: &[PathBuf], progress: &OpProgress) -> Result<OpOutcome, PlatformError> {
-    let mut failed: Vec<(PathBuf, io::Error)> = Vec::new();
-    for path in paths {
-        if remove_tree(&arke_core::path::verbatim(path), progress, &mut failed) {
-            return Ok(OpOutcome::Cancelled);
+/// How long to wait for a file that was just let go: right after an item is recycled, the shell,
+/// the indexer or an antivirus scan may still hold its `$R` data for a moment, so deleting it
+/// fails with "access denied" or "in use" and works again shortly after (#899).
+///
+/// Shared by a whole operation (also across its worker threads): every item may be tried again a
+/// few times, but the waits of the whole operation add up to at most `budget`, so emptying a bin
+/// full of really locked items can't hang; the rest is reported as failed at once.
+struct Patience {
+    /// Tries again after the first failure, per removal.
+    retries: u32,
+    /// Wait before each new try.
+    pause: std::time::Duration,
+    /// Total wait over the whole operation, in the unit of `pause` (milliseconds).
+    budget_ms: u64,
+    /// Waited so far (milliseconds), by every thread.
+    spent_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Patience {
+    /// Never tries again.
+    fn none() -> Self {
+        Self::new(0, std::time::Duration::ZERO, std::time::Duration::ZERO)
+    }
+
+    /// Emptying the Recycle Bin: 3 more tries 100 ms apart, 1 s of waiting in all.
+    fn bin() -> Self {
+        Self::new(
+            3,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(1),
+        )
+    }
+
+    fn new(retries: u32, pause: std::time::Duration, budget: std::time::Duration) -> Self {
+        Self {
+            retries,
+            pause,
+            budget_ms: millis(budget),
+            spent_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
+
+    /// Whether `e` is worth another try: access denied, a sharing or a lock violation.
+    fn transient(e: &io::Error) -> bool {
+        e.raw_os_error()
+            .is_some_and(|code| arke_core::failure::is_transient_win32(code.cast_unsigned()))
+    }
+
+    /// Takes one pause out of the budget; false when it is used up.
+    fn take_pause(&self) -> bool {
+        let ms = millis(self.pause);
+        self.spent_ms.fetch_add(ms, Ordering::Relaxed) < self.budget_ms
+    }
+
+    /// Runs `op`, again after a pause while it fails with a transient error, up to `retries`
+    /// times and while the budget lasts. The last result is returned.
+    fn run(&self, op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        self.run_with(std::thread::sleep, op)
+    }
+
+    /// [`run`](Self::run) with the way of waiting given (tests don't wait).
+    fn run_with(
+        &self,
+        wait: impl Fn(std::time::Duration),
+        mut op: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut tried = 0;
+        loop {
+            match op() {
+                Err(e) if Self::transient(&e) && tried < self.retries && self.take_pause() => {
+                    tried += 1;
+                    wait(self.pause);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Deletes the trees at `paths`. Failures are reported as an error listing the items and why
+/// (with the programs holding in-use files); everything else is still deleted. Explorer windows
+/// and the desktop are told which of `paths` are gone, also after a cancel
+/// ([`shell_notify`](crate::windows::shell_notify)).
+pub(crate) fn purge(paths: &[PathBuf], progress: &OpProgress) -> Result<OpOutcome, PlatformError> {
+    use crate::windows::shell_notify::{Change, Pending};
+    let mut failed: Vec<(PathBuf, io::Error)> = Vec::new();
+    // Told once the walk is over, or cancelled.
+    let mut gone = Pending::default();
+    let patience = Patience::none();
+    for path in paths {
+        let failed_before = failed.len();
+        match remove_tree(
+            &arke_core::path::verbatim(path),
+            progress,
+            &patience,
+            &mut failed,
+        ) {
+            Walked::Cancelled => return Ok(OpOutcome::Cancelled),
+            // Something inside it stayed, so it is still there.
+            Walked::Done { .. } if failed.len() > failed_before => {}
+            Walked::Done { is_dir } => gone.push(Change::Removed {
+                path: path.clone(),
+                is_dir,
+            }),
+        }
+    }
+    drop(gone);
     if failed.is_empty() {
         return Ok(OpOutcome::Done);
     }
@@ -90,11 +192,13 @@ pub(crate) fn purge_bin(
     let mut failed: Vec<(usize, ItemFailure)> = Vec::new();
     let mut cancelled = false;
     let mut partial = None;
+    // Waits for files the shell or a scanner still holds, over the whole bin at most (#899).
+    let patience = Patience::bin();
     for (ix, item) in items.iter().enumerate() {
         let data = arke_core::path::verbatim(&item.data);
         let done_before = progress.done.load(Ordering::Relaxed);
         let mut here: Vec<(PathBuf, io::Error)> = Vec::new();
-        cancelled = remove_tree(&data, progress, &mut here);
+        cancelled = remove_tree(&data, progress, &patience, &mut here) == Walked::Cancelled;
         let mut here: Vec<ItemFailure> = here
             .into_iter()
             .map(|(path, e)| ItemFailure::io(arke_core::path::unverbatim(&path), &e))
@@ -112,7 +216,7 @@ pub(crate) fn purge_bin(
                     String::new(),
                 ));
             } else if let Some(info) = info_record(&data)
-                && let Err(e) = remove_info(&info)
+                && let Err(e) = patience.run(|| remove_info(&info))
             {
                 here.push(ItemFailure::io(arke_core::path::unverbatim(&info), &e));
             }
@@ -128,6 +232,8 @@ pub(crate) fn purge_bin(
     crate::windows::fileops::explain(&mut failed);
     for (failure, ix) in failed.iter_mut().zip(owners) {
         failure.path = shown_path(&failure.path, &items[ix]);
+        // Still denied after waiting: something holds it for the moment, not a missing permission.
+        failure.reason = arke_core::failure::in_recycle_bin(failure.reason);
     }
     match (cancelled, partial) {
         (true, None) if failed.is_empty() => Ok(OpOutcome::Cancelled),
@@ -314,12 +420,14 @@ fn account(result: io::Result<()>, progress: &OpProgress) -> Option<io::Error> {
 }
 
 /// Removes a file or a link (never what a link points to).
-fn remove_child(child: &Child) -> io::Result<()> {
-    if child.kind == Kind::DirLink {
-        fs::remove_dir(&child.path)
-    } else {
-        remove_writable(&child.path, child.readonly, |p| fs::remove_file(p))
-    }
+fn remove_child(child: &Child, patience: &Patience) -> io::Result<()> {
+    patience.run(|| {
+        if child.kind == Kind::DirLink {
+            fs::remove_dir(&child.path)
+        } else {
+            remove_writable(&child.path, child.readonly, |p| fs::remove_file(p))
+        }
+    })
 }
 
 /// Deletes the files and links of one folder, in parallel when there are many. Cancel is checked
@@ -328,6 +436,7 @@ fn remove_child(child: &Child) -> io::Result<()> {
 fn remove_batch(
     children: &[Child],
     progress: &OpProgress,
+    patience: &Patience,
     failed: &mut Vec<(PathBuf, io::Error)>,
 ) -> bool {
     if children.len() < PARALLEL_MIN {
@@ -335,7 +444,7 @@ fn remove_batch(
             if progress.cancel.load(Ordering::Relaxed) {
                 return true;
             }
-            if let Some(e) = account(remove_child(child), progress) {
+            if let Some(e) = account(remove_child(child, patience), progress) {
                 failed.push((child.path.clone(), e));
             }
         }
@@ -352,7 +461,7 @@ fn remove_batch(
             }
             let ix = next.fetch_add(1, Ordering::Relaxed);
             let Some(child) = children.get(ix) else { break };
-            if let Some(e) = account(remove_child(child), progress) {
+            if let Some(e) = account(remove_child(child, patience), progress) {
                 errors.push((ix, child.path.clone(), e));
             }
         }
@@ -377,46 +486,68 @@ fn remove_batch(
     stopped.load(Ordering::Relaxed)
 }
 
-/// Deletes `path` and everything below it. Returns true if cancelled.
+/// How [`remove_tree`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Walked {
+    /// Cancel was pressed.
+    Cancelled,
+    /// Walked to the end (what failed is in its `failed`).
+    Done {
+        /// The item was a folder, or a link to one; false too for an item already gone.
+        is_dir: bool,
+    },
+}
+
+/// Deletes `path` and everything below it.
 ///
 /// The walk keeps its own stack rather than recursing, so a folder nested thousands of levels deep
 /// (which `\\?\` paths allow) can't overflow the thread's stack, and only one folder is open at a
 /// time. Folders are removed after their contents (post-order); the files and links inside one
 /// folder are removed in parallel ([`remove_batch`]).
-fn remove_tree(path: &Path, progress: &OpProgress, failed: &mut Vec<(PathBuf, io::Error)>) -> bool {
+fn remove_tree(
+    path: &Path,
+    progress: &OpProgress,
+    patience: &Patience,
+    failed: &mut Vec<(PathBuf, io::Error)>,
+) -> Walked {
+    const FILE: Walked = Walked::Done { is_dir: false };
+    const FOLDER: Walked = Walked::Done { is_dir: true };
     if progress.cancel.load(Ordering::Relaxed) {
-        return true;
+        return Walked::Cancelled;
     }
     // The only stat of the walk: what was selected. Everything below comes with its listing.
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         // Already gone (e.g. a link target deleted earlier): treat as deleted.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return FILE,
         Err(e) => {
             failed.push((path.to_path_buf(), e));
-            return false;
+            return FILE;
         }
     };
     let readonly = meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0;
     if meta.file_type().is_symlink() {
         // Symlink, junction or mount point: remove the link only, never what it points to
         // (directory links need remove_dir).
-        let result = if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            fs::remove_dir(path)
-        } else {
-            fs::remove_file(path)
-        };
+        let to_folder = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let result = patience.run(|| {
+            if to_folder {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
+        });
         if let Some(e) = account(result, progress) {
             failed.push((path.to_path_buf(), e));
         }
-        return false;
+        return Walked::Done { is_dir: to_folder };
     }
     if !meta.is_dir() {
-        let result = remove_writable(path, readonly, |p| fs::remove_file(p));
+        let result = patience.run(|| remove_writable(path, readonly, |p| fs::remove_file(p)));
         if let Some(e) = account(result, progress) {
             failed.push((path.to_path_buf(), e));
         }
-        return false;
+        return FILE;
     }
     let mut steps = vec![Step::List {
         path: path.to_path_buf(),
@@ -426,7 +557,7 @@ fn remove_tree(path: &Path, progress: &OpProgress, failed: &mut Vec<(PathBuf, io
         match step {
             Step::List { path, readonly } => {
                 if progress.cancel.load(Ordering::Relaxed) {
-                    return true;
+                    return Walked::Cancelled;
                 }
                 // Listed in full and closed before going deeper.
                 let children = match list_dir(&path) {
@@ -444,8 +575,8 @@ fn remove_tree(path: &Path, progress: &OpProgress, failed: &mut Vec<(PathBuf, io
                 });
                 let (dirs, leaves): (Vec<Child>, Vec<Child>) =
                     children.into_iter().partition(|c| c.kind == Kind::Dir);
-                if remove_batch(&leaves, progress, failed) {
-                    return true;
+                if remove_batch(&leaves, progress, patience, failed) {
+                    return Walked::Cancelled;
                 }
                 steps.extend(dirs.into_iter().rev().map(|c| Step::List {
                     path: c.path,
@@ -457,7 +588,13 @@ fn remove_tree(path: &Path, progress: &OpProgress, failed: &mut Vec<(PathBuf, io
                 readonly,
                 failed_before,
             } => {
-                let result = remove_writable(&path, readonly, |p| fs::remove_dir(p));
+                // A folder that failed for a child already recorded isn't tried again: that would
+                // only spend the waiting budget.
+                let result = if failed.len() > failed_before {
+                    remove_writable(&path, readonly, |p| fs::remove_dir(p))
+                } else {
+                    patience.run(|| remove_writable(&path, readonly, |p| fs::remove_dir(p)))
+                };
                 // The folder failed because of a child already recorded: don't report it twice.
                 if result.is_err() && failed.len() > failed_before {
                     continue;
@@ -468,7 +605,7 @@ fn remove_tree(path: &Path, progress: &OpProgress, failed: &mut Vec<(PathBuf, io
             }
         }
     }
-    false
+    FOLDER
 }
 
 /// Removes `path`, clearing the read-only attribute and retrying if it was set (`readonly`).
@@ -668,6 +805,110 @@ mod tests {
             Ok(OpOutcome::Cancelled)
         );
         assert!(a.exists(), "nothing is deleted after cancel");
+    }
+
+    /// Explorer windows and the desktop are told which items went, as files or folders; an item
+    /// that is still there (something in it held open) is not reported (#831).
+    #[test]
+    fn purge_tells_the_shell_what_is_gone() {
+        use crate::windows::shell_notify::{Event, Notice, recorded};
+        use std::os::windows::fs::OpenOptionsExt;
+        let sb = Sandbox::new("told");
+        let file = sb.file("a.txt", "a");
+        sb.file(r"folder\b.txt", "b");
+        let held = sb.file(r"held\c.txt", "c");
+        let _handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held)
+            .unwrap();
+        let _ = recorded();
+        let result = purge(
+            &[file.clone(), sb.0.join("folder"), sb.0.join("held")],
+            &OpProgress::default(),
+        );
+        assert!(result.is_err(), "the held file is reported");
+        let notice = |event, path: PathBuf| Notice {
+            event,
+            path,
+            new: None,
+        };
+        assert_eq!(
+            recorded(),
+            [
+                notice(Event::Delete, file),
+                notice(Event::RemoveDir, sb.0.join("folder")),
+            ]
+        );
+    }
+
+    /// Runs `patience` over a fake removal that fails with `codes` in turn and then succeeds;
+    /// returns the result, how many times it was called and the waits made. Nothing really waits.
+    fn try_fake(patience: &Patience, codes: &[i32]) -> (io::Result<()>, usize, Vec<u64>) {
+        let calls = std::cell::Cell::new(0_usize);
+        let waits = std::cell::RefCell::new(Vec::new());
+        let result = patience.run_with(
+            |d| waits.borrow_mut().push(millis(d)),
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                match codes.get(n) {
+                    Some(&code) => Err(io::Error::from_raw_os_error(code)),
+                    None => Ok(()),
+                }
+            },
+        );
+        (result, calls.get(), waits.into_inner())
+    }
+
+    /// Access denied twice (the shell still holds the file), then it goes: a success.
+    #[test]
+    fn a_file_held_for_a_moment_is_deleted_after_waiting() {
+        let (result, calls, waits) = try_fake(&Patience::bin(), &[5, 5]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!((calls, waits), (3, vec![100, 100]));
+        // A sharing violation and a lock violation are waited out the same way.
+        let (result, calls, _) = try_fake(&Patience::bin(), &[32, 33]);
+        assert!(result.is_ok() && calls == 3, "{result:?} {calls}");
+    }
+
+    /// Always denied: three more tries 100 ms apart, then the error is reported.
+    #[test]
+    fn a_file_that_stays_locked_fails_after_the_retries() {
+        let (result, calls, waits) = try_fake(&Patience::bin(), &[5; 10]);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!((calls, waits), (4, vec![100, 100, 100]));
+    }
+
+    /// Other errors are not waited for, and an operation without patience never tries again.
+    #[test]
+    fn other_errors_are_not_retried() {
+        for code in [2, 3, 19, 87, 112, 206, 1224] {
+            let (result, calls, waits) = try_fake(&Patience::bin(), &[code]);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!((calls, waits.len()), (1, 0), "code {code}");
+        }
+        let (result, calls, waits) = try_fake(&Patience::none(), &[5]);
+        assert!(result.is_err());
+        assert_eq!((calls, waits.len()), (1, 0));
+    }
+
+    /// Many locked items can't add up to a long wait: after the budget (1 s over the whole
+    /// operation) the rest fail at once.
+    #[test]
+    fn the_waiting_of_a_whole_bin_is_bounded() {
+        let patience = Patience::bin();
+        let mut waited = 0;
+        let mut calls = 0;
+        for _ in 0..50 {
+            let (result, c, waits) = try_fake(&patience, &[5; 10]);
+            assert!(result.is_err());
+            calls += c;
+            waited += waits.iter().sum::<u64>();
+        }
+        assert_eq!(waited, 1000, "never more than a second of waiting");
+        // 10 pauses in all: 3 items had their 3 tries, one more had 1, the others none.
+        assert_eq!(calls, 50 + 10);
     }
 
     /// A locked file is reported while everything else is deleted.

@@ -2,11 +2,18 @@
 //!
 //! ```text
 //! cargo xtask change <patch|minor|major> <text> --zh-TW <text> --zh-CN <text>
+//!                    [--highlight <1-4> [--media <name>]]
 //!                                                 record a change (.changeset/*.md, knope format,
-//!                                                 with the translations; see crates/notes)
-//! cargo xtask status                              next version and pending changes
+//!                                                 with the translations; see crates/notes); a
+//!                                                 highlight is a card on What's new, its picture
+//!                                                 .changeset/media/<name>.webp and
+//!                                                 <name>-dark.webp
+//! cargo xtask status                              next version, pending changes, and what the
+//!                                                 highlights still lack
 //! cargo xtask version                             bump version from changesets, write the three
 //!                                                 changelogs (CHANGELOG.md, .zh-TW.md, .zh-CN.md)
+//!                                                 and move the highlights' pictures into
+//!                                                 crates/app/assets/whats_new
 //! cargo xtask release-version <stable|rc|nightly> [--number N]
 //!                                                 print the version a build would get
 //! cargo xtask i18n <status|missing|merge> ...     translation helper for the locale files (i18n.rs)
@@ -85,7 +92,12 @@ struct Change {
 }
 
 fn changesets() -> Vec<Change> {
-    let dir = root().join(".changeset");
+    changesets_in(&root())
+}
+
+/// The changesets in `root`'s `.changeset` folder, by file name.
+fn changesets_in(root: &Path) -> Vec<Change> {
+    let dir = root.join(".changeset");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -121,6 +133,163 @@ fn untranslated(changes: &[Change]) -> Vec<String> {
         .collect()
 }
 
+/// Where a highlight's pictures wait for the release: `.changeset/media/<name>.webp` and
+/// `<name>-dark.webp`.
+const CHANGESET_MEDIA: &str = ".changeset/media";
+/// Where the released version's pictures are built into Arke from (`crates/app/build.rs`).
+const APP_MEDIA: &str = "crates/app/assets/whats_new";
+/// A highlight's picture files after its name: the light theme's and the dark theme's.
+const MEDIA_FILES: [&str; 2] = [".webp", "-dark.webp"];
+/// The largest a picture file may be: they are built into the exe.
+const MAX_MEDIA_BYTES: u64 = 500 * 1024;
+
+/// A changeset's file name, for messages.
+fn file_name(change: &Change) -> String {
+    change
+        .path
+        .file_name()
+        .map_or_default(|n| n.to_string_lossy().into_owned())
+}
+
+/// Whether `name` can name a picture: lowercase letters, digits and `-`, as file names and the
+/// changelog's `<!-- media: name -->` take it, and not ending as a dark picture's file does.
+fn valid_media_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with("-dark")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// What is wrong with the highlights of `changes` (a release refuses them) and what only looks
+/// wrong (`status` says so): at most four, each place once, a card title in every language,
+/// and each picture's two files in `root`'s `.changeset/media`, none over 500 KB. A feature
+/// release (`bump` minor or more) without any highlight is only a warning.
+fn highlight_report(root: &Path, changes: &[Change], bump: Bump) -> (Vec<String>, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    let highlighted: Vec<&Change> = changes
+        .iter()
+        .filter(|c| c.text.highlight.is_some())
+        .collect();
+    if highlighted.len() > usize::from(notes::MAX_HIGHLIGHTS) {
+        problems.push(format!(
+            "{} highlights; a version has at most {}",
+            highlighted.len(),
+            notes::MAX_HIGHLIGHTS
+        ));
+    }
+    if highlighted.is_empty() && bump >= Bump::Minor {
+        warnings.push(
+            "a feature release without highlights: mark up to four changes with highlight: N \
+             (cargo xtask change ... --highlight N --media NAME)"
+                .to_owned(),
+        );
+    }
+    let mut places = std::collections::BTreeSet::new();
+    for c in &highlighted {
+        let name = file_name(c);
+        let place = c.text.highlight.unwrap_or_default();
+        if !(1..=notes::MAX_HIGHLIGHTS).contains(&place) {
+            problems.push(format!(
+                "{name}: highlight: {place}; the places are 1 to {}",
+                notes::MAX_HIGHLIGHTS
+            ));
+        } else if !places.insert(place) {
+            problems.push(format!("{name}: another highlight is at place {place} too"));
+        }
+        let untitled: Vec<&str> = LANGS
+            .iter()
+            .copied()
+            .filter(|l| !c.text.has_title(l))
+            .collect();
+        if !untitled.is_empty() {
+            problems.push(format!(
+                "{name}: no card title (a \"# Title\" line at the top of the text) in {}",
+                untitled.join(", ")
+            ));
+        }
+    }
+    let mut pictures = std::collections::BTreeSet::new();
+    for c in changes {
+        let Some(media) = &c.text.media else {
+            continue;
+        };
+        let name = file_name(c);
+        if c.text.highlight.is_none() {
+            warnings.push(format!(
+                "{name}: media: {media} without highlight: N is never shown"
+            ));
+            continue;
+        }
+        if !pictures.insert(media.as_str()) {
+            problems.push(format!(
+                "{name}: media: {media} is another highlight's picture too"
+            ));
+            continue;
+        }
+        if !valid_media_name(media) {
+            problems.push(format!(
+                "{name}: media: {media}; use lowercase letters, digits and -, not ending in -dark"
+            ));
+            continue;
+        }
+        for end in MEDIA_FILES {
+            let file = root.join(CHANGESET_MEDIA).join(format!("{media}{end}"));
+            match std::fs::metadata(&file) {
+                Ok(meta) if meta.len() > MAX_MEDIA_BYTES => problems.push(format!(
+                    "{name}: {} is {} KB; at most {} KB",
+                    file.display(),
+                    meta.len().div_ceil(1024),
+                    MAX_MEDIA_BYTES / 1024
+                )),
+                Ok(_) => {}
+                Err(_) => problems.push(format!("{name}: {} not found", file.display())),
+            }
+        }
+    }
+    (problems, warnings)
+}
+
+/// The released version's pictures in place of the last ones, when it has highlights: empties
+/// `APP_MEDIA` of pictures, then moves the highlights' files there from `.changeset/media`
+/// (removed once empty). A version without highlights keeps the last ones, so an update past a
+/// feature release to a fix release still shows that release's cards with their pictures.
+fn move_media(root: &Path, changes: &[Change]) -> Result<()> {
+    if !changes.iter().any(|c| c.text.highlight.is_some()) {
+        return Ok(());
+    }
+    let dest = root.join(APP_MEDIA);
+    std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
+    let entries =
+        std::fs::read_dir(&dest).with_context(|| format!("reading {}", dest.display()))?;
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.extension().is_some_and(|e| e == "webp") {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    let source = root.join(CHANGESET_MEDIA);
+    for media in changes
+        .iter()
+        .filter(|c| c.text.highlight.is_some())
+        .filter_map(|c| c.text.media.as_deref())
+    {
+        for end in MEDIA_FILES {
+            let file = format!("{media}{end}");
+            let from = source.join(&file);
+            let to = dest.join(&file);
+            std::fs::copy(&from, &to)
+                .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+            std::fs::remove_file(&from).with_context(|| format!("removing {}", from.display()))?;
+        }
+    }
+    // Gone once nothing is left in it; a picture no highlight names stays, for someone to see.
+    if std::fs::read_dir(&source).is_ok_and(|mut d| d.next().is_none()) {
+        std::fs::remove_dir(&source).with_context(|| format!("removing {}", source.display()))?;
+    }
+    Ok(())
+}
+
 fn cargo_toml() -> PathBuf {
     root().join("Cargo.toml")
 }
@@ -151,12 +320,7 @@ fn fmt_triple((a, b, c): (u64, u64, u64)) -> String {
 
 /// Version the pending changesets lead to (patch if there are none).
 fn next_version(changes: &[Change]) -> Result<(u64, u64, u64)> {
-    let bump = changes
-        .iter()
-        .map(|c| c.text.bump)
-        .max()
-        .unwrap_or(Bump::Patch);
-    Ok(apply(bump, current_version()?))
+    Ok(apply(pending_bump(changes), current_version()?))
 }
 
 /// Today's date (UTC) as YYYYMMDD.
@@ -310,15 +474,41 @@ fn section(changes: &[Change], lang: &str) -> String {
 }
 
 fn cmd_change(args: &[String]) -> Result<()> {
-    const USAGE: &str =
-        "usage: cargo xtask change <patch|minor|major> <summary> --zh-TW <text> --zh-CN <text>";
+    const USAGE: &str = "usage: cargo xtask change <patch|minor|major> <summary> --zh-TW <text> \
+                         --zh-CN <text> [--highlight <1-4> [--media <name>]]";
     let bump = args.first().and_then(|b| Bump::parse(b)).context(USAGE)?;
     // English words until the first --lang option; each option takes the next argument.
     let mut english = Vec::new();
     let mut translations: Vec<(&str, String)> = Vec::new();
+    let mut highlight: Option<u8> = None;
+    let mut media: Option<String> = None;
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
         match arg.strip_prefix("--") {
+            Some("highlight") => {
+                let place = rest.next().with_context(|| {
+                    format!("--highlight needs a place, 1 to {}", notes::MAX_HIGHLIGHTS)
+                })?;
+                let place = place
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|p| (1..=notes::MAX_HIGHLIGHTS).contains(p))
+                    .with_context(|| {
+                        format!(
+                            "--highlight {place}: the places are 1 to {}",
+                            notes::MAX_HIGHLIGHTS
+                        )
+                    })?;
+                highlight = Some(place);
+            }
+            Some("media") => {
+                let name = rest.next().context("--media needs a name")?;
+                ensure!(
+                    valid_media_name(name),
+                    "--media {name}: use lowercase letters, digits and -"
+                );
+                media = Some(name.clone());
+            }
             Some(lang) => {
                 let lang = LANGS[1..]
                     .iter()
@@ -335,6 +525,10 @@ fn cmd_change(args: &[String]) -> Result<()> {
     }
     let summary = english.join(" ");
     ensure!(!summary.trim().is_empty(), "a summary is required");
+    ensure!(
+        media.is_none() || highlight.is_some(),
+        "--media is a highlight's picture: give --highlight too"
+    );
     let dir = root().join(".changeset");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let stamp = std::time::SystemTime::now()
@@ -354,9 +548,21 @@ fn cmd_change(args: &[String]) -> Result<()> {
     let path = dir.join(name);
     let mut texts: Vec<(&str, &str)> = vec![("en", summary.trim())];
     texts.extend(translations.iter().map(|(l, t)| (*l, t.as_str())));
-    std::fs::write(&path, ChangeText::to_file(bump, &texts))
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(
+        &path,
+        ChangeText::to_file_highlighted(bump, highlight, media.as_deref(), &texts),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     println!("recorded: {}", path.display());
+    if highlight.is_some() {
+        println!("a highlight: start each language's text with its card title, a \"# Title\" line");
+    }
+    if let Some(media) = &media {
+        println!(
+            "its picture: {CHANGESET_MEDIA}/{media}.webp and {media}-dark.webp (the light and the \
+             dark theme's), each at most 500 KB; .changeset/README.md has the sizes"
+        );
+    }
     let missing: Vec<&str> = LANGS[1..]
         .iter()
         .copied()
@@ -387,7 +593,26 @@ fn cmd_status() -> Result<()> {
     if !missing.is_empty() {
         println!("\nnot translated yet:\n  {}", missing.join("\n  "));
     }
+    let (problems, warnings) = highlight_report(&root(), &changes, pending_bump(&changes));
+    if !problems.is_empty() {
+        println!(
+            "\nhighlights to fix before the release:\n  {}",
+            problems.join("\n  ")
+        );
+    }
+    if !warnings.is_empty() {
+        println!("\nhighlights:\n  {}", warnings.join("\n  "));
+    }
     Ok(())
+}
+
+/// The largest bump among `changes` (patch if there are none), as [`next_version`] applies it.
+fn pending_bump(changes: &[Change]) -> Bump {
+    changes
+        .iter()
+        .map(|c| c.text.bump)
+        .max()
+        .unwrap_or(Bump::Patch)
 }
 
 fn cmd_version() -> Result<()> {
@@ -403,10 +628,35 @@ fn cmd_version() -> Result<()> {
          language); missing:\n  {}",
         missing.join("\n  ")
     );
+    let (problems, _) = highlight_report(&root(), &changes, pending_bump(&changes));
+    ensure!(
+        problems.is_empty(),
+        "the highlights aren't ready (What's new shows them as cards):\n  {}",
+        problems.join("\n  ")
+    );
     let current = fmt_triple(current_version()?);
     let next = fmt_triple(next_version(&changes)?);
+    write_version(&root(), &changes, &current, &next, &today())?;
+    println!(
+        "{current} -> {next}: updated Cargo.toml and the changelogs, used {} changesets",
+        changes.len()
+    );
+    println!("next: git commit, git tag v{next}, cargo xtask publish stable");
+    Ok(())
+}
+
+/// Releases `changes` in `root` as version `next` on `date` (YYYYMMDD): the version in
+/// Cargo.toml, the three changelogs, the highlights' pictures in place of the last ones when it
+/// has highlights ([`move_media`]), and the changesets deleted.
+fn write_version(
+    root: &Path,
+    changes: &[Change],
+    current: &str,
+    next: &str,
+    date: &str,
+) -> Result<()> {
     // Cargo.toml: replace only the [workspace.package] line.
-    let path = cargo_toml();
+    let path = root.join("Cargo.toml");
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let old = format!("version = \"{current}\"");
@@ -417,29 +667,24 @@ fn cmd_version() -> Result<()> {
     )
     .with_context(|| format!("writing {}", path.display()))?;
     // The changelogs: newest version on top.
-    let date = today();
     for lang in LANGS {
         let entry = format!(
             "## {next} ({}-{}-{})\n\n{}\n\n",
             &date[..4],
             &date[4..6],
             &date[6..],
-            section(&changes, lang)
+            section(changes, lang)
         );
-        let changelog_path = root().join(notes::changelog_file(lang));
+        let changelog_path = root.join(notes::changelog_file(lang));
         let changelog = std::fs::read_to_string(&changelog_path)
             .unwrap_or_else(|_| notes::changelog_header(lang).into());
         std::fs::write(&changelog_path, with_entry(&changelog, &entry, lang))
             .with_context(|| format!("writing {}", changelog_path.display()))?;
     }
-    for c in &changes {
+    move_media(root, changes)?;
+    for c in changes {
         std::fs::remove_file(&c.path).with_context(|| format!("removing {}", c.path.display()))?;
     }
-    println!(
-        "{current} -> {next}: updated Cargo.toml and the changelogs, used {} changesets",
-        changes.len()
-    );
-    println!("next: git commit, git tag v{next}, cargo xtask publish stable");
     Ok(())
 }
 
@@ -502,6 +747,68 @@ fn exe_name(version: &str, arch: Arch) -> String {
 /// Release asset name of the installer for `arch`.
 fn setup_name(version: &str, arch: Arch) -> String {
     format!("arke-{version}{}-setup.exe", arch.suffix)
+}
+
+/// The exes and installers of a stable release by the name without a version that the README's
+/// `https://github.com/<repo>/releases/latest/download/<name>` links use: (name with the version,
+/// name without it), `arke-0.12.0-setup.exe` and `arke-setup.exe`, `arke-0.12.0-arm64.exe` and
+/// `arke-arm64.exe`. GitHub's `latest` link needs one name that stays the same from release to
+/// release.
+fn latest_names(version: &str) -> Vec<(String, String)> {
+    ARCHES
+        .iter()
+        .flat_map(|arch| {
+            [
+                (
+                    setup_name(version, *arch),
+                    format!("arke{}-setup.exe", arch.suffix),
+                ),
+                (exe_name(version, *arch), format!("arke{}.exe", arch.suffix)),
+            ]
+        })
+        .collect()
+}
+
+/// Makes the fixed-name copies ([`latest_names`]) of a stable release's files next to them, each
+/// with its own `.sha256` naming the fixed file, so they go through the same signing and upload
+/// as the versioned files. Returns the copies; a name whose versioned file wasn't packaged (no
+/// Inno Setup) is skipped.
+fn make_latest_copies(packaged: &[PathBuf], version: &str) -> Result<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    for (versioned, fixed) in latest_names(version) {
+        let made = packaged.iter().find(|f| {
+            f.file_name()
+                .is_some_and(|n| n.to_string_lossy() == versioned)
+        });
+        if let Some(file) = made {
+            let copy = file.with_file_name(&fixed);
+            std::fs::copy(file, &copy)
+                .with_context(|| format!("copying {} to {}", file.display(), copy.display()))?;
+            write_sha256(&copy)?;
+            copies.push(copy);
+        }
+    }
+    Ok(copies)
+}
+
+/// The table that opens the release page: the installer and the portable exe for each
+/// architecture, linked to this release's files (`repo` is `owner/name`).
+fn download_table(repo: &str, version: &str) -> String {
+    let row = |label: &str, name: fn(&str, Arch) -> String| {
+        let cells: Vec<String> = ARCHES
+            .iter()
+            .map(|arch| {
+                let file = name(version, *arch);
+                format!("[{file}](https://github.com/{repo}/releases/download/v{version}/{file})")
+            })
+            .collect();
+        format!("| **{label}** | {} |", cells.join(" | "))
+    };
+    format!(
+        "| | x64 | ARM64 |\n| --- | --- | --- |\n{}\n{}",
+        row("Installer", setup_name),
+        row("Portable", exe_name)
+    )
 }
 
 /// Inno Setup's compiler: `ISCC`, or where its installer puts it.
@@ -806,7 +1113,10 @@ fn prebuilt(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
 }
 
 /// Publishes to GitHub Releases: creates the v<version> release (RC and nightly marked as
-/// pre-release) and uploads each exe with its .sha256, then the license texts.
+/// pre-release) and uploads each exe with its .sha256 and .minisig, then the license texts. The
+/// page opens on the download table ([`download_table`]); a stable release also has the exes and
+/// installers under names without a version ([`make_latest_copies`]), each with its own .sha256
+/// and .minisig, for the README's links.
 fn cmd_publish(args: &[String]) -> Result<()> {
     let repo = releases_repo();
     ensure!(
@@ -835,9 +1145,17 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         let _ = std::fs::write(&notes_path, &notes);
         notes
     });
+    // The README's `latest/download` links: the same files under names without the version. Only
+    // a stable release is "latest". Arke itself takes the files with the version in their name;
+    // these get a checksum and a signature too, so a download through the links can be verified.
+    let fixed = if channel == "stable" {
+        make_latest_copies(&packaged, &version)?
+    } else {
+        Vec::new()
+    };
     // Every file Arke downloads, with its name on the release and its signature.
     let mut uploads: Vec<(PathBuf, String)> = Vec::new();
-    for file in &packaged {
+    for file in packaged.iter().chain(&fixed) {
         let name = file
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned());
@@ -859,10 +1177,12 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         uploads.push((sig, format!("{name}.minisig")));
     }
     uploads.push((root().join("dist").join(LICENSES), LICENSES.to_owned()));
+    // The release page opens on the download table; Arke's own notes file (above) stays the list.
+    let page = format!("{}\n\n{notes}", download_table(&repo, &version));
     let body = serde_json::json!({
         "tag_name": format!("v{version}"),
         "name": format!("Arke {version}"),
-        "body": notes,
+        "body": page,
         "prerelease": channel != "stable",
     });
     let created = curl(&[
@@ -982,6 +1302,85 @@ mod tests {
         assert!(arches(&args(&["stable", "--arch", "x86"])).is_err());
     }
 
+    /// The README's `latest/download` links name these files; each is the versioned file of
+    /// the release under a name that stays the same.
+    #[test]
+    fn the_latest_release_has_fixed_names_for_its_downloads() {
+        assert_eq!(
+            latest_names("0.12.0"),
+            [
+                (
+                    "arke-0.12.0-setup.exe".to_owned(),
+                    "arke-setup.exe".to_owned()
+                ),
+                ("arke-0.12.0.exe".to_owned(), "arke.exe".to_owned()),
+                (
+                    "arke-0.12.0-arm64-setup.exe".to_owned(),
+                    "arke-arm64-setup.exe".to_owned()
+                ),
+                (
+                    "arke-0.12.0-arm64.exe".to_owned(),
+                    "arke-arm64.exe".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// The fixed-name copies are the same bytes as the versioned files, and each has a checksum
+    /// file that names the fixed file, in the format of the versioned ones.
+    #[test]
+    fn fixed_name_copies_get_their_own_checksums() {
+        let dir = std::env::temp_dir().join(format!("xtask-latest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let packaged: Vec<PathBuf> = latest_names("0.12.0")
+            .into_iter()
+            .map(|(versioned, _)| {
+                let file = dir.join(&versioned);
+                std::fs::write(&file, format!("bytes of {versioned}")).unwrap();
+                file
+            })
+            .collect();
+        let copies = make_latest_copies(&packaged, "0.12.0");
+        let copies = copies.unwrap();
+        assert_eq!(copies.len(), 4);
+        for ((versioned, fixed), copy) in latest_names("0.12.0").iter().zip(&copies) {
+            assert_eq!(copy, &dir.join(fixed));
+            assert_eq!(
+                std::fs::read(copy).unwrap(),
+                std::fs::read(dir.join(versioned)).unwrap()
+            );
+            let (hash, _) = write_sha256(&dir.join(versioned)).unwrap();
+            let sha = std::fs::read_to_string(dir.join(format!("{fixed}.sha256"))).unwrap();
+            assert_eq!(sha, format!("{hash}  {fixed}\n"));
+        }
+        // An installer that wasn't built (no Inno Setup) has no fixed copy either.
+        let exes: Vec<PathBuf> = packaged
+            .iter()
+            .filter(|f| !f.to_string_lossy().contains("setup"))
+            .cloned()
+            .collect();
+        assert_eq!(make_latest_copies(&exes, "0.12.0").unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_release_page_opens_on_a_download_table() {
+        let table = download_table("Koimsurai/Arke", "0.12.0");
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "| | x64 | ARM64 |");
+        let base = "https://github.com/Koimsurai/Arke/releases/download/v0.12.0";
+        assert_eq!(
+            lines[2],
+            format!(
+                "| **Installer** | [arke-0.12.0-setup.exe]({base}/arke-0.12.0-setup.exe) | \
+                 [arke-0.12.0-arm64-setup.exe]({base}/arke-0.12.0-arm64-setup.exe) |"
+            )
+        );
+        assert!(lines[3].starts_with("| **Portable** | [arke-0.12.0.exe]("));
+        assert!(lines[3].contains("[arke-0.12.0-arm64.exe]("));
+    }
+
     #[test]
     fn new_versions_go_on_top_of_each_changelog() {
         let entry = "## 0.4.0 (2026-11-20)
@@ -1018,6 +1417,210 @@ mod tests {
         );
         // A missing changelog starts with its header.
         assert!(with_entry("", entry, "zh-CN").starts_with("# 更新日志"));
+    }
+
+    /// A checkout in a temporary folder: Cargo.toml at 0.11.2, the three changelogs with 0.11.2,
+    /// last version's pictures in the app, and `changesets` (file name, text) with `media`
+    /// (file name, size in bytes) waiting in `.changeset/media`.
+    fn checkout(changesets: &[(&str, &str)], media: &[(&str, usize)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.11.2\"\n",
+        )
+        .unwrap();
+        for lang in LANGS {
+            std::fs::write(
+                root.join(notes::changelog_file(lang)),
+                format!(
+                    "{}## 0.11.2 (2026-12-04)\n\n### {}\n\n- Old\n",
+                    notes::changelog_header(lang),
+                    Bump::Patch.heading(lang)
+                ),
+            )
+            .unwrap();
+        }
+        let app = root.join(APP_MEDIA);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("old.webp"), b"old").unwrap();
+        std::fs::write(app.join("old-dark.webp"), b"old").unwrap();
+        let pending = root.join(CHANGESET_MEDIA);
+        std::fs::create_dir_all(&pending).unwrap();
+        for (name, text) in changesets {
+            std::fs::write(root.join(".changeset").join(name), text).unwrap();
+        }
+        for (name, size) in media {
+            std::fs::write(pending.join(name), vec![7u8; *size]).unwrap();
+        }
+        dir
+    }
+
+    const CARDS: &str = "---\ndefault: minor\nhighlight: 1\nmedia: cards\n---\n\n# Cards\nWhat's new has cards\n\n<!-- zh-TW -->\n# 卡片\n新功能頁有卡片\n\n<!-- zh-CN -->\n# 卡片\n新功能页有卡片\n";
+    const FIX: &str =
+        "---\ndefault: patch\n---\n\nA fix\n\n<!-- zh-TW -->\n修正\n\n<!-- zh-CN -->\n修复\n";
+
+    #[test]
+    fn ready_highlights_pass_the_checks() {
+        let dir = checkout(
+            &[("a.md", CARDS), ("b.md", FIX)],
+            &[("cards.webp", 1000), ("cards-dark.webp", 100)],
+        );
+        let changes = changesets_in(dir.path());
+        assert_eq!(changes.len(), 2);
+        let (problems, warnings) = highlight_report(dir.path(), &changes, Bump::Minor);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn highlights_need_titles_pictures_and_room() {
+        let untitled = "---\ndefault: minor\nhighlight: 2\nmedia: big\n---\n\n# Big\nBig one\n\n<!-- zh-TW -->\n大的\n";
+        let many = |place: u8| {
+            format!(
+                "---\ndefault: minor\nhighlight: {place}\n---\n\n# T\nX\n<!-- zh-TW -->\n# T\nX\n<!-- zh-CN -->\n# T\nX\n"
+            )
+        };
+        let (three, again, four) = (many(3), many(3), many(4));
+        let dir = checkout(
+            &[
+                ("a.md", CARDS),
+                ("b.md", untitled),
+                ("c.md", three.as_str()),
+                ("d.md", again.as_str()),
+                ("e.md", four.as_str()),
+            ],
+            // cards-dark.webp is missing, big.webp is over 500 KB.
+            &[
+                ("cards.webp", 10),
+                ("big.webp", 600 * 1024),
+                ("big-dark.webp", 10),
+            ],
+        );
+        let changes = changesets_in(dir.path());
+        let (problems, _) = highlight_report(dir.path(), &changes, Bump::Minor);
+        let all = problems.join("\n");
+        assert!(
+            all.contains("5 highlights; a version has at most 4"),
+            "{all}"
+        );
+        assert!(
+            all.contains("b.md: no card title") && all.contains("zh-TW, zh-CN"),
+            "{all}"
+        );
+        assert!(all.contains("cards-dark.webp not found"), "{all}");
+        assert!(all.contains("big.webp is 600 KB; at most 500 KB"), "{all}");
+        assert!(
+            all.contains("d.md: another highlight is at place 3 too"),
+            "{all}"
+        );
+        assert_eq!(problems.len(), 5, "{all}");
+    }
+
+    #[test]
+    fn a_feature_release_without_highlights_is_only_warned_about() {
+        let feature = "---\ndefault: minor\nmedia: lost\n---\nA feature\n";
+        let dir = checkout(&[("a.md", feature), ("b.md", FIX)], &[]);
+        let changes = changesets_in(dir.path());
+        let (problems, warnings) = highlight_report(dir.path(), &changes, Bump::Minor);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("a feature release without highlights"));
+        assert!(warnings[1].contains("a.md: media: lost without highlight"));
+        // A patch release needs none.
+        let dir = checkout(&[("b.md", FIX)], &[]);
+        let changes = changesets_in(dir.path());
+        assert_eq!(
+            highlight_report(dir.path(), &changes, Bump::Patch),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_version_writes_its_highlights_and_moves_their_pictures() {
+        let dir = checkout(
+            &[("a.md", CARDS), ("b.md", FIX)],
+            &[("cards.webp", 1000), ("cards-dark.webp", 100)],
+        );
+        let root = dir.path();
+        let changes = changesets_in(root);
+        write_version(root, &changes, "0.11.2", "0.12.0", "20261210").unwrap();
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        assert!(read("Cargo.toml").contains("version = \"0.12.0\""));
+        let en = read("CHANGELOG.md");
+        assert!(
+            en.contains("## 0.12.0 (2026-12-10)\n\n### Highlights\n\n- **Cards**: What's new has cards <!-- media: cards -->\n\n### Features\n\n- What's new has cards\n\n### Fixes\n\n- A fix\n\n## 0.11.2"),
+            "{en}"
+        );
+        assert!(
+            read("CHANGELOG.zh-TW.md")
+                .contains("### 重點\n\n- **卡片**：新功能頁有卡片 <!-- media: cards -->\n")
+        );
+        // The app's pictures are this version's alone; the changesets and their folder are gone.
+        let app = root.join(APP_MEDIA);
+        let mut names: Vec<String> = std::fs::read_dir(&app)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cards-dark.webp", "cards.webp"]);
+        assert_eq!(std::fs::read(app.join("cards.webp")).unwrap().len(), 1000);
+        assert!(!root.join(CHANGESET_MEDIA).exists());
+        assert!(changesets_in(root).is_empty());
+    }
+
+    #[test]
+    fn a_version_without_highlights_keeps_the_last_pictures() {
+        let dir = checkout(&[("b.md", FIX)], &[]);
+        let root = dir.path();
+        let changes = changesets_in(root);
+        write_version(root, &changes, "0.11.2", "0.11.3", "20261210").unwrap();
+        let en = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert!(!en.contains("Highlights"), "{en}");
+        // An update past the last feature release to this one still shows its cards.
+        let app = root.join(APP_MEDIA);
+        let mut names: Vec<String> = std::fs::read_dir(&app)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["old-dark.webp", "old.webp"]);
+        assert!(changesets_in(root).is_empty());
+    }
+
+    /// A feature release, then a fix release: the fix release keeps the feature release's
+    /// pictures; the next feature release replaces them.
+    #[test]
+    fn pictures_stay_until_the_next_version_with_highlights() {
+        let dir = checkout(
+            &[("a.md", CARDS)],
+            &[("cards.webp", 1000), ("cards-dark.webp", 100)],
+        );
+        let root = dir.path();
+        write_version(root, &changesets_in(root), "0.11.2", "0.12.0", "20261210").unwrap();
+        std::fs::write(root.join(".changeset").join("b.md"), FIX).unwrap();
+        write_version(root, &changesets_in(root), "0.12.0", "0.12.1", "20261212").unwrap();
+        let app = root.join(APP_MEDIA);
+        let mut names: Vec<String> = std::fs::read_dir(&app)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cards-dark.webp", "cards.webp"], "0.12.0's");
+        let en = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert!(
+            en.contains("## 0.12.1 (2026-12-12)\n\n### Fixes\n\n- A fix\n\n## 0.12.0 (2026-12-10)\n\n### Highlights"),
+            "{en}"
+        );
+    }
+
+    #[test]
+    fn media_names_are_plain() {
+        assert!(valid_media_name("top-layout2"));
+        assert!(!valid_media_name(""));
+        assert!(!valid_media_name("Top"));
+        assert!(!valid_media_name("a-->b"));
+        assert!(!valid_media_name("../x"));
     }
 
     #[test]

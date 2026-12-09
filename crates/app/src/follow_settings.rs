@@ -247,6 +247,9 @@ pub(crate) fn follow_win_e_hook(
     let services = services.clone();
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {
+            // Logged here rather than in the hook, which must answer Windows at once. Only this
+            // key is ever logged.
+            log::info!("Win+E hook: took Win+E");
             // Like starting Arke: where Settings › "New windows open to" says, last tabs
             // included (#73); in single window mode, a tab there.
             cx.update(|cx| open_fresh(cx, &services, Instant::now()));
@@ -384,12 +387,16 @@ pub(crate) fn follow_language_setting(store: &gpui::Entity<settings::SettingsSto
 pub(crate) fn start_type_names(cx: &mut App) {
     let (tx, rx) = flume::bounded::<()>(1);
     let notify = tx.clone();
+    let notify_handlers = tx.clone();
     arke_core::format::set_windows_language(platform::sys::system_display_locale());
     arke_core::format::start_type_names(platform::sys::registered_type_name, move || {
         let _ = tx.try_send(());
     });
     media::start_icon_probe(platform::sys::registered_default_icon, move || {
         let _ = notify.try_send(());
+    });
+    media::start_handler_probe(platform::sys::has_thumbnail_handler, move || {
+        let _ = notify_handlers.try_send(());
     });
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {

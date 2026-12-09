@@ -11,6 +11,23 @@ use crate::index_query::{NameMatch, Query};
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Matcher, Utf32Str};
 
+/// Case is ignored, as in File Explorer, capitals typed or not (小眾軟體 #168): "Heronite"
+/// finds `heronite#2.0.0.zip`, in every way names are matched.
+#[test]
+fn a_term_with_capitals_finds_a_lowercase_name() {
+    let mut matcher = Matcher::default();
+    let mut buf = Vec::new();
+    for names in [NameMatch::Any, NameMatch::Similar, NameMatch::Exact] {
+        let pattern = name_pattern("Heronite", names);
+        assert!(
+            pattern
+                .score(Utf32Str::new("heronite#2.0.0.zip", &mut buf), &mut matcher)
+                .is_some(),
+            "{names:?}"
+        );
+    }
+}
+
 #[test]
 fn ranks_highlights_hidden_and_folder_queries() {
     let index = sample();

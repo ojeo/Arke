@@ -59,6 +59,10 @@ pub(super) fn read_items(
         .filter(|r| r.entry.extension().eq_ignore_ascii_case("lnk"))
         .and_then(|r| shell.shortcut_target(&r.path))
         .map(|(target, _)| target);
+    // A symbolic link or junction: where it points (`Fs::read_link`, which never follows it).
+    let link_target = single
+        .filter(|r| r.entry.is_link())
+        .and_then(|r| services.fs.read_link(&r.path).ok());
     let app = single
         .filter(|r| !r.entry.is_dir_like())
         .and_then(|r| shell.default_app(&r.path));
@@ -90,6 +94,7 @@ pub(super) fn read_items(
         unreadable,
         details,
         target,
+        link_target,
         app,
         drive,
         cluster,

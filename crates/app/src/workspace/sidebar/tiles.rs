@@ -99,7 +99,7 @@ impl Sidebar {
         if grew.abs() < 0.5 {
             return;
         }
-        let scroll = &self.places_scroll;
+        let scroll = self.tiles_scroll();
         // Laid out unscrolled: the top of the view in those terms follows the scroll.
         let view_top = scroll.bounds().top() - scroll.offset().y;
         if scroll
@@ -134,7 +134,12 @@ impl Sidebar {
         if !self.snap_tiles.replace(false) {
             return;
         }
-        let scroll = &self.places_scroll;
+        // The tiles and This PC in different lists (one moved below the tabs): nothing to line up.
+        let (tiles_below, this_pc_below) = self.placed_below.get();
+        if tiles_below != this_pc_below {
+            return;
+        }
+        let scroll = self.tiles_scroll();
         // The tiles' item (under the Favorites heading); rows are laid out unscrolled, as in
         // `scrolling`.
         let (Some(tiles), Some(here)) = (
@@ -204,6 +209,7 @@ impl Sidebar {
         let open = path.to_path_buf();
         let tab_path = path.to_path_buf();
         let menu_path = path.to_path_buf();
+        let row_menu = path.to_path_buf();
         let renaming = self.favorite_rename_box(path);
         let renamed = renaming.is_some();
         // Renaming (#259): the name turns into the box, inside the tile.
@@ -320,6 +326,13 @@ impl Sidebar {
                     this.open_clicked(open.clone(), gpui::Modifiers::default(), window, cx);
                 }),
                 expand: None,
+                menu: Some(Rc::new({
+                    let path = row_menu.clone();
+                    move |this, cx| this.favorite_menu(&path, cx)
+                })),
+                // Shift+Alt with the arrows moves it among the tiles (#836).
+                pin: Some((row_menu, crate::settings::PinSlot::Tile(ix))),
+                section: None,
             },
             self.workspace.clone(),
         )

@@ -73,6 +73,10 @@ impl api::Env for TestEnv {
             _ => Probe::Missing,
         }
     }
+
+    fn search(&self, _: &str, _: usize) -> Result<Vec<api::Hit>, api::ApiError> {
+        Err(api::ApiError::new(api::ErrorCode::Unavailable, "no index"))
+    }
 }
 
 fn answer(request: &str) -> (Value, Option<Action>) {

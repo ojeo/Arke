@@ -22,6 +22,9 @@ fn restart_as(
     channel: Option<Channel>,
     first_run: bool,
 ) {
+    // A restart starts the window over: what had the keyboard before (the setup guide of a first
+    // run) is simply gone, which a real restart never shows.
+    crate::workspace::allow_focus_loss();
     cx.update(|_, cx| {
         SettingsStore::global(cx).update(cx, |s, _| s.set_first_run_for_test(first_run));
         Workspace::pretend_build_for_test(version, channel, cx);
@@ -75,10 +78,67 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
     panic!("{id} should be drawn");
 }
 
-/// After an update the page opens once, in a tab of its own after the restored ones, listing
-/// what changed since the version that ran before; the next start doesn't open it again.
+/// A changelog for the tests: 0.4.0 and 0.3.0 have highlights (0.4.0's first with a picture,
+/// `cards`), 0.3.1 and 0.2.0 don't.
+pub(super) const HIGHLIGHTS: &str = "# Changelog
+
+## 0.4.0 (2026-12-10)
+
+### Highlights
+
+- **Cards**: What's new leads with cards <!-- media: cards -->
+- **Top layouts**: Choose how the top of the window looks
+- **Marquee**: Select in the Recycle Bin by dragging
+
+### Features
+
+- What's new leads with cards
+- Choose how the top of the window looks
+- Select in the Recycle Bin by dragging
+- Another feature
+
+### Fixes
+
+- Fix one
+- Fix two
+
+## 0.3.1 (2026-11-20)
+
+### Fixes
+
+- A fix
+
+## 0.3.0 (2026-11-13)
+
+### Highlights
+
+- **Reordering**: Tabs can be reordered by dragging
+
+### Features
+
+- Tabs can be reordered by dragging
+
+### Fixes
+
+- An older fix
+
+## 0.2.0 (2026-11-01)
+
+### Fixes
+
+- The oldest fix
+";
+
+/// Builds in [`HIGHLIGHTS`] as the changelog of every language.
+pub(super) fn use_highlights() {
+    crate::whats_new::set_changelog_for_test(Some(HIGHLIGHTS));
+}
+
+/// After an update to a version with highlights the page opens once, in a tab of its own after
+/// the restored ones, leading with them; the next start doesn't open it again.
 #[gpui::test]
 fn opens_once_after_an_update(cx: &mut TestAppContext) {
+    use_highlights();
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
@@ -89,10 +149,13 @@ fn opens_once_after_an_update(cx: &mut TestAppContext) {
     restart_as(&ws, cx, "0.3.0", Some(Channel::Stable), false);
     assert_eq!(shown_page(cx), Some(t!("whats_new.title").into_owned()));
     assert_eq!(tab_names(cx).len(), 2, "a tab of its own");
-    assert_eq!(
-        page_versions(cx),
-        Some(vec![("0.3.0".to_string(), true)]),
-        "only what changed since 0.2.0, open"
+    assert!(
+        cx.debug_bounds("whats-new-highlight-0").is_some(),
+        "its card"
+    );
+    assert!(
+        cx.debug_bounds("updated-notice").is_none(),
+        "no notice beside it"
     );
     assert_eq!(settings(cx).whats_new_seen.as_deref(), Some("0.3.0"));
 
@@ -106,29 +169,423 @@ fn opens_once_after_an_update(cx: &mut TestAppContext) {
     assert_eq!(shown_page(cx), None, "once per version");
 }
 
-/// Skipped versions are all listed, newest first and open; older ones folded until clicked.
+/// Skipped versions are all listed, newest first: the newest as cards, the ones before folded
+/// until clicked, as lists without cards.
 #[gpui::test]
 fn lists_every_version_since_the_last_one_run(cx: &mut TestAppContext) {
+    use_highlights();
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    change(cx, |s| s.whats_new_seen = Some("0.1.1".into()));
-    restart_as(&ws, cx, "0.3.0", Some(Channel::Stable), false);
+    change(cx, |s| s.whats_new_seen = Some("0.2.0".into()));
+    restart_as(&ws, cx, "0.4.0", Some(Channel::Stable), false);
     assert_eq!(
         page_versions(cx),
         Some(vec![
-            ("0.3.0".to_string(), true),
-            ("0.2.0".to_string(), false)
+            ("0.3.1".to_string(), false),
+            ("0.3.0".to_string(), false)
+        ]),
+        "0.4.0 is its cards; 0.2.0 was the last one run"
+    );
+    click(cx, "whats-new-section-2");
+    assert_eq!(
+        page_versions(cx),
+        Some(vec![
+            ("0.3.1".to_string(), false),
+            ("0.3.0".to_string(), true)
         ])
     );
+    // An older version's highlights aren't cards: its list is as it was written.
+    assert!(
+        cx.debug_bounds("whats-new-highlight-1").is_some(),
+        "0.4.0's second card"
+    );
+    assert!(cx.debug_bounds("whats-new-highlight-3").is_none());
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let lines: Vec<&str> = screen.with_role("Label").map(|n| n.value()).collect();
+    assert!(
+        lines.contains(&"Tabs can be reordered by dragging"),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&"An older fix"), "{lines:?}");
+    assert!(
+        !screen
+            .with_role("Heading")
+            .any(|n| n.label() == "Reordering"),
+        "no card for 0.3.0"
+    );
+}
+
+/// Four highlights: the first large, the other three in one row under it on a wide page; on a
+/// narrow one the row wraps rather than squeezing them below a readable width.
+#[gpui::test]
+fn four_cards_fit_and_wrap_when_narrow(cx: &mut TestAppContext) {
+    crate::whats_new::set_changelog_for_test(Some(
+        "# Changelog\n\n## 0.5.0 (2026-12-10)\n\n### Highlights\n\n- **One**: First\n- **Two**: Second\n- **Three**: Third\n- **Four**: Fourth\n\n### Features\n\n- First\n- Second\n- Third\n- Fourth\n",
+    ));
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(3000.)));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_whats_new(crate::workspace::whats_new_page::Mode::Browse, window, cx);
+    });
+    cx.run_until_parked();
+    let cards = |cx: &mut VisualTestContext| {
+        [
+            "whats-new-highlight-0",
+            "whats-new-highlight-1",
+            "whats-new-highlight-2",
+            "whats-new-highlight-3",
+        ]
+        .map(|card| {
+            cx.debug_bounds(card)
+                .unwrap_or_else(|| panic!("{card} is drawn"))
+        })
+    };
+    let [large, second, third, fourth] = cards(cx);
+    assert!(second.origin.y > large.origin.y, "under the large one");
+    assert_eq!(second.origin.y, third.origin.y, "one row");
+    assert_eq!(third.origin.y, fourth.origin.y, "one row");
+    assert!(fourth.origin.x > third.origin.x && third.origin.x > second.origin.x);
+    assert!(
+        large.size.width > second.size.width * 2.5,
+        "{large:?} {second:?}"
+    );
+
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(3000.)));
+    cx.run_until_parked();
+    let [_, second, _, fourth] = cards(cx);
+    assert!(
+        fourth.origin.y > second.origin.y,
+        "the row wraps when narrow"
+    );
+    assert!(second.size.width >= gpui::px(200.), "{second:?}");
+    crate::whats_new::set_changelog_for_test(None);
+}
+
+/// The newest version's highlights lead as cards (the first large, the next two side by side,
+/// each a group with its title as a heading); the rest of its changes are folded under them,
+/// how many of each kind in the header, without what the cards already say.
+#[gpui::test]
+fn cards_lead_and_the_other_changes_are_folded(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(3000.)));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_whats_new(crate::workspace::whats_new_page::Mode::Browse, window, cx);
+    });
+    cx.run_until_parked();
+
+    let card = |cx: &mut VisualTestContext, i: usize| {
+        cx.debug_bounds(match i {
+            0 => "whats-new-highlight-0",
+            1 => "whats-new-highlight-1",
+            _ => "whats-new-highlight-2",
+        })
+        .unwrap_or_else(|| panic!("card {i} is drawn"))
+    };
+    let (large, second, third) = (card(cx, 0), card(cx, 1), card(cx, 2));
+    assert!(
+        large.size.width > second.size.width * 1.8,
+        "{large:?} {second:?}"
+    );
+    assert_eq!(second.origin.y, third.origin.y, "side by side");
+    assert!(second.origin.y > large.origin.y, "under the large one");
+    assert!(third.origin.x > second.origin.x);
+    // A build without the pictures (this one isn't 0.4.0): no picture, no player.
+    assert!(cx.debug_bounds("whats-new-media-0").is_none());
+
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    for title in ["Cards", "Top layouts", "Marquee"] {
+        assert!(
+            screen.with_role("Heading").any(|n| n.label() == title),
+            "{title} is a heading"
+        );
+        let group = screen
+            .with_role("Group")
+            .find(|n| n.label() == title)
+            .unwrap_or_else(|| panic!("{title} is a group"));
+        assert!(!group.description().is_empty());
+    }
+    let others = format!(
+        "{}, {} · {}",
+        t!("whats_new.others"),
+        t!("whats_new.group_count", heading = "Features", count = "1"),
+        t!("whats_new.group_count", heading = "Fixes", count = "2"),
+    );
+    let header = screen.named(&others);
+    assert_eq!(header.role(), "Button");
+    assert_eq!(header.expanded(), Some(false), "folded");
+    assert!(cx.debug_bounds("whats-new-notes-0").is_none());
+
+    click(cx, "whats-new-section-0");
+    let screen = screen::Screen::read(cx);
+    assert_eq!(screen.named(&others).expanded(), Some(true));
+    let notes = screen
+        .nodes()
+        .find(|n| n.element() == "NamedInteger(\"whats-new-notes\", 0)")
+        .expect("the other changes are shown");
+    let lines: Vec<String> = notes
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Label")
+        .map(|n| n.value().to_owned())
+        .collect();
+    assert_eq!(lines, ["Another feature", "Fix one", "Fix two"]);
+}
+
+/// An update to a version without highlights (a fix release) opens nothing: a notice in the
+/// corner says so, and its button opens the page.
+#[gpui::test]
+fn a_fix_release_only_shows_a_notice(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    change(cx, |s| s.whats_new_seen = Some("0.3.0".into()));
+    restart_as(&ws, cx, "0.3.1", Some(Channel::Stable), false);
+    assert_eq!(shown_page(cx), None, "no tab");
+    assert_eq!(tab_names(cx).len(), 1);
+    assert!(cx.debug_bounds("updated-notice").is_some());
+    screen::connect(cx);
+    screen::Screen::read(cx).named(&t!("whats_new.notice_title", version = "0.3.1"));
+    assert_eq!(settings(cx).whats_new_seen.as_deref(), Some("0.3.1"));
+
+    click(cx, "updated-notice-open");
+    assert_eq!(shown_page(cx), Some(t!("whats_new.title").into_owned()));
+    assert_eq!(
+        page_versions(cx),
+        Some(vec![("0.3.1".to_string(), false)]),
+        "what changed since 0.3.0, folded"
+    );
+    assert!(
+        cx.debug_bounds("whats-new-highlight-0").is_none(),
+        "no cards"
+    );
+    // How many changes it has is in its header.
+    let fixes = t!("whats_new.group_count", heading = "Fixes", count = "1").into_owned();
+    let header = screen::Screen::read(cx)
+        .with_role("Button")
+        .map(|n| n.label().to_owned())
+        .find(|l| l.starts_with("0.3.1 · "))
+        .expect("0.3.1's header");
+    assert!(header.ends_with(&format!(", {fixes}")), "{header}");
+    assert!(cx.debug_bounds("updated-notice").is_none(), "done");
+
+    restart_as(&ws, cx, "0.3.1", Some(Channel::Stable), false);
+    assert!(
+        cx.debug_bounds("updated-notice").is_none(),
+        "once per version"
+    );
+}
+
+/// An update past a feature release to a fix release (0.2.0 to 0.3.1, past 0.3.0) still opens
+/// the page, led by the feature release's cards; every version's list is there, whole.
+#[gpui::test]
+fn an_update_past_a_feature_release_shows_its_cards(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(3000.)));
+    change(cx, |s| s.whats_new_seen = Some("0.2.0".into()));
+    restart_as(&ws, cx, "0.3.1", Some(Channel::Stable), false);
+    assert_eq!(shown_page(cx), Some(t!("whats_new.title").into_owned()));
+    assert!(cx.debug_bounds("updated-notice").is_none());
+    let card = cx
+        .debug_bounds("whats-new-highlight-0")
+        .expect("0.3.0's card");
+    let first = cx
+        .debug_bounds("whats-new-section-0")
+        .expect("0.3.1's header");
+    assert!(card.origin.y < first.origin.y, "the card leads the page");
+    assert_eq!(
+        page_versions(cx),
+        Some(vec![
+            ("0.3.1".to_string(), false),
+            ("0.3.0".to_string(), false)
+        ])
+    );
+    screen::connect(cx);
+    assert!(
+        screen::Screen::read(cx)
+            .with_role("Heading")
+            .any(|n| n.label() == "Reordering"),
+        "0.3.0's card"
+    );
+
     click(cx, "whats-new-section-1");
+    let screen = screen::Screen::read(cx);
+    let notes = screen
+        .nodes()
+        .find(|n| n.element() == "NamedInteger(\"whats-new-notes\", 1)")
+        .expect("0.3.0's list");
+    let lines: Vec<String> = notes
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Label")
+        .map(|n| n.value().to_owned())
+        .collect();
     assert_eq!(
-        page_versions(cx),
-        Some(vec![
-            ("0.3.0".to_string(), true),
-            ("0.2.0".to_string(), true)
-        ])
+        lines,
+        ["Tabs can be reordered by dragging", "An older fix"],
+        "its whole list, the carded change too"
     );
+}
+
+/// The notice's × closes it without opening anything.
+#[gpui::test]
+fn the_notice_can_be_closed(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    change(cx, |s| s.whats_new_seen = Some("0.3.0".into()));
+    restart_as(&ws, cx, "0.3.1", Some(Channel::Stable), false);
+    click(cx, "updated-notice-close");
+    assert!(cx.debug_bounds("updated-notice").is_none());
+    assert_eq!(shown_page(cx), None);
+}
+
+/// The page of an update read before installing it (from its notice) isn't opened again after
+/// restarting into it: only the notice says it was updated.
+#[gpui::test]
+fn a_page_read_before_the_update_only_shows_the_notice(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    change(cx, |s| s.whats_new_seen = Some("0.3.1".into()));
+    cx.update(|_, cx| Workspace::pretend_build_for_test("0.3.1", Some(Channel::Stable), cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| UpdateState::set_for_test(cx, UpdateState::Available(release("0.4.0"))));
+    cx.run_until_parked();
+    click(cx, "update-notice-notes");
+    assert_eq!(settings(cx).whats_new_previewed.as_deref(), Some("0.4.0"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| UpdateState::set_for_test(cx, UpdateState::UpToDate));
+
+    restart_as(&ws, cx, "0.4.0", Some(Channel::Stable), false);
+    assert_eq!(shown_page(cx), None, "already read");
+    assert!(cx.debug_bounds("updated-notice").is_some());
+}
+
+/// "Show what's new after updating" off: neither the page nor the notice.
+#[gpui::test]
+fn turned_off_shows_neither_the_page_nor_the_notice(cx: &mut TestAppContext) {
+    use_highlights();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    change(cx, |s| {
+        s.whats_new_seen = Some("0.3.0".into());
+        s.whats_new_auto = false;
+    });
+    restart_as(&ws, cx, "0.3.1", Some(Channel::Stable), false);
+    assert!(cx.debug_bounds("updated-notice").is_none());
+    restart_as(&ws, cx, "0.4.0", Some(Channel::Stable), false);
+    assert_eq!(shown_page(cx), None);
+    assert!(cx.debug_bounds("updated-notice").is_none());
+    assert_eq!(settings(cx).whats_new_seen.as_deref(), Some("0.4.0"));
+}
+
+/// A small WebP for a card, all one color.
+fn picture() -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(32, 18, image::Rgba([40, 80, 120, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::WebP).unwrap();
+    out.into_inner()
+}
+
+/// Four cards with pictures on a wide page: the first across it, the second tall beside the third
+/// and fourth, each picture the whole card. Narrower, the first stays so and the others are a row
+/// with their text under the picture; narrow, the first's text goes under its picture too. The
+/// layout editor's card opens it.
+#[gpui::test]
+fn cards_with_pictures_follow_the_width(cx: &mut TestAppContext) {
+    crate::whats_new::set_changelog_for_test(Some(
+        "# Changelog\n\n## 0.5.0 (2026-12-10)\n\n### Highlights\n\n- **One**: First (#1) <!-- media: layout-editor -->\n- **Two**: Second <!-- media: two -->\n- **Three**: Third <!-- media: three -->\n- **Four**: Fourth <!-- media: four -->\n\n### Features\n\n- First (#1)\n- Second\n- Third\n- Fourth\n",
+    ));
+    for name in ["layout-editor", "two", "three", "four"] {
+        crate::whats_new::set_media_for_test(name, picture(), picture());
+    }
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(3000.)));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_whats_new(crate::workspace::whats_new_page::Mode::Browse, window, cx);
+    });
+    cx.run_until_parked();
+    let drawn = |cx: &mut VisualTestContext, ids: [&'static str; 4]| {
+        ids.map(|id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+        })
+    };
+    let cards = [
+        "whats-new-highlight-0",
+        "whats-new-highlight-1",
+        "whats-new-highlight-2",
+        "whats-new-highlight-3",
+    ];
+    let pictures = [
+        "whats-new-media-0",
+        "whats-new-media-1",
+        "whats-new-media-2",
+        "whats-new-media-3",
+    ];
+    let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= gpui::px(3.);
+    let [one, two, three, four] = drawn(cx, cards);
+    assert!(two.top() > one.bottom() && near(two.top(), three.top()));
+    assert!(three.left() > two.right() && near(four.left(), three.left()));
+    assert!(four.top() > three.bottom() && near(four.bottom(), two.bottom()));
+    for (card, picture) in [one, two, three, four].into_iter().zip(drawn(cx, pictures)) {
+        assert!(
+            near(card.size.height, picture.size.height),
+            "{card:?} {picture:?}"
+        );
+    }
+    screen::connect(cx);
+    let group = screen::Screen::read(cx)
+        .with_role("Group")
+        .find(|n| n.label() == "One")
+        .map(|n| n.description().to_owned());
+    assert_eq!(group.as_deref(), Some("First"), "no issue numbers");
+
+    cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(3000.)));
+    cx.run_until_parked();
+    let [one, two, three, four] = drawn(cx, cards);
+    assert!(near(two.top(), three.top()) && near(three.top(), four.top()));
+    let [first, second, ..] = drawn(cx, pictures);
+    assert!(near(one.size.height, first.size.height), "{one:?}");
+    assert!(two.size.height > second.size.height + gpui::px(20.));
+
+    cx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(3000.)));
+    cx.run_until_parked();
+    let [one, two, _, four] = drawn(cx, cards);
+    let [first, ..] = drawn(cx, pictures);
+    assert!(one.size.height > first.size.height + gpui::px(20.));
+    assert!(
+        four.top() > two.bottom() && near(four.size.width, two.size.width),
+        "{four:?}"
+    );
+
+    press_as(cx, "Button", &t!("layout.edit"));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("layout-editor").is_some(),
+        "the layout editor is open"
+    );
+    assert_eq!(shown_page(cx), None, "over the folder, with its pane bar");
+    assert_eq!(tab_names(cx).len(), 2, "What's new stays open");
+    crate::whats_new::set_changelog_for_test(None);
 }
 
 /// Not on a first install, not for nightly builds, and not when turned off; the version is
@@ -161,8 +618,8 @@ fn stays_closed_for_a_new_install_nightly_or_when_off(cx: &mut TestAppContext) {
     assert_eq!(settings(cx).whats_new_seen.as_deref(), Some("0.3.0"));
 }
 
-/// Settings › About: "Show" opens every version, the newest open; the switch turns the
-/// automatic page off.
+/// Settings › About: "Show" opens every version, folded, but for the newest when it has
+/// highlights: its cards are on top. The switch turns the automatic page off.
 #[gpui::test]
 fn settings_about_shows_it_and_turns_it_off(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -184,17 +641,39 @@ fn settings_about_shows_it_and_turns_it_off(cx: &mut TestAppContext) {
     let names: Vec<&str> = versions.iter().map(|(v, _)| v.as_str()).collect();
     // Every released version, newest first: what the changelog has, down to the first release
     // (not a fixed list, so a release doesn't break this test).
-    let released: Vec<String> = crate::whats_new::releases("en")
+    let releases = crate::whats_new::releases("en");
+    let on_top = usize::from(releases.first().is_some_and(crate::whats_new::highlighted));
+    let folded: Vec<String> = releases
         .into_iter()
+        .skip(on_top)
         .map(|r| r.version)
         .collect();
-    assert_eq!(names, released);
+    assert_eq!(names, folded);
     assert_eq!(names.last(), Some(&"0.1.0"));
     assert!(names.len() >= 4, "{names:?}");
     assert!(
-        versions[0].1 && !versions[1].1,
-        "newest open, the rest folded"
+        versions.iter().all(|(_, open)| !open),
+        "all folded: {versions:?}"
     );
+}
+
+/// Settings › About: "What's new in this version" and its switch sit right under the update card.
+#[gpui::test]
+fn about_has_whats_new_under_the_update_card(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(3000.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    cx.run_until_parked();
+
+    let update = cx.debug_bounds("update").expect("update card");
+    let link = cx.debug_bounds("whats-new-show").expect("link");
+    let auto = cx.debug_bounds("whats-new-auto").expect("switch");
+    assert!(link.origin.y > update.origin.y, "under the update card");
+    assert!(auto.origin.y > link.origin.y, "then its switch");
 }
 
 /// What `update_page::open_url` was asked to open (tests open no browser).
@@ -303,63 +782,82 @@ fn update_notice_shows_the_notes_and_can_be_closed(cx: &mut TestAppContext) {
     );
 }
 
+/// The lines of the first notes the page shows, as a screen reader reads them: `(role, text)`,
+/// a heading or a line of text.
+fn first_notes(cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    let screen = screen::Screen::read(cx);
+    let Some(notes) = screen
+        .nodes()
+        .find(|n| n.element() == "NamedInteger(\"whats-new-notes\", 0)")
+    else {
+        return Vec::new();
+    };
+    notes
+        .descendants()
+        .into_iter()
+        .filter(|n| matches!(n.role(), "Heading" | "Label"))
+        .map(|n| {
+            // A label's text is in its value (see `A11yExt::a11y_text`).
+            let text = if n.value().is_empty() {
+                n.label()
+            } else {
+                n.value()
+            };
+            (n.role().to_owned(), text.to_owned())
+        })
+        .collect()
+}
+
 /// The notes the page shows first for an update to 0.4.0 in a Traditional Chinese UI, when the
-/// changelog fetch gives `fetched`.
-fn update_notes_with(
-    cx: &mut TestAppContext,
-    fetched: Option<&str>,
-) -> Vec<crate::whats_new::Block> {
+/// changelog fetch gives `fetched`, as [`first_notes`] reads them.
+fn update_notes_with(cx: &mut TestAppContext, fetched: Option<&str>) -> Vec<(String, String)> {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.update(|_, cx| Workspace::pretend_build_for_test("0.3.0", Some(Channel::Stable), cx));
     rust_i18n::set_locale("zh-TW");
     crate::whats_new::set_localized_changelog_for_test(fetched);
     cx.update(|_, cx| UpdateState::set_for_test(cx, UpdateState::Available(release("0.4.0"))));
     cx.run_until_parked();
+    screen::connect(cx);
     click(cx, "update-notice-notes");
-    let page = ws.update(cx, |ws, _| ws.whats_new_for_test()).unwrap();
     // The fetch runs on its own thread: give it time to answer. Without a translation nothing
     // changes, so that case just waits the same while.
-    let english = page.update(cx, |p, _| p.first_notes_for_test());
+    let english = first_notes(cx);
+    assert!(!english.is_empty(), "the page shows the notes");
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut notes = english.clone();
     while std::time::Instant::now() < deadline && (fetched.is_none() || notes == english) {
-        cx.run_until_parked();
-        notes = page.update(cx, |p, _| p.first_notes_for_test());
+        notes = first_notes(cx);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     rust_i18n::set_locale("en");
     notes
 }
 
+fn line(role: &str, text: &str) -> (String, String) {
+    (role.to_owned(), text.to_owned())
+}
+
 /// The GitHub release body is English; with a translated UI the page swaps in that language's
 /// changelog section once it is fetched.
 #[gpui::test]
 fn an_update_shows_its_notes_in_the_ui_language(cx: &mut TestAppContext) {
-    use crate::whats_new::Block;
     let zh = "# 變更記錄
 
 ## 0.4.0 (2026-11-20)\n\n### 修正\n\n- 修好圖示\n";
     assert_eq!(
         update_notes_with(cx, Some(zh)),
-        [
-            Block::Heading("修正".into()),
-            Block::Item("修好圖示".into())
-        ]
+        [line("Heading", "修正"), line("Label", "修好圖示")]
     );
 }
 
 /// A failed fetch (or a changelog without the version) leaves the English release notes.
 #[gpui::test]
 fn the_english_notes_stay_when_the_translation_cant_be_fetched(cx: &mut TestAppContext) {
-    use crate::whats_new::Block;
     assert_eq!(
         update_notes_with(cx, None),
-        [
-            Block::Heading("Features".into()),
-            Block::Item("Something new".into())
-        ]
+        [line("Heading", "Features"), line("Label", "Something new")]
     );
 }
 
@@ -390,13 +888,6 @@ fn corner_cards_stay_in_the_corner_with_motion_on(cx: &mut TestAppContext) {
     };
     cx.update(|_, cx| UpdateState::set_for_test(cx, UpdateState::Available(release("0.4.0"))));
     in_corner(cx, "update-notice");
-    cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |s, cx| {
-            s.set_first_run_for_test(true);
-            cx.notify();
-        });
-    });
-    in_corner(cx, "welcome");
     crate::motion::force_for_test(false);
 }
 

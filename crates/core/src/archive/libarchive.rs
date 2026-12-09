@@ -12,7 +12,7 @@
 
 use super::{
     ArchiveError, ArchiveItem, ArchiveKind, ArchiveListing, ExtractOptions, ExtractProgress,
-    ExtractSummary, SystemReaderError, cancelled, display_name, rar_volumes, safe_relative_path,
+    ExtractSummary, Places, SystemReaderError, cancelled, display_name, rar_volumes,
     write_new_file,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -438,6 +438,7 @@ pub(super) fn extract(
         .map(|m| m.len())
         .sum();
     let mut reader = Reader::open(api, kind, &volumes, opts.decode_legacy)?;
+    let places = Places::new(dest);
     let mut summary = ExtractSummary::default();
     let mut progress = ExtractProgress {
         total,
@@ -451,7 +452,7 @@ pub(super) fn extract(
             summary.cancelled = true;
             return Ok(summary);
         }
-        let Some(rel) = safe_relative_path(&header.name, opts.decode_legacy) else {
+        let Some(rel) = places.relative(&header.name, opts.decode_legacy) else {
             summary.skipped_unsafe += 1;
             continue;
         };

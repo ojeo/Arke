@@ -7129,9 +7129,9 @@ limitations under the License.
 
 Used by:
 
+- accesskit_windows 0.34.0 (https://github.com/AccessKit/accesskit)
 - accesskit 0.24.1 (https://github.com/AccessKit/accesskit)
 - accesskit_consumer 0.38.0 (https://github.com/AccessKit/accesskit)
-- accesskit_windows 0.34.0 (https://github.com/AccessKit/accesskit)
 - anyhow 1.0.104 (https://github.com/dtolnay/anyhow)
 - arraydeque 0.5.1 (https://github.com/andylokandy/arraydeque)
 - constant_time_eq 0.6.1 (https://codeberg.org/cesarb/constant_time_eq)
@@ -7183,7 +7183,7 @@ Used by:
 - serde_core 1.0.229 (https://github.com/serde-rs/serde)
 - serde_derive 1.0.229 (https://github.com/serde-rs/serde)
 - serde_derive_internals 0.30.0 (https://github.com/serde-rs/serde)
-- serde_json 1.0.154 (https://github.com/serde-rs/json)
+- serde_json 1.0.157 (https://github.com/serde-rs/json)
 - serde_urlencoded 0.7.1 (https://github.com/nox/serde_urlencoded)
 - simdutf8 0.1.5 (https://github.com/rusticstuff/simdutf8)
 - svg_fmt 0.4.5 (https://github.com/nical/rust_debug)

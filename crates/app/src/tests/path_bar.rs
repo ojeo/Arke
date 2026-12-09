@@ -1,6 +1,7 @@
 //! GPUI tests: the path bar: typed paths, suggestions, its menu and commands.
 
 use super::*;
+use crate::settings::SettingsStore;
 
 /// Whether a path is being typed: the address bar holds a text field in place of the folder's
 /// levels, as a screen reader finds it.
@@ -12,6 +13,22 @@ pub(super) fn editing_path(cx: &mut VisualTestContext) -> bool {
         .with_role("Toolbar")
         .filter(|bar| bar.label() == address)
         .any(|bar| bar.descendants().iter().any(|n| n.role() == "TextInput"))
+}
+
+/// The folder levels the address bar shows, left to right, as a screen reader reads them (the
+/// links in it; the levels folded into "…" aren't among them).
+pub(super) fn crumbs(cx: &mut VisualTestContext) -> Vec<String> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let address = t!("a11y.address");
+    screen
+        .in_order()
+        .into_iter()
+        .filter(|bar| bar.role() == "Toolbar" && bar.label() == address)
+        .flat_map(|bar| bar.descendants())
+        .filter(|n| n.role() == "Link")
+        .map(|n| n.label().to_owned())
+        .collect()
 }
 
 #[gpui::test]
@@ -66,7 +83,6 @@ fn path_bar_suggests_folders(cx: &mut TestAppContext) {
 /// as path, edit address and clear history.
 #[gpui::test]
 fn copy_as_path_and_the_path_bar_menu(cx: &mut TestAppContext) {
-    use crate::settings::SettingsStore;
     let fs = FakeFs::new();
     fs.insert_dir(r"\\nas\share", vec![file("a.txt", 1), file("b.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
@@ -179,6 +195,123 @@ fn typing_a_command_in_the_path_bar_runs_it_here(cx: &mut TestAppContext) {
     assert_eq!(ran(&shell).len(), 2);
 }
 
+/// #504: a place only File Explorer shows (a Control Panel page typed as Explorer shows it, a
+/// `shell:` folder, a `::{CLSID}` object) is handed to File Explorer as typed; the folder stays.
+/// Names that are in this folder never ask the shell.
+#[gpui::test]
+fn shell_places_typed_in_the_path_bar_open_in_file_explorer(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![dir("docs")]);
+    fs.insert_dir(r"C:\p\docs", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let panel = r"Control Panel\Network and Internet\Network Connections";
+    shell.namespace_paths.lock().push(panel.to_owned());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    let opened = |shell: &FakeShell| shell.namespace_opened.lock().clone();
+
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(panel);
+    cx.simulate_keystrokes("enter");
+    wait_shell("control panel page", || opened(&shell).len() == 1);
+    assert_eq!(opened(&shell), [panel]);
+    assert!(!super::path_bar::editing_path(cx));
+
+    let games = "shell:::{ED228FDF-9EA8-4870-83B1-96B02CFE0D52}";
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(games);
+    cx.simulate_keystrokes("enter");
+    wait_shell("shell object", || opened(&shell).len() == 2);
+    assert_eq!(opened(&shell)[1], games);
+
+    // The bare object, as Explorer's address bar takes it, is opened as `shell:` + it.
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input("::{ED228FDF-9EA8-4870-83B1-96B02CFE0D52}");
+    cx.simulate_keystrokes("enter");
+    wait_shell("bare object", || opened(&shell).len() == 3);
+    assert_eq!(opened(&shell)[2], games);
+
+    // A folder here is still opened here, and the shell is not asked.
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input("docs");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "enter docs", loaded(r"C:\p\docs"));
+    assert_eq!(opened(&shell).len(), 3);
+}
+
+/// The path bar's list of recent locations: Alt+Down in the box (or the button at the bar's end)
+/// opens the folders visited or typed lately, newest first and each once, the keyboard on the
+/// list; Enter on one goes there; its last row forgets them all.
+#[gpui::test]
+fn the_path_bar_lists_recent_locations(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    for dir in [r"C:\a", r"C:\b", r"C:\c"] {
+        fs.insert_many(dir, 1);
+    }
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    // The settings keep spellings apart; the list shows a place once.
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.recent = [r"C:\c", r"C:\b", r"c:\B\", r"C:\a"]
+                        .map(PathBuf::from)
+                        .to_vec();
+                },
+                cx,
+            );
+        });
+    });
+    let rows = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
+        view.update(cx, |v, _| v.path_popup_rows_for_test())
+            .map(|rows| rows.into_iter().map(|row| row.0).collect::<Vec<_>>())
+    };
+
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_keystrokes("alt-down");
+    cx.run_until_parked();
+    assert_eq!(
+        rows(&view, cx),
+        Some(vec![
+            r"C:\c".to_owned(),
+            r"C:\b".to_owned(),
+            r"C:\a".to_owned(),
+            t!("menu.clear_history").into_owned(),
+        ])
+    );
+    assert!(
+        !super::path_bar::editing_path(cx),
+        "the list takes the keyboard from the box"
+    );
+
+    // Down to the second row, Enter: there.
+    cx.simulate_keystrokes("down down enter");
+    wait_until(cx, &view, "a recent folder", loaded(r"C:\b"));
+    assert_eq!(rows(&view, cx), None, "the list closed");
+
+    // F4 opens it too; the last row forgets the locations.
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_keystrokes("f4");
+    cx.run_until_parked();
+    assert_eq!(rows(&view, cx).map(|r| r.len()), Some(4));
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .recent
+                .is_empty()
+        );
+    });
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_keystrokes("alt-down");
+    cx.run_until_parked();
+    assert_eq!(rows(&view, cx), Some(Vec::new()), "nothing to list");
+}
+
 /// #479: Home has the path bar too, reading "Home". Ctrl+L there edits it with an empty box and
 /// Home stays; Esc gives the keyboard back to Home with nothing changed; a click on the bar's
 /// blank end edits it as on a folder; a path typed there and Enter opens it in this tab, Home
@@ -198,8 +331,7 @@ fn home_has_the_path_bar(cx: &mut TestAppContext) {
         }
     };
     let page = shown_page;
-    let stop =
-        |cx: &mut VisualTestContext| cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx));
+    let stop = super::sidebar_keys::keyboard_stop;
     let editing = editing_path;
     let home = Some(t!("home.title").into_owned());
 

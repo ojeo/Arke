@@ -305,6 +305,54 @@ fn the_menu_and_drag_take_a_selection_from_two_folders(cx: &mut TestAppContext) 
     assert_eq!(selected(&view, cx), ["report_top.txt"]);
 }
 
+/// A drop on a folder found goes into that folder; a file found takes none, and neither does the
+/// list itself (it used to put the files in the folder that was searched).
+#[gpui::test]
+fn a_drop_on_results_goes_only_into_a_folder_found(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point, px};
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\s", vec![dir("sub"), file("x_top.txt", 1)]);
+    fs.insert_dir(r"C:\s\sub", vec![dir("x_folder"), file("x_low.txt", 1)]);
+    fs.insert_dir(r"C:\s\sub\x_folder", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = search(cx, fs, Arc::clone(&shell), "x_", 3);
+    let folder = hit_index(&view, cx, r"sub\x_folder");
+    let low = hit_index(&view, cx, r"sub\x_low.txt");
+    let top = hit_index(&view, cx, "x_top.txt");
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.drop_dir_for_test(folder),
+            Some((PathBuf::from(r"C:\s\sub\x_folder"), true))
+        );
+        assert_eq!(v.drop_dir_for_test(top), None);
+    });
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let mut drag = |from: usize, to: f32| {
+        let at = |n: f32| point(bounds.left() + px(60.), bounds.top() + row * (n + 0.5));
+        let start = at(f32::from(u16::try_from(from).unwrap()));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for end in [start + point(px(20.), px(2.)), at(to)] {
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(at(to), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let row_of = |ix: usize| f32::from(u16::try_from(ix).unwrap());
+    drag(low, row_of(top));
+    drag(low, 6.);
+    assert!(shell.ops().is_empty(), "{:?}", shell.ops());
+    drag(top, row_of(folder));
+    wait_shell("moved into the folder found", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\s\x_top.txt")],
+            dest: PathBuf::from(r"C:\s\sub\x_folder"),
+        }]
+    );
+}
+
 /// "Add to shelf" puts every selected hit on the shelf.
 #[gpui::test]
 fn the_shelf_takes_every_selected_result(cx: &mut TestAppContext) {
@@ -383,4 +431,107 @@ fn double_click_on_location_opens_the_folder(cx: &mut TestAppContext) {
         assert_eq!(selected_name(v).as_deref(), Some("plan.txt"));
     });
     assert_eq!(shell.opened.lock().len(), 1, "the file didn't open again");
+}
+
+/// #487, #695: a search result's menu has "Open file location" (its folder here, with it
+/// selected) and "Open file location in new tab".
+#[gpui::test]
+fn a_result_menu_has_open_file_location(cx: &mut TestAppContext) {
+    let here = t!("menu.open_file_location").into_owned();
+    let new_tab = t!("menu.open_file_location_new_tab").into_owned();
+    let (view, cx) = search(cx, same_names(), Arc::default(), "report", 3);
+    let docs = hit_index(&view, cx, r"docs\report.txt");
+
+    right_click(&view, cx, Some(docs));
+    let labels = menu_labels(&view, cx).expect("a menu is open");
+    assert!(labels.contains(&here), "{labels:?}");
+    assert!(labels.contains(&new_tab), "{labels:?}");
+    run_command(&view, cx, MenuCommand::OpenHitLocation);
+    wait_until(cx, &view, "the hit's folder", loaded(r"C:\s\docs"));
+    view.update(cx, |v, _| {
+        assert!(!v.search.mode, "the results are left");
+        assert_eq!(selected_names(v), ["report.txt"]);
+    });
+}
+
+/// With several hits selected only the new-tab row is offered: one tab can't hold two folders.
+#[gpui::test]
+fn several_results_offer_only_the_new_tab_location(cx: &mut TestAppContext) {
+    let here = t!("menu.open_file_location").into_owned();
+    let new_tab = t!("menu.open_file_location_new_tab").into_owned();
+    let (view, cx) = search(cx, same_names(), Arc::default(), "report", 3);
+    select_both_reports(&view, cx);
+    let notes = hit_index(&view, cx, r"notes\report.txt");
+    right_click(&view, cx, Some(notes));
+    let labels = menu_labels(&view, cx).expect("a menu is open");
+    assert!(!labels.contains(&here), "{labels:?}");
+    assert!(labels.contains(&new_tab), "{labels:?}");
+}
+
+/// #487, #695: "Open file location in new tab" opens one tab per folder of the selected hits, each
+/// with its hits selected; a hit in the folder that was searched leaves the results in place.
+#[gpui::test]
+fn open_file_location_in_new_tab_opens_each_folder(cx: &mut TestAppContext) {
+    let (ws, cx) = setup_workspace(cx, same_names(), r"C:\s");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\s"));
+    cx.dispatch_action(FocusSearch);
+    cx.simulate_input("report");
+    wait_until(cx, &view, "search results", |v| final_hits(v).len() == 3);
+    cx.simulate_keystrokes("down ctrl-a");
+    assert_eq!(selected(&view, cx).len(), 3);
+    let notes = hit_index(&view, cx, r"notes\report.txt");
+
+    right_click(&view, cx, Some(notes));
+    run_command(&view, cx, MenuCommand::OpenHitLocationInNewTab);
+    let views: Vec<Entity<Explorer>> = ws.update(cx, |ws, _| ws.tab_views().cloned().collect());
+    assert_eq!(
+        views.len(),
+        3,
+        "the opener and one tab for each other folder"
+    );
+    let shown = |path: &str| {
+        views
+            .iter()
+            .find(|v| v.read_with(cx, |e, _| e.display_path() == Some(Path::new(path))))
+            .cloned()
+            .unwrap_or_else(|| panic!("a tab on {path}"))
+    };
+    let docs = shown(r"C:\s\docs");
+    let notes = shown(r"C:\s\notes");
+    wait_until(cx, &docs, "docs shown", |v| {
+        loaded(r"C:\s\docs")(v) && selected_names(v) == ["report.txt"]
+    });
+    wait_until(cx, &notes, "notes shown", |v| {
+        loaded(r"C:\s\notes")(v) && selected_names(v) == ["report.txt"]
+    });
+    // The searched folder itself: the opener's tab leaves the results with its hit selected.
+    wait_until(cx, &view, "the searched folder", |v| {
+        loaded(r"C:\s")(v) && !v.search.mode && selected_names(v) == ["report_top.txt"]
+    });
+}
+
+/// Past the limit the folders are left out: a select-all over a whole drive opens a few tabs.
+#[gpui::test]
+fn open_file_location_in_new_tab_stops_at_the_limit(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let folders: Vec<_> = (0..12).map(|n| dir(&format!("d{n:02}"))).collect();
+    fs.insert_dir(r"C:\s", folders);
+    for n in 0..12 {
+        fs.insert_dir(
+            format!(r"C:\s\d{n:02}"),
+            vec![file(&format!("report{n:02}.txt"), 1)],
+        );
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\s");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\s"));
+    cx.dispatch_action(FocusSearch);
+    cx.simulate_input("report");
+    wait_until(cx, &view, "search results", |v| final_hits(v).len() == 12);
+    cx.simulate_keystrokes("down ctrl-a");
+    right_click(&view, cx, Some(0));
+    run_command(&view, cx, MenuCommand::OpenHitLocationInNewTab);
+    let tabs = ws.update(cx, |ws, _| ws.tab_views().count());
+    assert_eq!(tabs, 1 + crate::explorer::search_select::MAX_LOCATION_TABS);
 }

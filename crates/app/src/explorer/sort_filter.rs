@@ -9,8 +9,6 @@ use arke_core::filter::filter_by_query;
 use arke_core::index_query::{Clock, Query};
 use arke_core::service::resort;
 use arke_core::{Entry, SortColumn, SortSpec};
-#[cfg(test)]
-use gpui::App;
 use gpui::{Context, Entity, Focusable, ScrollStrategy, Window};
 
 use super::filters::{FilterKey, Filtered};
@@ -25,16 +23,21 @@ use crate::text_input::{InputEvent, TextInput};
 /// well under 1 ms).
 const INLINE_SORT_MAX: usize = 1_000;
 
-/// Returns a sorted copy. When sorting by size, `dir_sizes` supplies folder sizes.
-fn sort_entries(
-    entries: &[Entry],
-    spec: SortSpec,
-    dir_sizes: Option<&std::collections::HashMap<Arc<str>, u64>>,
-) -> Vec<Entry> {
-    match dir_sizes {
-        Some(sizes) => spec.sorted_with_dir_sizes(entries, sizes),
-        None => resort(entries, spec),
+/// What a sort needs besides the entries: folder sizes (by name) for a size sort, and pictures'
+/// pixel counts (by name) for a Dimensions sort.
+#[derive(Default)]
+struct SortExtras {
+    dir_sizes: Option<Arc<std::collections::HashMap<Arc<str>, u64>>>,
+    pixels: Option<std::collections::HashMap<Arc<str>, u64>>,
+}
+
+/// Returns a sorted copy. When sorting by size, `extras` supplies folder sizes; by Dimensions,
+/// pixel counts.
+fn sort_entries(entries: &[Entry], spec: SortSpec, extras: &SortExtras) -> Vec<Entry> {
+    if extras.dir_sizes.is_none() && extras.pixels.is_none() {
+        return resort(entries, spec);
     }
+    spec.sorted_with_extras(entries, extras.dir_sizes.as_deref(), extras.pixels.as_ref())
 }
 
 impl Explorer {
@@ -47,7 +50,9 @@ impl Explorer {
     /// The order the list is kept in: the chosen sort, plus the date sections while the list is
     /// grouped by a date with folders kept apart, so folders go into their date's section (#286).
     pub(crate) fn list_sort(&self) -> SortSpec {
-        let grouped = self.group_rows && self.view_mode != ViewMode::Columns;
+        // The photo wall has no sections: its timeline runs over the list instead (#289).
+        let grouped = self.group_rows
+            && !matches!(self.view_mode, ViewMode::Columns | ViewMode::Photos);
         let spec = SortSpec {
             sections: grouped.then(|| groups::day_buckets(self.services.shell.as_ref())),
             ..self.sort
@@ -90,11 +95,37 @@ impl Explorer {
             .sort
             .uses(SortColumn::Type)
             .then(arke_core::format::type_names_version);
+        // Picture sizes: only once every header is read, so the rows reorder once and don't jump
+        // as the sizes come in (`explorer/dimensions.rs`).
+        let want_pixels = self
+            .sort
+            .uses(SortColumn::Dimensions)
+            .then(|| {
+                self.dimensions
+                    .sort_revision(model.generation, model.version)
+            })
+            .flatten();
+        let have_pixels = self
+            .resort
+            .pixels
+            .filter(|o| (o.0, o.1) == (model.generation, model.version))
+            .map(|o| o.2);
         let list_sort = self.list_sort();
-        let key = (model.generation, model.version, list_sort, want, want_type);
-        // Column and direction already match; only folder sizes (or type names) are out of date.
+        let key = (
+            model.generation,
+            model.version,
+            list_sort,
+            want,
+            want_type,
+            want_pixels,
+        );
+        // Column and direction already match; only folder sizes (or type names, or picture sizes)
+        // are out of date.
         let only_sizes = model.sorted_by == list_sort;
-        if (only_sizes && have == want && self.resort.type_names == want_type)
+        if (only_sizes
+            && have == want
+            && have_pixels == want_pixels
+            && self.resort.type_names == want_type)
             || self.resort.inflight == Some(key)
         {
             return;
@@ -117,12 +148,16 @@ impl Explorer {
             return;
         }
         let spec = list_sort;
-        let sizes = want.map(|_| self.folder_sizes.snapshot());
+        let extras = SortExtras {
+            dir_sizes: want.map(|_| self.folder_sizes.snapshot()),
+            pixels: want_pixels.map(|_| self.dimensions.pixel_counts()),
+        };
+        let revs = (want, want_type, want_pixels);
         let (generation, version) = (model.generation, model.version);
         if only_sizes && model.entries.len() <= INLINE_SORT_MAX {
             // Small lists sort inline (under 1 ms) so a refresh doesn't briefly show name order.
-            let sorted = sort_entries(&model.entries, spec, sizes.as_deref());
-            self.apply_sorted(sorted, spec, want, want_type, cx);
+            let sorted = sort_entries(&model.entries, spec, &extras);
+            self.apply_sorted(sorted, spec, revs, cx);
             return;
         }
         self.resort.inflight = Some(key);
@@ -130,7 +165,7 @@ impl Explorer {
         self.resort.task = Some(cx.spawn(async move |this, cx| {
             let sorted = cx
                 .background_executor()
-                .spawn(async move { sort_entries(&entries, spec, sizes.as_deref()) })
+                .spawn(async move { sort_entries(&entries, spec, &extras) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.resort.inflight = None;
@@ -139,7 +174,7 @@ impl Explorer {
                     && model.version == version
                     && this.list_sort() == spec
                 {
-                    this.apply_sorted(sorted, spec, want, want_type, cx);
+                    this.apply_sorted(sorted, spec, revs, cx);
                     // The user changed the sort: keep the selected item on screen. Don't scroll
                     // when only folder sizes arrived.
                     if !only_sizes && let Some(ix) = this.cursor {
@@ -152,13 +187,13 @@ impl Explorer {
         }));
     }
 
-    /// Swaps in the sorted list. `sizes_rev` is the folder size version used (`None` if unused).
+    /// Swaps in the sorted list. `revs` are the versions of what the sort used: folder sizes, system
+    /// type names and picture sizes (`None` if unused).
     fn apply_sorted(
         &mut self,
         sorted: Vec<Entry>,
         spec: SortSpec,
-        sizes_rev: Option<u64>,
-        type_rev: Option<u32>,
+        (sizes_rev, type_rev, pixels_rev): (Option<u64>, Option<u32>, Option<u64>),
         cx: &mut Context<Self>,
     ) {
         let Some(model) = self.model.as_mut() else {
@@ -167,6 +202,11 @@ impl Explorer {
         model.replace_sorted(Arc::new(sorted), spec);
         self.resort.type_names = type_rev;
         self.resort.sizes = sizes_rev.map(|rev| (model.generation, model.version, rev));
+        self.resort.pixels = pixels_rev.map(|rev| (model.generation, model.version, rev));
+        if pixels_rev.is_some() {
+            // Same pictures, a new version of the listing: their sizes are all still known.
+            self.dimensions.ordered(model.generation, model.version);
+        }
         self.ensure_filtered(cx);
         self.resolve_cursor();
         self.keep_arrival_in_view();
@@ -303,7 +343,7 @@ impl Explorer {
         }
         if let Some(view) = self.view() {
             self.selection.retain_visible(&view);
-            self.press.narrow_to = None;
+            self.press.on_release = None;
         }
     }
 
@@ -326,6 +366,12 @@ impl Explorer {
                 }
             }
             InputEvent::Confirm => {
+                // In the empty box: into the search panel, so the scope and filters are reached
+                // without Tab stopping there (#795).
+                if self.query.is_empty() && self.filter_input.read(cx).text().is_empty() {
+                    self.enter_panel(window, cx);
+                    return;
+                }
                 // On "Similar results": opens or closes them.
                 if self.search.mode && self.similar_focused() {
                     self.toggle_similar(cx);
@@ -354,6 +400,13 @@ impl Explorer {
                 }
             }
             InputEvent::Cancel => {
+                // The search box in the path box (tabs in the title bar): Esc empties it first and
+                // keeps it, as a query keeps it there; Esc in the empty box brings the path back.
+                if self.display.search_in_path && self.search_held() {
+                    self.reset_filter(cx);
+                    cx.notify();
+                    return;
+                }
                 self.reset_filter(cx);
                 window.focus(&self.list_focus, cx);
                 cx.notify();
@@ -362,6 +415,15 @@ impl Explorer {
     }
 
     pub(super) fn on_query_changed(&mut self, cx: &mut Context<Self>) {
+        // The first character: the scope chosen with the box empty starts searching (#795).
+        if let Some(scope) = self.search.waiting
+            && !self.nothing_to_search()
+        {
+            self.set_scope(scope, cx);
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+            return;
+        }
         if self.search.mode {
             self.update_search(cx);
         } else {
@@ -380,6 +442,12 @@ impl Explorer {
         }
         self.query.clear();
         self.filter_terms.clear();
+        // A scope still waiting for the first character goes too, with its "Search in this
+        // folder" root.
+        if self.search.waiting.take().is_some() {
+            self.search.within = None;
+            self.refresh_placeholders(&rust_i18n::locale(), cx);
+        }
         self.set_search_mode(false, cx);
         self.ensure_filtered(cx);
     }
@@ -413,10 +481,37 @@ impl Explorer {
             .is_focused(window);
         if in_box && self.scope() != scope::Scope::Here {
             self.set_scope(scope::Scope::Here, cx);
-        } else if !in_box && self.scope() == scope::Scope::Here {
-            // Opening the box: where the setting says to search (#513). A search already
-            // running stays where it is.
-            let wanted = SettingsStore::global(cx).read(cx).settings.search_default;
+        }
+        self.enter_search_box(in_box, window, cx);
+    }
+
+    /// Which scope an empty search box opens on, the one decision every way into the box shares
+    /// (Ctrl+F, F6, the magnifier, a click on the box): the setting's (#513, #896), unless the box
+    /// is being typed in already (`in_box`) or holds a query or a scope, which stay.
+    pub(crate) fn scope_on_entering(&self, in_box: bool, cx: &gpui::App) -> Option<scope::Scope> {
+        if in_box
+            || self.scope() != scope::Scope::Here
+            || !self.query.is_empty()
+            || !self.filter_terms.is_empty()
+        {
+            return None;
+        }
+        let wanted = SettingsStore::try_global(cx)?
+            .read(cx)
+            .settings
+            .search_default;
+        (wanted != scope::Scope::Here).then_some(wanted)
+    }
+
+    /// Puts the keyboard in the search box, on the scope [`Self::scope_on_entering`] picks.
+    /// `in_box`: the box was being typed in before this.
+    pub(crate) fn enter_search_box(
+        &mut self,
+        in_box: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(wanted) = self.scope_on_entering(in_box, cx) {
             self.set_scope(wanted, cx);
         }
         self.focus_filter_input(window, cx);
@@ -448,21 +543,13 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = if self.search.mode {
-            scope::Scope::Here
-        } else {
+        let next = if self.scope() == scope::Scope::Here {
             scope::Scope::Subfolders
+        } else {
+            scope::Scope::Here
         };
         self.set_scope(next, cx);
         self.focus_filter_input(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn filter_focused_for_test(&self, window: &Window, cx: &App) -> bool {
-        self.filter_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
     }
 
     pub(super) fn focus_filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {

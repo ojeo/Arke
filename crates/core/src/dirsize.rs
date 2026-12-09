@@ -697,9 +697,10 @@ pub fn listed_to_end(err: &std::io::Error) -> bool {
 ///
 /// The listing is the search index's, which doesn't go into some folders
 /// ([`crate::index::descends_into`]: hidden system folders such as `C:\Windows\Installer`, the
-/// recycle bin): those are walked with `fs` afterwards (a few small folders). `Unsupported` when
-/// `dir` is one of them or inside one: walk it instead. Both after the whole listing
-/// ([`listed_to_end`]).
+/// recycle bin): those are walked with `fs` afterwards (a few small folders). Cloud placeholder
+/// folders are walked the same way, as [`usage`] counts them, though the listing has their
+/// items ([`crate::index::lists_into`]). `Unsupported` when `dir` is one of them or inside one:
+/// walk it instead. Both after the whole listing ([`listed_to_end`]).
 ///
 /// The service lists other people's profile folders (`profiles`) without their contents: those
 /// below `dir` are walked too, so what the user can read counts (`C:\Users\Default`) and the rest
@@ -809,6 +810,12 @@ pub fn usage_from_listing(
                         } else if descends && profiles.hides(&item.name) {
                             unlisted.push((ix, here_slot));
                         }
+                    }
+                    if !descends {
+                        // Walked afterwards: what the listing has inside it (a cloud placeholder
+                        // folder's items) isn't counted twice.
+                        here_slot = OUT;
+                        here_level = OFF;
                     }
                     dirs.insert(ix, (item.parent, item.name));
                 } else {
@@ -1004,6 +1011,37 @@ mod tests {
             .unwrap_err();
         assert_eq!(stopped.kind(), std::io::ErrorKind::Interrupted);
         assert!(!listed_to_end(&stopped));
+    }
+
+    /// The file table listing has what is in a cloud placeholder folder (OneDrive), which is
+    /// still walked as before: nothing in it is counted twice, and the count matches a walk
+    /// (#827).
+    #[test]
+    fn cloud_folders_in_the_file_table_count_once() {
+        use crate::journal::FakeJournal;
+        const CLOUD_DIR: u32 = 0x10 | 0x400 | 0x40_0000;
+        let online_only =
+            |name: &str, size| Entry::new(name, EntryKind::File, size, None, 0x400 | 0x40_0000);
+        let cloud_dir = |name: &str| Entry::new(name, EntryKind::Dir, 0, None, CLOUD_DIR);
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\", vec![dir("w")]);
+        fs.insert_dir(r"C:\w", vec![file("a.txt", 10), cloud_dir("OneDrive")]);
+        fs.insert_dir(
+            r"C:\w\OneDrive",
+            vec![online_only("doc.docx", 5000), cloud_dir("sub")],
+        );
+        fs.insert_dir(r"C:\w\OneDrive\sub", vec![file("deep.txt", 7)]);
+        let journal = FakeJournal::new(1);
+        journal.set_listing_from(&*fs, r"C:\");
+        let cancel = AtomicBool::new(false);
+        let walked = usage(&*fs, Path::new(r"C:\w"), 4096, &cancel, &mut |_| {}).unwrap();
+        let listed =
+            usage_from_listing(&*journal, &*fs, Path::new(r"C:\w"), 4096, None, &cancel).unwrap();
+        assert_eq!(listed, walked);
+        assert_eq!(
+            (listed.usage.bytes, listed.usage.folders),
+            (10 + 5000 + 7, 2)
+        );
     }
 
     /// The service lists other people's profile folders without contents (`Default` too): a

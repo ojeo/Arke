@@ -30,6 +30,33 @@ fn bounds(cx: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
         .unwrap_or_else(|| panic!("{id} should be drawn"))
 }
 
+/// The preview pane's Info list as a screen reader reads it: each row's label and value, in
+/// order. A row is read as one line, "Size: 12 B".
+pub(super) fn info_rows(cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .in_order()
+        .into_iter()
+        .filter(|n| {
+            n.role() == "Label"
+                && n.json()["element_id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("\"pane-info-row\""))
+        })
+        .filter_map(|n| {
+            let (label, value) = n.value().split_once(": ")?;
+            Some((label.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// The value of the Info list's row labelled `label`, as a screen reader reads it.
+pub(super) fn info_value(cx: &mut VisualTestContext, label: &str) -> Option<String> {
+    info_rows(cx)
+        .into_iter()
+        .find_map(|(l, value)| (l == label).then_some(value))
+}
+
 /// The labels of the Info list, in order.
 fn labels(rows: &[(String, String)]) -> Vec<&str> {
     rows.iter().map(|(label, _)| label.as_str()).collect()
@@ -56,7 +83,7 @@ fn narrow_preview_pane_shows_every_detail_in_full(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.fit_for_test()), (true, 220.));
 
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = info_rows(cx);
     assert_eq!(
         labels(&rows),
         [
@@ -122,7 +149,7 @@ fn a_short_window_keeps_the_details_on_screen(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = info_rows(cx);
     let last = rows.len() - 1;
     let id: &'static str = Box::leak(format!("pane-info-value-{last}").into_boxed_str());
     let location = bounds(cx, id);
@@ -166,7 +193,7 @@ fn wide_preview_pane_keeps_the_name_beside_the_actions(cx: &mut TestAppContext) 
         "one line: {name:?} / {actions:?}"
     );
     // No creation time known (the fake listing has none): no empty row for it.
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = info_rows(cx);
     assert!(!labels(&rows).contains(&t!("col.created").as_ref()));
 }
 
@@ -205,8 +232,11 @@ fn a_search_hit_reads_its_creation_time(cx: &mut TestAppContext) {
             .shown()
             .is_some_and(|p| p.entry.created == Some(at))
     });
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
-    assert!(labels(&rows).contains(&t!("col.created").as_ref()));
+    let rows = info_rows(cx);
+    assert!(
+        labels(&rows).contains(&t!("col.created").as_ref()),
+        "{rows:?}"
+    );
 }
 
 /// Quick Look keeps the whole card for the preview: no details list beside the stage; the title
@@ -255,7 +285,7 @@ fn a_video_previews_a_frame(cx: &mut TestAppContext) {
             .lock()
             .contains(&PathBuf::from(r"C:\clips\trip.mp4"))
     );
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = info_rows(cx);
     // The size shown is the video's own, from its details, not the frame's (#574).
     let dimensions = t!("preview.dimensions").to_string();
     let shown: Vec<&str> = rows
@@ -374,4 +404,82 @@ fn a_folder_keeps_its_details_beside_its_contents(cx: &mut TestAppContext) {
         Some(PreviewBody::Folder { .. })
     )));
     assert_eq!(bounds(cx, "pane-info-value-0"), loading, "details stay put");
+}
+
+/// Waits until the Info list's row `label` says `want`.
+fn wait_info(cx: &mut VisualTestContext, label: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if info_value(cx, label).as_deref() == Some(want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} = {want}: {:?}",
+            info_rows(cx)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A previewed folder's details list its size, everything inside it: "Calculating…" while it is
+/// worked out in the background for that one folder, then the total, whatever the "Calculate
+/// folder sizes" setting says. Moving on to another item stops it, and its result never reaches
+/// the item that is shown by then.
+#[gpui::test]
+fn a_previewed_folder_lists_its_total_size(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\p",
+        vec![
+            Entry::new("docs", EntryKind::Dir, 0, None, 0x10),
+            Entry::new("z.txt", EntryKind::File, 7, None, 0),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\p\docs",
+        vec![
+            Entry::new("a.txt", EntryKind::File, 5, None, 0),
+            Entry::new("sub", EntryKind::Dir, 0, None, 0x10),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\p\docs\sub",
+        vec![Entry::new("b.bin", EntryKind::File, 1000, None, 0)],
+    );
+    // Hung before the window opens: the list's own walk (on by default until it is turned off
+    // below) would otherwise have measured "docs" at once and left its size in the cache, which
+    // the pane's walk then takes without reading anything.
+    fs.hang(r"C:\p\docs\sub");
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::new(FakeShell::default()), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    // The list's own sizes are off: this is the pane's walk alone.
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.folder_sizes = false, cx));
+    });
+    view.update(cx, |v, cx| {
+        v.display.preview_pane = true;
+        cx.notify();
+    });
+    let size = t!("col.size").to_string();
+    // The walk waits inside the subfolder.
+    cx.simulate_keystrokes("down");
+    wait_until_app(cx, &view, "previewed", previewed);
+    wait_info(cx, &size, &t!("props.calculating"));
+    // Another item is selected: its own size shows, and the walk for the folder is dropped.
+    cx.simulate_keystrokes("down");
+    wait_info(cx, &size, &arke_core::format::format_size(7));
+    fs.release(Path::new(r"C:\p\docs\sub"));
+    cx.run_until_parked();
+    assert_eq!(
+        info_value(cx, &size).as_deref(),
+        Some(arke_core::format::format_size(7).as_str()),
+        "the folder's late result doesn't land on the file"
+    );
+    // Back on the folder: the total is there (the walk kept the folders it found).
+    cx.simulate_keystrokes("up");
+    wait_info(cx, &size, &arke_core::format::format_size(1005));
 }

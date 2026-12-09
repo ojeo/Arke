@@ -12,7 +12,7 @@ use super::{Com, HIDE_PROGRESS, run_on_sta};
 use crate::error::PlatformError;
 use crate::types::WindowRef;
 use crate::types::{FileOp, ItemFailure, Landing, OpOutcome, Placed, PutBack, SettledOp, Undo};
-use crate::windows::{fast_copy, fast_move, fast_recycle, purge};
+use crate::windows::{fast_copy, fast_move, fast_recycle, purge, shell_notify};
 
 /// Runs a file operation. `silent` suppresses all dialogs, including the permanent
 /// delete confirmation; tests only.
@@ -192,7 +192,7 @@ fn goes_on(first: &Result<OpOutcome, PlatformError>) -> bool {
 /// asking (`FOF_NOCONFIRMATION`), everything else to get a new name rather than a question if its
 /// name is taken after all (see [`settled_flags`](super::engine::settled_flags)): when both kinds
 /// are there, they run one after the other.
-fn engine_settled(
+pub(super) fn engine_settled(
     op: &SettledOp,
     owner: Option<WindowRef>,
     progress: &std::sync::Arc<crate::types::OpProgress>,
@@ -247,6 +247,29 @@ fn copy_tracked(
         op.items.iter().partition(|item| free_in(item, dest));
     let sources: Vec<PathBuf> = free.iter().map(|item| item.source.clone()).collect();
     let fast = fast_copy::copy(&sources, dest, progress);
+    finish_copy(op, dest, fast, &free, others, &mut |part| {
+        // The engine reports its own work, starting from nothing.
+        progress.work_done.store(0, Ordering::Relaxed);
+        progress.work_total.store(0, Ordering::Relaxed);
+        progress.work_in_bytes.store(false, Ordering::Relaxed);
+        engine_settled(part, owner, progress, false)
+    })
+}
+
+/// Runs a part of a settled copy through the engine.
+type Engine<'a> = dyn FnMut(&SettledOp) -> (Result<OpOutcome, PlatformError>, EngineUndo) + 'a;
+
+/// The rest of [`copy_tracked`] once Arke copied what it could (`fast`, of the items `free`): the
+/// `engine` copies what Arke left and the `others`, then tries what Arke was refused
+/// ([`retry_denied`]).
+fn finish_copy(
+    op: &SettledOp,
+    dest: &Path,
+    mut fast: fast_copy::Copied,
+    free: &[&Placed],
+    others: Vec<&Placed>,
+    engine: &mut Engine<'_>,
+) -> (Result<OpOutcome, PlatformError>, Option<Undo>) {
     if fast.cancelled {
         // Like the engine: what is copied stays, and undo removes it.
         let undo = fast_copy::merged_undo(&fast, dest, None);
@@ -258,21 +281,96 @@ fn copy_tracked(
         .filter_map(|(ix, _)| free.get(*ix).copied().cloned())
         .chain(others.into_iter().cloned())
         .collect();
-    let (result, engine_undo) = if left.is_empty() {
+    let (mut result, mut engine_undo) = if left.is_empty() {
         (Ok(OpOutcome::Done), EngineUndo::Recorded(None))
     } else {
-        // The engine reports its own work, starting from nothing.
-        progress.work_done.store(0, Ordering::Relaxed);
-        progress.work_total.store(0, Ordering::Relaxed);
-        progress.work_in_bytes.store(false, Ordering::Relaxed);
-        engine_settled(&op.with_items(left), owner, progress, false)
+        engine(&op.with_items(left))
     };
+    if !fast.denied.is_empty() && goes_on(&result) {
+        let (tried, created) = retry_denied(op, &fast.denied, engine);
+        result = and_then(result, tried);
+        fast.date_again();
+        engine_undo = match created {
+            Some(created) => {
+                let others = fast.adopt(created);
+                let others = (!others.is_empty()).then_some(Undo::Remove(others));
+                engine_undo.and(EngineUndo::Recorded(others))
+            }
+            None => EngineUndo::Unrecorded,
+        };
+    }
     let undo = match engine_undo {
         EngineUndo::Recorded(engine) => fast_copy::merged_undo(&fast, dest, engine),
         // See EngineUndo::Unrecorded.
         EngineUndo::Unrecorded => None,
     };
     (with_failures(result, fast.failed), undo)
+}
+
+/// How many refused items the engine tries before the others ([`retry_denied`]).
+const TRY_FIRST: usize = 16;
+
+/// Has the `engine`, without administrator permission, copy what Windows refused Arke
+/// ([`fast_copy::Denied`], #993), and only that: each refused item into the folder it was going to,
+/// where nothing has its name. Permission is asked for only after this fails too. When it gets none
+/// of the first few through, permission really is missing, and the others are reported as they
+/// were refused instead of failing one by one a second time. Also returns what the engine made;
+/// `None` when that went unrecorded ([`EngineUndo::Unrecorded`]).
+fn retry_denied(
+    op: &SettledOp,
+    denied: &[fast_copy::Denied],
+    engine: &mut Engine<'_>,
+) -> (Result<OpOutcome, PlatformError>, Option<Vec<PathBuf>>) {
+    let mut created = Some(Vec::new());
+    let mut result = Ok(OpOutcome::Done);
+    let (first, others) = denied.split_at(denied.len().min(TRY_FIRST));
+    for part in [first, others] {
+        if part.is_empty() {
+            break;
+        }
+        let refused = || part.iter().map(|item| item.failure.clone()).collect();
+        // Nothing got through before: no use trying the others.
+        if !std::ptr::eq(part, first) && created.as_ref().is_some_and(Vec::is_empty) {
+            result = with_failures(result, refused());
+            break;
+        }
+        let items = part
+            .iter()
+            .map(|item| Placed {
+                source: item.source.clone(),
+                folder: item.folder.clone(),
+                landing: Landing::Free,
+            })
+            .collect();
+        let (tried, undo) = engine(&op.with_items(items));
+        match undo {
+            EngineUndo::Recorded(Some(Undo::Remove(made))) => {
+                if let Some(created) = created.as_mut() {
+                    created.extend(made);
+                }
+            }
+            EngineUndo::Recorded(_) => {}
+            EngineUndo::Unrecorded => created = None,
+        }
+        let tried = match tried {
+            // It couldn't start: what Arke was told is what to report.
+            Err(error) if !matches!(error, PlatformError::Items { .. }) => {
+                log::info!("fast copy: Windows could not try the refused items: {error}");
+                Err(PlatformError::Items { failed: refused() })
+            }
+            other => other,
+        };
+        result = and_then(result, tried);
+        if !goes_on(&result) {
+            break;
+        }
+    }
+    log::info!(
+        "fast copy: {} refused items handed to Windows, which made {}",
+        denied.len(),
+        created.as_ref().map_or(0, Vec::len)
+    );
+    (result, created)
 }
 
 /// A settled move: what is only a rename on one volume is renamed here (windows/fast_move.rs),
@@ -327,14 +425,21 @@ fn move_tracked(
     (result, with_fast(undo, fast))
 }
 
-/// Removes each of `folders` (deepest first) that a move left empty. One that still holds
-/// anything (an item skipped or refused) stays as it is: only an empty folder can be removed.
+/// Removes each of `folders` (deepest first) that a move left empty, and tells the shell which
+/// went. One that still holds anything (an item skipped or refused) stays as it is: only an empty
+/// folder can be removed.
 fn remove_emptied(folders: &[PathBuf]) {
+    let mut removed = Vec::new();
     for folder in folders {
-        if let Err(error) = std::fs::remove_dir(arke_core::path::verbatim(folder)) {
-            log::debug!("{} stays: {error}", folder.display());
+        match std::fs::remove_dir(arke_core::path::verbatim(folder)) {
+            Ok(()) => removed.push(shell_notify::Change::Removed {
+                path: folder.clone(),
+                is_dir: true,
+            }),
+            Err(error) => log::debug!("{} stays: {error}", folder.display()),
         }
     }
+    shell_notify::tell(&removed);
 }
 
 /// `result` with the items kept back as too big for the Recycle Bin added to its failures. A
@@ -462,7 +567,196 @@ fn put_back(from: &Path, now: &Path) -> Option<PutBack> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use arke_core::failure::FailReason;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+
     use super::*;
+    use crate::types::OpProgress;
+    use crate::windows::fast_copy::REFUSED;
+
+    type Ran = (Result<OpOutcome, PlatformError>, Option<Undo>);
+
+    /// `src` and `dst` in a temp folder of their own, deleted with it, and that folder's path: by
+    /// its 8.3 name where it has one (as %TEMP% itself can be), while the engine reports what it
+    /// made by long names.
+    struct Place(
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
+        tempfile::TempDir,
+        PathBuf,
+    );
+
+    impl Place {
+        fn new() -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("arke-test-refused-")
+                .tempdir()
+                .unwrap();
+            fs::create_dir(dir.path().join("src")).unwrap();
+            fs::create_dir(dir.path().join("dst")).unwrap();
+            let path = crate::windows::long_path::short_form(dir.path())
+                .unwrap_or_else(|| dir.path().to_path_buf());
+            Self(dir, path)
+        }
+
+        fn src(&self, rel: &str) -> PathBuf {
+            self.1.join("src").join(rel)
+        }
+
+        fn dst(&self, rel: &str) -> PathBuf {
+            self.1.join("dst").join(rel)
+        }
+
+        fn file(&self, rel: &str) -> PathBuf {
+            let path = self.src(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rel).unwrap();
+            path
+        }
+
+        /// Copies `sources` to `dst` as [`copy_tracked`] does, on whatever disk %TEMP% is on.
+        fn copy(&self, sources: Vec<PathBuf>, engine: &mut Engine<'_>) -> Ran {
+            let dest = self.1.join("dst");
+            let progress = OpProgress::default();
+            let fast = fast_copy::copy_with(&sources, &dest, &progress, false, true);
+            let op = SettledOp::unchecked(FileOp::Copy {
+                sources,
+                dest: dest.clone(),
+            });
+            let free: Vec<&Placed> = op.items.iter().collect();
+            finish_copy(&op, &dest, fast, &free, Vec::new(), engine)
+        }
+    }
+
+    /// The Windows engine, which the test refusal doesn't reach.
+    fn windows(part: &SettledOp) -> (Result<OpOutcome, PlatformError>, EngineUndo) {
+        engine_settled(part, None, &Arc::new(OpProgress::default()), false)
+    }
+
+    /// #993: what Arke alone is refused goes through Windows, only that, and the copy ends as if
+    /// nothing had happened: complete, dated, and undone by its top-level copies in order.
+    #[test]
+    fn what_arke_is_refused_windows_copies() {
+        let at = Place::new();
+        let inner = format!(r"tree\sub\{REFUSED}.txt");
+        let folder = format!(r"tree\{REFUSED}-folder\deep\b.txt");
+        let sources = vec![
+            at.file("a.txt"),
+            at.file(&format!("{REFUSED}.txt")),
+            at.src("tree"),
+            at.file("z.txt"),
+        ];
+        at.file(&inner);
+        at.file(&folder);
+        at.file(r"tree\sub\plain.txt");
+        // Long ago, so a folder that keeps the time it got its last item shows.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(416_666);
+        for rel in [r"tree\sub", "tree"] {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(at.src(rel))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let mut asked = Vec::new();
+        let (result, undo) = at.copy(sources, &mut |part| {
+            asked.extend(part.items.iter().map(|item| item.source.clone()));
+            windows(part)
+        });
+        assert!(matches!(result, Ok(OpOutcome::Done)), "{result:?}");
+        asked.sort();
+        let mut refused = vec![
+            at.src(&format!("{REFUSED}.txt")),
+            at.src(&inner),
+            at.src(&format!(r"tree\{REFUSED}-folder")),
+        ];
+        refused.sort();
+        assert_eq!(asked, refused, "only what was refused, each once");
+        for rel in [&inner, &folder, r"tree\sub\plain.txt", "a.txt", "z.txt"] {
+            assert_eq!(fs::read_to_string(at.dst(rel)).unwrap(), *rel);
+        }
+        for rel in ["tree", r"tree\sub"] {
+            let now = fs::metadata(at.dst(rel)).unwrap().modified().unwrap();
+            assert_eq!(now, old, "{rel} keeps its time");
+        }
+        assert_eq!(
+            undo,
+            Some(Undo::Remove(vec![
+                at.dst("a.txt"),
+                at.dst(&format!("{REFUSED}.txt")),
+                at.dst("tree"),
+                at.dst("z.txt"),
+            ]))
+        );
+    }
+
+    /// Where Windows is refused too, every item is reported once and the engine asked once, not
+    /// for each of them.
+    #[test]
+    fn a_real_refusal_is_reported_once() {
+        let at = Place::new();
+        let sources: Vec<PathBuf> = (0..TRY_FIRST + 9)
+            .map(|n| at.file(&format!("{REFUSED}{n:02}.txt")))
+            .chain([at.file("fine.txt")])
+            .collect();
+        let mut asked = Vec::new();
+        let (result, undo) = at.copy(sources, &mut |part| {
+            asked.push(part.items.len());
+            let failed = part
+                .items
+                .iter()
+                .map(|item| {
+                    ItemFailure::new(item.source.clone(), FailReason::AccessDenied, String::new())
+                })
+                .collect();
+            (
+                Err(PlatformError::Items { failed }),
+                EngineUndo::Recorded(None),
+            )
+        });
+        assert_eq!(asked, [TRY_FIRST]);
+        let Err(PlatformError::Items { failed }) = result else {
+            panic!("{result:?}");
+        };
+        let paths: std::collections::HashSet<&PathBuf> = failed.iter().map(|f| &f.path).collect();
+        assert_eq!((failed.len(), paths.len()), (TRY_FIRST + 9, TRY_FIRST + 9));
+        assert!(failed.iter().all(|f| f.reason == FailReason::AccessDenied));
+        assert_eq!(undo, Some(Undo::Remove(vec![at.dst("fine.txt")])));
+    }
+
+    /// A cancel while Windows tries what was refused ends the copy; what is there can be undone.
+    /// A file someone else put there meanwhile is neither replaced nor taken for a copy.
+    #[test]
+    fn a_retry_can_be_cancelled_and_never_takes_a_name() {
+        let at = Place::new();
+        let refused = format!("{REFUSED}.txt");
+        let sources = vec![at.file("a.txt"), at.file(&refused)];
+        let mut asked = 0;
+        let (result, undo) = at.copy(sources.clone(), &mut |_| {
+            asked += 1;
+            (Ok(OpOutcome::Cancelled), EngineUndo::Recorded(None))
+        });
+        assert!(matches!(result, Ok(OpOutcome::Cancelled)));
+        assert_eq!(asked, 1);
+        assert_eq!(undo, Some(Undo::Remove(vec![at.dst("a.txt")])));
+
+        fs::remove_file(at.dst("a.txt")).unwrap();
+        let (result, undo) = at.copy(sources, &mut |part| {
+            fs::write(at.dst(&refused), "theirs").unwrap();
+            windows(part)
+        });
+        assert!(
+            matches!(&result, Err(PlatformError::Items { failed })
+                if !failed.is_empty() && failed.iter().all(|f| f.reason == FailReason::NameTaken)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(at.dst(&refused)).unwrap(), "theirs");
+        assert_eq!(undo, Some(Undo::Remove(vec![at.dst("a.txt")])));
+    }
 
     /// When the engine didn't take the progress sink, an operation it shared with Arke's own
     /// fast path is not offered for undo, not even the fast part; recorded parts still merge.

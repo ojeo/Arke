@@ -23,6 +23,9 @@
 //!   answered from the index in one pass instead of a walk (`IndexService::child_dir_sizes`);
 //!   folders the index skips are still walked, so totals are the same. Others are walked.
 //! - Can be turned off with the "Calculate folder sizes" setting.
+//! - One folder's total outside the list (the preview pane's folder, the status row's, which
+//!   ask for it themselves) goes through [`TotalWalk`], whatever the setting says: the same
+//!   cache and walk slots, one walk for the one folder, stopped when it is no longer wanted.
 //! - Sorting by size uses these values for folders (`Explorer::ensure_sorted`); any change bumps
 //!   `rev` so the list re-sorts.
 
@@ -33,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::EntryKind;
+use arke_core::fs::Fs;
 use gpui::{App, Context, Global};
 use parking_lot::{Condvar, Mutex};
 
@@ -140,6 +144,26 @@ impl SharedSizes {
         drop(walking);
         Some(WalkSlot(self))
     }
+
+    /// The total size of the folder `path`, for a place that shows one folder's size whatever the
+    /// "Calculate folder sizes" setting says (the preview pane, the status row). A recent size in
+    /// the cache is used as it is; otherwise the folder is walked (waiting for one of the
+    /// [`WALKS_AT_ONCE`] slots, like the list's) and the totals found on the way are kept for the
+    /// list. `None` if cancelled or the folder can't be read. Background thread.
+    fn total_of(&self, fs: &dyn Fs, path: &Path, cancel: &AtomicBool) -> Option<u64> {
+        // The folder's own time, as its parent lists it, which the cache compares.
+        let modified = fs.stat(path).ok().and_then(|e| e.modified);
+        if let Some(bytes) = self.reusable(path, modified) {
+            return Some(bytes);
+        }
+        let slot = self.walk_slot(cancel)?;
+        let size = arke_core::dirsize::dir_size_tree(fs, path, SEED_DEPTH, cancel, &mut |sub| {
+            self.put(sub.path, sub.size.bytes, sub.modified);
+        })?;
+        drop(slot);
+        self.put(path.to_path_buf(), size.bytes, modified);
+        Some(size.bytes)
+    }
 }
 
 #[derive(Default)]
@@ -149,6 +173,74 @@ impl Global for SizeCache {}
 
 fn shared(cx: &mut App) -> Arc<SharedSizes> {
     Arc::clone(&cx.default_global::<SizeCache>().0)
+}
+
+/// What a place that shows one folder's total size knows of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Total {
+    /// Being worked out.
+    Calculating,
+    /// Done.
+    Known(u64),
+    /// The folder couldn't be read, or the place isn't one that is walked (a server).
+    Unknown,
+}
+
+impl Total {
+    /// What was found, as a result of a read: `None` is a folder that couldn't be read.
+    pub(crate) const fn found(bytes: Option<u64>) -> Self {
+        match bytes {
+            Some(bytes) => Self::Known(bytes),
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// A background walk for one folder's total, which stops when it is dropped or [`Self::stop`]ped
+/// (the selection moved on, the folder was left).
+pub(super) struct TotalWalk {
+    cancel: Arc<AtomicBool>,
+}
+
+impl TotalWalk {
+    /// Starts working out the total of `path` on a low-priority thread; `done` is called from it
+    /// with the result (`None`: unreadable, or stopped meanwhile). Nothing is walked for a folder
+    /// on a server.
+    pub(super) fn start(
+        path: PathBuf,
+        fs: Arc<dyn Fs>,
+        cx: &mut App,
+        done: impl FnOnce(Option<u64>) + Send + 'static,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let walk = Self {
+            cancel: Arc::clone(&cancel),
+        };
+        if arke_core::remote::is_remote(&path) {
+            done(None);
+            return walk;
+        }
+        let shared = shared(cx);
+        spawn_thread("folder-total", move || {
+            // Not in tests, as the list's workers (see `start_size_worker`).
+            #[cfg(not(test))]
+            crate::platform::sys::lower_io_priority();
+            let bytes = shared.total_of(&*fs, &path, &cancel);
+            done(bytes);
+        });
+        walk
+    }
+
+    /// Stops the walk; its result, if it still arrives, is `None`.
+    pub(super) fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TotalWalk {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Sizes of subfolders in this tab's current folder.

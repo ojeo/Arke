@@ -431,24 +431,45 @@ fn menu(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<Strin
     side_menus::drawn(cx)
 }
 
-/// A section heading's menu: Hide, a line, then the sections list and the rest of the menu of the
-/// sidebar's empty space (#465).
-fn with_hide(hide: &str) -> Vec<String> {
-    vec![
-        hide.to_owned(),
-        "-".to_owned(),
-        t!("home.title").into_owned(),
-        t!("sidebar.favorites").into_owned(),
-        t!("shelf.title").into_owned(),
-        t!("sidebar.this_pc").into_owned(),
-        t!("sidebar.network").into_owned(),
-        "-".to_owned(),
-        t!("sidebar.follow_folder").into_owned(),
-    ]
+/// The open menu's rows, without the lines.
+fn labels(cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    side_menus::labels(cx)
 }
 
-fn checks(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<bool>> {
-    ws.update(cx, |ws, _| ws.menu_checks())
+/// "Hide “…”" for the section whose name is the locale key `name`.
+fn hide_label(name: &str) -> String {
+    t!("layout.hide_item", name = t!(name)).into_owned()
+}
+
+/// A section heading's menu, as drawn, with nothing hidden: Hide (`hide`), Move up and Move down
+/// where it can go (R-2), a line, then the rest of the menu of the sidebar's empty space (#465).
+fn heading_menu(hide: &str, up: bool, down: bool) -> Vec<String> {
+    let mut rows = vec![hide.to_owned()];
+    if up {
+        rows.push(format!("{} [Shift+Alt+↑]", t!("layout.move_up")));
+    }
+    if down {
+        rows.push(format!("{} [Shift+Alt+↓]", t!("layout.move_down")));
+    }
+    rows.push("-".to_owned());
+    rows.push(t!("sidebar.follow_folder").into_owned());
+    rows
+}
+
+/// Brings the hidden section `name` back from the menu of `from` (a heading, or the sidebar's
+/// empty space): "Show hidden items ›", then its row in the list that opens in its place.
+fn show_again(ws: &Entity<Workspace>, cx: &mut VisualTestContext, from: &str, name: &str) {
+    let show = t!("layout.show_hidden").into_owned();
+    refresh(cx);
+    let at = bounds(cx, from).center();
+    right_click(cx, at);
+    let rows = labels(cx).expect("a menu");
+    assert!(rows.contains(&show), "{from}: {rows:?}");
+    pick(ws, cx, &show);
+    let rows = labels(cx).expect("the hidden items, in the same menu");
+    assert_eq!(rows.first(), Some(&show), "a way back first: {rows:?}");
+    assert!(rows.iter().any(|r| r == name), "{name} in {rows:?}");
+    pick(ws, cx, name);
 }
 
 fn pick(_ws: &Entity<Workspace>, cx: &mut VisualTestContext, label: &str) {
@@ -457,7 +478,8 @@ fn pick(_ws: &Entity<Workspace>, cx: &mut VisualTestContext, label: &str) {
 }
 
 /// Favorites and This PC hide from their heading's menu, and a right click on the sidebar's empty
-/// space (below the tabs) shows them again, checked while shown; kept in the settings (#323).
+/// space (below the tabs) shows them again from "Show hidden items ›" (#323); kept in the
+/// settings.
 #[gpui::test]
 fn sections_hide_from_their_heading_and_come_back(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
@@ -466,14 +488,14 @@ fn sections_hide_from_their_heading_and_come_back(cx: &mut TestAppContext) {
         st.pinned = vec![p("c")];
     });
     refresh(cx);
-    let hide = t!("sidebar.hide_section").into_owned();
     let this_pc = t!("sidebar.this_pc").into_owned();
     let favorites = t!("sidebar.favorites").into_owned();
-    let network = t!("sidebar.network").into_owned();
+    let show = t!("layout.show_hidden").into_owned();
 
     let at = bounds(cx, "this-pc-header").center();
     right_click(cx, at);
-    assert_eq!(menu(&ws, cx), Some(with_hide(&hide)));
+    let hide = hide_label("sidebar.this_pc");
+    assert_eq!(menu(&ws, cx), Some(heading_menu(&hide, true, true)));
     pick(&ws, cx, &hide);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::ThisPc]);
     assert!(
@@ -485,7 +507,7 @@ fn sections_hide_from_their_heading_and_come_back(cx: &mut TestAppContext) {
 
     let at = bounds(cx, "pin-list-label").center();
     right_click(cx, at);
-    pick(&ws, cx, &hide);
+    pick(&ws, cx, &hide_label("sidebar.favorites"));
     assert!(!drawn(cx, "pin-list-label") && !drawn(cx, "pin-row-0"));
     assert!(
         !drawn(cx, "tile-slot-0"),
@@ -496,35 +518,38 @@ fn sections_hide_from_their_heading_and_come_back(cx: &mut TestAppContext) {
         vec![SidebarSection::ThisPc, SidebarSection::Favorites]
     );
 
+    // The empty space's menu: the hidden ones are a list of their own, and the sections can be
+    // reset (R-12).
     let at = bounds(cx, "tab-list-end").center();
     right_click(cx, at);
     assert_eq!(
         menu(&ws, cx),
         Some(vec![
-            t!("home.title").into_owned(),
-            favorites.clone(),
-            t!("shelf.title").into_owned(),
-            this_pc.clone(),
-            network,
+            show.clone(),
+            t!("layout.reset_sidebar").into_owned(),
             "-".to_owned(),
             t!("sidebar.follow_folder").into_owned(),
+            "-".to_owned(),
+            t!("layout.edit_menu").into_owned(),
         ])
     );
+    pick(&ws, cx, &show);
     assert_eq!(
-        checks(&ws, cx),
-        Some(vec![true, false, true, false, true, false])
+        menu(&ws, cx),
+        Some(vec![
+            show.clone(),
+            "-".to_owned(),
+            favorites.clone(),
+            this_pc.clone()
+        ]),
+        "in the same menu, in their order, under the way back"
     );
     pick(&ws, cx, &this_pc);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Favorites]);
     assert!(drawn(cx, "this-pc-header"), "back");
+    assert!(menu(&ws, cx).is_none(), "the menu closed");
 
-    let at = bounds(cx, "tab-list-end").center();
-    right_click(cx, at);
-    assert_eq!(
-        checks(&ws, cx),
-        Some(vec![true, false, true, true, true, false])
-    );
-    pick(&ws, cx, &favorites);
+    show_again(&ws, cx, "tab-list-end", &favorites);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(
         drawn(cx, "pin-list-label") && drawn(cx, "pin-row-0") && drawn(cx, "tile-slot-0"),
@@ -542,25 +567,20 @@ fn home_hides_only_its_row(cx: &mut TestAppContext) {
         st.pinned = vec![p("c")];
     });
     refresh(cx);
-    let hide = t!("sidebar.hide_section").into_owned();
+    let hide = hide_label("home.title");
     let home = t!("home.title").into_owned();
 
     let at = bounds(cx, "open-home").center();
     right_click(cx, at);
-    assert_eq!(menu(&ws, cx), Some(with_hide(&hide)));
+    // The first section: it only moves down.
+    assert_eq!(menu(&ws, cx), Some(heading_menu(&hide, false, true)));
     pick(&ws, cx, &hide);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Home]);
     assert!(!drawn(cx, "open-home"), "the Home row is gone");
     assert!(drawn(cx, "tile-slot-0"), "the tiles stay");
     assert!(drawn(cx, "pin-row-0"), "the list stays");
 
-    let at = bounds(cx, "tab-list-end").center();
-    right_click(cx, at);
-    assert_eq!(
-        checks(&ws, cx),
-        Some(vec![false, true, true, true, true, false])
-    );
-    pick(&ws, cx, &home);
+    show_again(&ws, cx, "tab-list-end", &home);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "open-home") && drawn(cx, "tile-slot-0"));
 }
@@ -623,8 +643,10 @@ fn the_recycle_bin_comes_back_from_the_sidebars_menu(cx: &mut TestAppContext) {
     let at = bounds(cx, "tab-list-end").center();
     right_click(cx, at);
     let rows = menu(&ws, cx).expect("a menu");
-    assert_eq!(rows.last(), Some(&add));
-    assert_eq!(rows[rows.len() - 2], "-", "apart from the sections");
+    // Before "Edit layout…", which is last, in a group of its own.
+    assert_eq!(rows[rows.len() - 3], add);
+    assert_eq!(rows[rows.len() - 4], "-", "apart from the sections");
+    assert_eq!(rows.last(), Some(&t!("layout.edit_menu").into_owned()));
     pick(&ws, cx, &add);
     let settings = current(cx);
     assert!(settings.recycle_pinned);
@@ -638,56 +660,32 @@ fn the_recycle_bin_comes_back_from_the_sidebars_menu(cx: &mut TestAppContext) {
 #[gpui::test]
 fn network_hides_and_comes_back(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
-    let hide = t!("sidebar.hide_section").into_owned();
+    let hide = hide_label("sidebar.network");
     let network = t!("sidebar.network").into_owned();
 
     let at = bounds(cx, "network-header").center();
     right_click(cx, at);
-    assert_eq!(menu(&ws, cx), Some(with_hide(&hide)));
+    assert_eq!(menu(&ws, cx), Some(heading_menu(&hide, true, true)));
     pick(&ws, cx, &hide);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Network]);
     assert!(!drawn(cx, "network-header"), "gone, heading and all");
     assert!(drawn(cx, "this-pc-header"), "This PC stays");
 
-    let at = bounds(cx, "tab-list-end").center();
-    right_click(cx, at);
-    assert_eq!(
-        checks(&ws, cx),
-        Some(vec![true, true, true, true, false, false])
-    );
-    pick(&ws, cx, &network);
+    show_again(&ws, cx, "tab-list-end", &network);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "network-header"), "back");
 }
 
-/// A right click on a section's heading opens the sections menu, even with no empty space to
-/// click (#465).
-fn heading_opens_the_sections_menu(cx: &mut TestAppContext, heading: &str) {
+/// A right click on a section's heading opens the sections' menu, even with no empty space to
+/// click (#465): a section hidden from its own heading comes back from any other's.
+fn heading_opens_the_sections_menu(cx: &mut TestAppContext, heading: &'static str) {
     let (ws, cx) = window(cx);
     let this_pc = t!("sidebar.this_pc").into_owned();
-    let network = t!("sidebar.network").into_owned();
-    let at = bounds(cx, heading).center();
+    let at = bounds(cx, "this-pc-header").center();
     right_click(cx, at);
-    let rows = menu(&ws, cx).expect(heading);
-    assert!(
-        rows.contains(&this_pc) && rows.contains(&network),
-        "{rows:?}"
-    );
-    assert_eq!(
-        checks(&ws, cx),
-        Some(vec![false, true, true, true, true, true, false])
-    );
-    // Hidden from this heading's menu, shown again from another's.
-    pick(&ws, cx, &this_pc);
+    pick(&ws, cx, &hide_label("sidebar.this_pc"));
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::ThisPc]);
-    let other = if heading == "network-header" {
-        "pin-list-label"
-    } else {
-        "network-header"
-    };
-    let at = bounds(cx, other).center();
-    right_click(cx, at);
-    pick(&ws, cx, &this_pc);
+    show_again(&ws, cx, heading, &this_pc);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "this-pc-header"), "back");
 }
@@ -716,12 +714,12 @@ fn the_headings_open_the_sections_menu_with_the_tabs_on_top(cx: &mut TestAppCont
     });
     refresh(cx);
     assert!(!drawn(cx, "tabs-header"), "the tabs are on top");
-    let network = t!("sidebar.network").into_owned();
-    let at = bounds(cx, "this-pc-header").center();
+    let hide = hide_label("sidebar.network");
+    let at = bounds(cx, "network-header").center();
     right_click(cx, at);
-    let rows = menu(&ws, cx).expect("a menu");
-    assert!(rows.contains(&network), "{rows:?}");
-    pick(&ws, cx, &network);
+    // The last of the sections without the tabs: it only moves up.
+    assert_eq!(menu(&ws, cx), Some(heading_menu(&hide, true, false)));
+    pick(&ws, cx, &hide);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Network]);
     assert!(!drawn(cx, "network-header"));
 }
@@ -849,7 +847,7 @@ fn the_shelf_hides_and_comes_back(cx: &mut TestAppContext) {
         crate::shelf::ShelfStore::global(cx).update(cx, |s, cx| s.add(held, cx));
     });
     refresh(cx);
-    let hide = t!("sidebar.hide_section").into_owned();
+    let hide = hide_label("shelf.title");
     let shelf = t!("shelf.title").into_owned();
     let held_count = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| crate::shelf::ShelfStore::global(cx).read(cx).shelf().len())
@@ -859,21 +857,20 @@ fn the_shelf_hides_and_comes_back(cx: &mut TestAppContext) {
 
     let at = bounds(cx, "shelf-row").center();
     right_click(cx, at);
-    let rows = menu(&ws, cx).expect("the Shelf row has a menu");
-    assert!(rows.contains(&hide) && rows.contains(&shelf), "{rows:?}");
+    let rows = labels(cx).expect("the Shelf row has a menu");
+    assert!(rows.contains(&hide), "{rows:?}");
+    // It moves with the favorites (R-7): no moves of its own.
+    assert!(
+        !rows.contains(&t!("layout.move_up").into_owned()),
+        "{rows:?}"
+    );
     pick(&ws, cx, &hide);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Shelf]);
     assert!(!drawn(cx, "shelf-row"), "gone");
     assert!(drawn(cx, "this-pc-header"), "the other sections stay");
     assert_eq!(held_count(cx), 2, "what it holds stays");
 
-    let at = bounds(cx, "tab-list-end").center();
-    right_click(cx, at);
-    assert_eq!(
-        checks(&ws, cx),
-        Some(vec![true, true, false, true, true, false])
-    );
-    pick(&ws, cx, &shelf);
+    show_again(&ws, cx, "tab-list-end", &shelf);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "shelf-row"), "back");
     assert_eq!(held_count(cx), 2);

@@ -48,6 +48,8 @@ pub struct ListOptions {
     pub show_hidden: bool,
     /// Watch the directory for changes.
     pub watch: bool,
+    /// Answer a folder shortcut with [`IoEvent::FolderShortcut`] instead of its contents.
+    pub follow_shortcut: bool,
 }
 
 /// Result of a directory request, delivered to the [`Sink`].
@@ -591,7 +593,7 @@ impl Job {
             }
         }
         // A folder shortcut (#744) is opened at its target, not listed.
-        if !shares && self.answered_as_folder_shortcut(markers, &path) {
+        if !shares && opts.follow_shortcut && self.answered_as_folder_shortcut(markers, &path) {
             return;
         }
         let enumerate = start.elapsed();
@@ -874,6 +876,7 @@ mod tests {
             sort: SortSpec::default(),
             show_hidden: true,
             watch,
+            follow_shortcut: true,
         }
     }
 

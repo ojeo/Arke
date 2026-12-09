@@ -83,6 +83,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // "Show hidden items ›" and the way back from it change the open menu, which stays.
+        if let SidebarAction::Layout(layout) = &action
+            && layout.stays_open()
+        {
+            self.open_menu_level(layout, cx);
+            return;
+        }
         self.menu = None;
         match action {
             SidebarAction::ShelfToHere { .. }
@@ -90,6 +97,12 @@ impl Workspace {
             | SidebarAction::ShelfRemove(_)
             | SidebarAction::ShelfReveal(_) => self.run_shelf_action(&action, window, cx),
             SidebarAction::OpenRecycleInNewTab => self.open_recycle(true, window, cx),
+            SidebarAction::EmptyRecycleBin => {
+                self.ask_recycle_whole(crate::recycle_bin::Job::Purge, window, cx);
+            }
+            SidebarAction::RestoreAllRecycled => {
+                self.ask_recycle_whole(crate::recycle_bin::Job::Restore, window, cx);
+            }
             SidebarAction::SetRecyclePinned(pinned) => {
                 Self::set_recycle_pinned(pinned, cx);
                 if pinned {
@@ -104,8 +117,7 @@ impl Workspace {
                 }
             }
             SidebarAction::SetSidebarPeek(on) => Self::set_sidebar_peek(on, cx),
-            SidebarAction::HideSection(section) => Self::show_section(section, false, cx),
-            SidebarAction::ShowSection(section, shown) => Self::show_section(section, !shown, cx),
+            SidebarAction::Layout(layout) => self.run_layout_action(layout, window, cx),
             SidebarAction::ToggleFollow(on) => self.set_follow(!on, cx),
             SidebarAction::OpenFile(path) => {
                 crate::search_history::SearchHistory::record(&path, false, cx);
@@ -118,6 +130,9 @@ impl Workspace {
             }
             SidebarAction::RevealFile(path) => {
                 self.run_home_event(&crate::home::HomeEvent::Reveal(path), window, cx);
+            }
+            SidebarAction::RemoveRecent(path) => {
+                self.remove_recent_on_home(&path, cx);
             }
             SidebarAction::CopyPath(path) => {
                 let shell = Arc::clone(&self.services.shell);
@@ -210,6 +225,9 @@ impl Workspace {
             SidebarAction::DuplicateTab(ix) => self.duplicate_tab(ix, window, cx),
             SidebarAction::CloseOtherTabs(ix) => self.close_other_tabs(ix, window, cx),
             SidebarAction::CloseAllTabs => self.close_all_tabs(window, cx),
+            SidebarAction::CloseTabsAfter(ix) => self.close_tabs_after(ix, window, cx),
+            SidebarAction::CloseDuplicateTabs => self.close_duplicate_tabs(window, cx),
+            SidebarAction::RenameTab(ix) => self.start_tab_rename(ix, window, cx),
             SidebarAction::TogglePinTab(ix) => self.toggle_pin(ix, cx),
             SidebarAction::ReopenClosedTab => {
                 self.reopen_closed_tab(&super::super::ReopenClosedTab, window, cx);
@@ -219,6 +237,27 @@ impl Workspace {
                 self.unsplit(ix, keep, window, cx);
             }
             SidebarAction::CloseSide(ix) => self.close_side(ix, window, cx),
+            SidebarAction::SwitchToTab(ix) => self.activate(ix, window, cx),
+            SidebarAction::NewTab => {
+                self.open_palette(&super::super::OpenPalette, window, cx);
+            }
+            SidebarAction::OpenWorkspaces
+            | SidebarAction::SaveWorkspace
+            | SidebarAction::MoreWorkspaces => self.open_workspaces(window, cx),
+            SidebarAction::OpenWorkspace { name, .. } => {
+                self.open_saved_workspace(&name, window, cx);
+            }
+            SidebarAction::OpenCommandPalette => {
+                self.open_command_palette(&super::super::OpenCommandPalette, window, cx);
+            }
+            SidebarAction::TabsToSide => {
+                SettingsStore::global(cx).update(cx, |s, cx| {
+                    s.update(
+                        |st| st.tab_layout = crate::settings::TabLayout::Vertical,
+                        cx,
+                    );
+                });
+            }
             SidebarAction::MapDrive => {
                 // Free drive letters (D to Z), derived from the drives already listed instead of asking the system.
                 let used: Vec<char> = self

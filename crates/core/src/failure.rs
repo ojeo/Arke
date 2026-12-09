@@ -46,8 +46,34 @@ pub enum FailReason {
     /// attributes), as on a FAT or exFAT drive, so the copy engine left it out. File Explorer asks
     /// whether to go on without them; Arke keeps the item back and asks too.
     PropertiesLost,
+    /// A Recycle Bin item still refused after waiting a moment (access denied): the shell, the
+    /// indexer or an antivirus scan usually holds a file for a while right after it was recycled,
+    /// so this reads "try again in a moment" rather than "no permission" ([`in_recycle_bin`]).
+    StillBusy,
     /// Anything else; the system message explains it.
     Other,
+}
+
+/// The reason for a failure while emptying the Recycle Bin: access denied there is almost always
+/// something still holding the just-recycled file, so it becomes [`FailReason::StillBusy`]. Every
+/// other reason stays as it is, and access denied elsewhere keeps meaning "no permission".
+#[must_use]
+pub const fn in_recycle_bin(reason: FailReason) -> FailReason {
+    match reason {
+        FailReason::AccessDenied => FailReason::StillBusy,
+        other => other,
+    }
+}
+
+/// Whether a Win32 error is one that often passes by itself within moments (a file just
+/// released by the shell, the indexer or an antivirus scan): access denied, a sharing violation
+/// or a lock violation. Deleting is worth trying again after a short wait.
+#[must_use]
+pub const fn is_transient_win32(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+    )
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -185,6 +211,20 @@ mod tests {
             let hr = (0x8007_0000 | code).cast_signed();
             assert_eq!(from_hresult(hr), reason, "HRESULT {hr:#x}");
         }
+    }
+
+    #[test]
+    fn the_bin_calls_access_denied_busy_and_nothing_else() {
+        assert_eq!(
+            in_recycle_bin(FailReason::AccessDenied),
+            FailReason::StillBusy
+        );
+        assert_eq!(in_recycle_bin(FailReason::InUse), FailReason::InUse);
+        assert_eq!(in_recycle_bin(FailReason::ReadOnly), FailReason::ReadOnly);
+        // Elsewhere it still means no permission.
+        assert_eq!(from_win32(5), FailReason::AccessDenied);
+        assert!(is_transient_win32(5) && is_transient_win32(32) && is_transient_win32(33));
+        assert!(!is_transient_win32(2) && !is_transient_win32(19) && !is_transient_win32(206));
     }
 
     #[test]

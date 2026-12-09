@@ -2,8 +2,9 @@
 //! where the switcher is hidden, from a button showing the current view). Like the Files app's
 //! layout flyout, it gathers everything about how the folder is shown:
 //!
-//! - the layout (Details, Icons, Columns);
-//! - Icons: the icon size slider, any size from small to 256 px (`explorer/icons.rs`);
+//! - the layout (Details, Icons, Columns, Photos);
+//! - Icons: the icon size slider, any size from small to 256 px (`explorer/icons.rs`); Photos:
+//!   the same slider sizes the pictures (`explorer/photos.rs`);
 //!   Details: row density (not in split panes, whose rows are tighter unless compact);
 //! - where folders go among files, and grouping; both are remembered per folder, like the layout
 //!   (see `explorer_folder_view.rs`);
@@ -23,7 +24,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::toolbar::{Choice, Mark, ToolbarStop as _, ViewSwitch};
-use super::{Explorer, IconSize, ViewColumns, ViewDetails, ViewMode};
+use super::{Explorer, IconSize, ViewColumns, ViewDetails, ViewMode, ViewPhotos};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::settings::{Density, FolderOrder, Settings};
@@ -77,6 +78,7 @@ impl Explorer {
             ViewMode::Details => 0,
             ViewMode::Icons => 1,
             ViewMode::Columns => 2,
+            ViewMode::Photos => 3,
         };
         self.flyout_by_key(self.view_options.open, at, "view-options", window, cx);
     }
@@ -85,18 +87,25 @@ impl Explorer {
     /// (Details, not in split panes, whose rows are tighter unless compact), then the switches.
     pub(super) fn view_choices(&self) -> Vec<Choice> {
         let mode = self.view_mode;
-        let mut choices: Vec<Choice> = [ViewMode::Details, ViewMode::Icons, ViewMode::Columns]
-            .into_iter()
-            .map(Choice::Layout)
-            .collect();
+        let mut choices: Vec<Choice> = [
+            ViewMode::Details,
+            ViewMode::Icons,
+            ViewMode::Columns,
+            ViewMode::Photos,
+        ]
+        .into_iter()
+        .map(Choice::Layout)
+        .collect();
         match mode {
-            ViewMode::Icons => choices.push(Choice::IconSize),
+            // The photo wall's picture size is the icon size's slider (#289).
+            ViewMode::Icons | ViewMode::Photos => choices.push(Choice::IconSize),
             ViewMode::Details if !self.pane.split => {
                 choices.extend(DENSITIES.map(Choice::Density));
             }
             ViewMode::Details | ViewMode::Columns => {}
         }
-        if mode != ViewMode::Columns {
+        // The photo wall has its timeline instead of groups.
+        if !matches!(mode, ViewMode::Columns | ViewMode::Photos) {
             choices.push(Choice::Switch(ViewSwitch::GroupRows));
         }
         if mode == ViewMode::Details {
@@ -106,6 +115,9 @@ impl Explorer {
             Choice::Switch(ViewSwitch::ShowHidden),
             Choice::Switch(ViewSwitch::ShowExtensions),
         ]);
+        // Where folders go is remembered for the folder, like grouping, so it comes after the
+        // switches rather than with the settings.
+        choices.extend(FolderOrder::ALL.into_iter().map(Choice::FolderOrder));
         choices
     }
 
@@ -291,6 +303,13 @@ impl Explorer {
                 t!("settings.view_columns"),
                 mark(Choice::Layout(ViewMode::Columns)),
                 cx.listener(|this, _: &ClickEvent, w, cx| this.view_columns(&ViewColumns, w, cx)),
+            ))
+            .child(layout_tile(
+                "vo-photos",
+                (ViewMode::Photos, mode),
+                t!("view.photos"),
+                mark(Choice::Layout(ViewMode::Photos)),
+                cx.listener(|this, _: &ClickEvent, w, cx| this.view_photos(&ViewPhotos, w, cx)),
             ));
         let size_block = if choices.contains(&Choice::IconSize) {
             Some(self.icon_size_block(mark(Choice::IconSize), cx))
@@ -348,12 +367,16 @@ impl Explorer {
             .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
             .children(toggles)
             .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
-            .child(self.folder_order_block(cx))
+            .child(self.folder_order_block(&mark, cx))
     }
 
     /// Where folders go among files: the segments the Settings card offers, but remembered for
     /// this folder instead of being one setting for every folder.
-    fn folder_order_block(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn folder_order_block(
+        &self,
+        mark: &dyn Fn(Choice) -> Mark,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let order = self.folder_order();
         div()
             .flex()
@@ -376,7 +399,7 @@ impl Explorer {
                     .child(order_option(
                         "vo-folder-order-first",
                         t!("settings.folders_first"),
-                        order == FolderOrder::First,
+                        (order == FolderOrder::First, mark(Choice::FolderOrder(FolderOrder::First))),
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.pick_folder_order(FolderOrder::First, cx);
                         }),
@@ -384,7 +407,10 @@ impl Explorer {
                     .child(order_option(
                         "vo-folder-order-always-first",
                         t!("settings.folders_always_first"),
-                        order == FolderOrder::AlwaysFirst,
+                        (
+                            order == FolderOrder::AlwaysFirst,
+                            mark(Choice::FolderOrder(FolderOrder::AlwaysFirst)),
+                        ),
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.pick_folder_order(FolderOrder::AlwaysFirst, cx);
                         }),
@@ -392,7 +418,7 @@ impl Explorer {
                     .child(order_option(
                         "vo-folder-order-mixed",
                         t!("settings.folders_mixed"),
-                        order == FolderOrder::Mixed,
+                        (order == FolderOrder::Mixed, mark(Choice::FolderOrder(FolderOrder::Mixed))),
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.pick_folder_order(FolderOrder::Mixed, cx);
                         }),
@@ -406,11 +432,29 @@ impl Explorer {
         let this = cx.entity().downgrade();
         let on_slide: crate::slider::OnSlide = Rc::new(move |fraction, _, cx: &mut App| {
             let size = IconSize::from_fraction(fraction);
-            let _ = this.update(cx, |this, cx| this.pick_icon_size(size, cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.view_mode == ViewMode::Photos {
+                    this.pick_photo_size(size, cx);
+                } else {
+                    this.pick_icon_size(size, cx);
+                }
+            });
         });
+        // The photo wall's slider sizes its pictures; the label says so.
+        let photos = self.view_mode == ViewMode::Photos;
+        let (title, value) = if photos {
+            (t!("view.photo_size"), self.icons.size.photo_label())
+        } else {
+            (t!("view.icon_size"), self.icons.size.label())
+        };
+        let glyph_icon = if photos {
+            Icon::ViewPhotos
+        } else {
+            Icon::ViewGrid
+        };
         let glyph = |size: Pixels| {
             svg()
-                .path(Icon::ViewGrid.path())
+                .path(glyph_icon.path())
                 .size(size)
                 .flex_none()
                 .text_color(theme::text_subtle())
@@ -424,21 +468,19 @@ impl Explorer {
                     .flex()
                     .items_center()
                     .px(theme::s_8())
-                    .child(div().flex_1().child(t!("view.icon_size").into_owned()))
+                    .child(div().flex_1().child(title.to_string()))
                     .child(
                         div()
                             .text_size(theme::fs_12())
                             .text_color(theme::text_muted())
-                            .child(self.icons.size.label().into_owned()),
+                            .child(value.to_string()),
                     ),
             )
             .child(
                 div()
                     .id("vo-icon-size")
-                    .a11y(gpui::Role::Slider, t!("view.icon_size"))
-                    .when(crate::a11y::active(), |d| {
-                        d.aria_value(self.icons.size.label().into_owned())
-                    })
+                    .a11y(gpui::Role::Slider, title.to_string())
+                    .when(crate::a11y::active(), |d| d.aria_value(value.to_string()))
                     .when(
                         claim,
                         gpui::StatefulInteractiveElement::aria_active_descendant,
@@ -452,13 +494,18 @@ impl Explorer {
                     .px(theme::s_8())
                     .child(glyph(theme::icon_sm()))
                     .child(
-                        crate::slider::slider(
-                            self.icons.size.fraction(),
-                            Rc::clone(&self.view_options.slider_drag),
-                            on_slide,
-                        )
-                        .flex_1()
-                        .min_w_0(),
+                        div()
+                            .debug_selector(|| "vo-icon-slider".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                crate::slider::slider(
+                                    self.icons.size.fraction(),
+                                    Rc::clone(&self.view_options.slider_drag),
+                                    on_slide,
+                                )
+                                .w_full(),
+                            ),
                     )
                     .child(glyph(theme::icon())),
             )
@@ -471,6 +518,7 @@ const fn view_icon(mode: ViewMode) -> Icon {
         ViewMode::Details => Icon::ViewList,
         ViewMode::Icons => Icon::ViewGrid,
         ViewMode::Columns => Icon::ViewColumns,
+        ViewMode::Photos => Icon::ViewPhotos,
     }
 }
 
@@ -585,7 +633,7 @@ fn density_block(density: Density, marks: [Mark; 3]) -> AnyElement {
 fn order_option(
     id: &'static str,
     label: std::borrow::Cow<'static, str>,
-    active: bool,
+    (active, (claim, ring)): (bool, Mark),
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label = label.into_owned();
@@ -594,6 +642,10 @@ fn order_option(
         .debug_selector(|| id.to_owned())
         .a11y(gpui::Role::RadioButton, label.clone())
         .aria_toggled(crate::a11y::toggled(active))
+        .when(
+            claim,
+            gpui::StatefulInteractiveElement::aria_active_descendant,
+        )
         .flex_1()
         .min_w_0()
         .h(segment_h())
@@ -612,6 +664,7 @@ fn order_option(
             d.text_color(theme::text_muted())
                 .hover(|s| s.bg(theme::wash()))
         })
+        .when(ring, |d| d.shadow(crate::theme::focus_ring()))
         .child(div().truncate().child(label))
         .on_click(on_click)
         .into_any_element()
@@ -694,14 +747,6 @@ fn toggle_row(
         )
         .when(a11y, |d| d.child(crate::a11y::end_label_scope()))
         .into_any_element()
-}
-
-#[cfg(test)]
-impl Explorer {
-    /// Moves the icon size slider to `fraction`, as a press or drag on it does.
-    pub(crate) fn slide_icon_size_for_test(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        self.pick_icon_size(IconSize::from_fraction(fraction), cx);
-    }
 }
 
 fn set(cx: &mut App, f: impl FnOnce(&mut Settings)) {

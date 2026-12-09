@@ -61,6 +61,7 @@ icons![
     ViewList => "view-list",
     ViewGrid => "view-grid",
     ViewColumns => "view-columns",
+    ViewPhotos => "view-photos",
     Split => "split",
     Density => "density",
     Preview => "preview",
@@ -128,6 +129,14 @@ icons![
     NetDriveFill => "net-drive-fill",
     TerminalFill => "terminal-fill",
     PhoneFill => "phone-fill",
+    // Known folders' glyphs on the folder's front in the file list (#915), solid so they read at
+    // 16 px (`theme::folder_glyph_color`)
+    KfGlyphDesktop => "kf-glyph-desktop",
+    KfGlyphDownload => "kf-glyph-download",
+    KfGlyphDocuments => "kf-glyph-documents",
+    KfGlyphPictures => "kf-glyph-pictures",
+    KfGlyphMusic => "kf-glyph-music",
+    KfGlyphVideos => "kf-glyph-videos",
     // Large folder art (grid, preview): back panel, paper, front flap, lit edge
     FolderLgBack => "folder-lg-back",
     FolderLgPaper => "folder-lg-paper",
@@ -213,6 +222,20 @@ impl Icon {
             Self::NetDrive => Self::NetDriveFill,
             Self::Terminal => Self::TerminalFill,
             Self::Phone => Self::PhoneFill,
+            _ => return None,
+        })
+    }
+
+    /// The glyph a known folder's place icon wears on the folder's front in the file list
+    /// (#915), if it has one.
+    pub const fn folder_glyph(self) -> Option<Self> {
+        Some(match self {
+            Self::KfDesktop => Self::KfGlyphDesktop,
+            Self::KfDownload => Self::KfGlyphDownload,
+            Self::KfDocuments => Self::KfGlyphDocuments,
+            Self::KfPictures => Self::KfGlyphPictures,
+            Self::KfMusic => Self::KfGlyphMusic,
+            Self::KfVideos => Self::KfGlyphVideos,
             _ => return None,
         })
     }

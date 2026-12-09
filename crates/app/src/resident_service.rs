@@ -37,7 +37,7 @@ pub(crate) enum HandOff {
 
 pub(crate) fn hand_off(request: &Request) -> HandOff {
     for _ in 0..2 {
-        match instance::send(request, instance::CLIENT_TIMEOUT) {
+        match instance::send(request, instance::OPEN_TIMEOUT) {
             SendOutcome::Delivered => return HandOff::Done,
             SendOutcome::Failed => {
                 log::warn!("resident process did not respond in time, running standalone");
@@ -75,6 +75,11 @@ pub(crate) fn start_resident_service(
             ));
         }
         let received = Instant::now();
+        // Full speed from now, not once the window is half made: the UI thread wakes and makes
+        // it at the efficiency clocks otherwise (#933).
+        if !matches!(request, Request::Quit) {
+            crate::resident::leave();
+        }
         let (ack_tx, ack_rx) = flume::bounded(1);
         if tx.send((request, received, ack_tx)).is_err() {
             return instance::Reply::Status(false);
@@ -89,6 +94,16 @@ pub(crate) fn start_resident_service(
     });
     cx.spawn(async move |cx| {
         while let Ok((request, received, ack)) = rx.recv_async().await {
+            // The sender was told no and opened its own window: not a second one now.
+            if ack.is_disconnected() && !matches!(request, Request::Quit) {
+                log::warn!(
+                    "request given up after {} ms",
+                    received.elapsed().as_millis()
+                );
+                cx.update(crate::resident::enter_without_window);
+                continue;
+            }
+            let quitting = matches!(request, Request::Quit);
             let handled = cx.update(|cx| match request {
                 Request::Quit => {
                     update_quiet::quit(update_quiet::QuitReason::Other, cx);
@@ -101,6 +116,10 @@ pub(crate) fn start_resident_service(
                 Request::Api(_) => false,
             });
             let _ = ack.send(handled);
+            // No window came of it: back to sleep.
+            if !quitting {
+                cx.update(crate::resident::enter_without_window);
+            }
         }
     })
     .detach();

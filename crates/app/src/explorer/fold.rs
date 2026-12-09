@@ -16,8 +16,9 @@
 //!
 //! 1. everything: the view switcher, Sort, synchronized browsing and compare (split view), every
 //!    button;
-//! 2. the view switcher (Details, Icons, Columns and its chevron) gives way to the view options
-//!    button alone, which shows the current view and opens the same flyout, as in split panes;
+//! 2. the view switcher (Details, Icons, Columns, Photos and its chevron) gives way to the view
+//!    options button alone, which shows the current view and opens the same flyout, as in split
+//!    panes;
 //! 3. Sort moves into "⋯" (its menu has "Sort by", the current column and direction checked);
 //! 4. synchronized browsing and compare move into "⋯", checked while on;
 //! 5. Copy to/Move to the other side drop their labels, then the selection's buttons move into

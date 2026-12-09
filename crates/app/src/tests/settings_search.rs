@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// A window on `C:\s`, a little shorter than the Files page, with Settings open.
+/// A window on `C:\s`, a little shorter than the Browsing page, with Settings open.
 fn settings_window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\s", vec![file("a.txt", 1)]);
@@ -92,21 +92,24 @@ fn target(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (usize, Option<
     read_settings(ws, cx, |p, _| p.search_target_for_test()).expect("Settings is open")
 }
 
+/// The pages' locale keys, in order.
+const PAGES: [&str; 11] = [
+    "settings.page_general",
+    "settings.appearance",
+    "settings.page_browsing",
+    "settings.page_tabs_windows",
+    "settings.page_sidebar_home",
+    "settings.page_file_ops",
+    "settings.search",
+    "settings.context_menu",
+    "settings.shortcuts",
+    "settings.page_integration",
+    "settings.about",
+];
+
 /// The names of the pages, in order.
 fn page_names() -> Vec<String> {
-    [
-        "settings.appearance",
-        "settings.files",
-        "settings.sorting",
-        "settings.startup",
-        "settings.search",
-        "settings.context_menu",
-        "settings.shortcuts",
-        "settings.about",
-    ]
-    .iter()
-    .map(|key| t!(*key).into_owned())
-    .collect()
+    PAGES.iter().map(|key| t!(*key).into_owned()).collect()
 }
 
 /// The same setting is found by its name in Traditional Chinese and by its English name, so an
@@ -123,7 +126,7 @@ fn chinese_and_english_find_the_same_setting(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let shown = t!("settings.show_hidden").into_owned();
     assert_eq!(shown, "顯示隱藏的項目", "the UI is in Traditional Chinese");
-    let want = (1, shown.clone());
+    let want = (2, shown.clone());
 
     // Part of the Chinese name: the words after "show".
     let part: String = shown.chars().skip(2).collect();
@@ -145,32 +148,181 @@ fn chinese_and_english_find_the_same_setting(cx: &mut TestAppContext) {
     rust_i18n::set_locale("en");
 }
 
-/// Every page's rows are found on that page (each page notes its rows under its own index).
+/// The categories are the eleven pages, in their order.
 #[gpui::test]
+fn the_pages_are_listed_in_order(cx: &mut TestAppContext) {
+    let (_ws, cx) = settings_window(cx);
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let list = screen
+        .with_role("TabList")
+        .find(|n| n.label() == t!("settings.title"))
+        .expect("the categories are a list of tabs");
+    let tabs: Vec<String> = list
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Tab")
+        .map(|n| n.label().to_owned())
+        .collect();
+    assert_eq!(tabs, page_names());
+}
+
+/// Every row the pages had before they were rearranged is found by its name, on the page it
+/// moved to (each page notes its rows under its own index).
+#[gpui::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table with the rows of every page"
+)]
 fn every_page_is_searched(cx: &mut TestAppContext) {
     let (_ws, cx) = settings_window(cx);
-    let cases = [
-        (0, t!("settings.theme")),
-        (1, t!("settings.show_hidden")),
-        (1, t!("settings.fast_copy")),
-        (2, t!("settings.sort_by")),
-        (3, t!("settings.autostart")),
-        (4, t!("settings.global_search")),
-        (5, t!("openwith.title")),
-        (6, t!("settings.shortcuts")),
-        (7, t!("whats_new.auto")),
+    let cases: &[(usize, &[&str])] = &[
+        (
+            0,
+            &[
+                "settings.language",
+                "settings.autostart",
+                "settings.tray",
+                "settings.keep_running",
+                "backup.title",
+                "settings.reset_all",
+            ],
+        ),
+        (
+            1,
+            &[
+                "settings.theme",
+                "settings.dark_style",
+                "settings.accent",
+                "settings.tint",
+                "settings.background",
+                "settings.font",
+                "settings.ui_scale",
+                "settings.list_density",
+                "settings.layout",
+            ],
+        ),
+        (
+            2,
+            &[
+                "settings.show_hidden",
+                "settings.hide_dotfiles",
+                "settings.show_protected",
+                "settings.show_extensions",
+                "settings.show_thumbnails",
+                "settings.network_thumbnails",
+                "settings.folder_sizes",
+                "settings.single_click",
+                "settings.checkboxes",
+                "settings.status_chip",
+                "settings.double_click_up",
+                "settings.nav_scope",
+                "settings.swipe_nav",
+                "settings.preview",
+                "settings.default_view",
+                "settings.sort_by",
+                "settings.sort_direction",
+                "settings.folders",
+                "settings.folder_views",
+                "settings.columns",
+                "settings.dates",
+                "settings.size_units",
+                "settings.group_rows",
+                "settings.details_tree",
+            ],
+        ),
+        (
+            3,
+            &[
+                "settings.tabs",
+                "settings.one_tab_per_folder",
+                "settings.new_tab",
+                "settings.last_tab",
+                "settings.start",
+                "settings.single_window",
+            ],
+        ),
+        (
+            4,
+            &[
+                "settings.sidebar_peek",
+                "settings.sidebar_follow",
+                "settings.recycle_pinned",
+            ],
+        ),
+        (
+            5,
+            &[
+                "settings.drag_default",
+                "settings.fast_copy",
+                "settings.queue_same_drive",
+                "settings.verify_copies",
+                "settings.fast_recycle",
+                "settings.confirm_recycle",
+                "settings.warn_extension",
+            ],
+        ),
+        (
+            6,
+            &[
+                "settings.global_search",
+                "settings.search_default",
+                "settings.skip_build_dirs",
+                "settings.service",
+                "settings.search_network_auto",
+                "settings.search_history",
+            ],
+        ),
+        (7, &["openwith.title"]),
+        (8, &["settings.shortcuts"]),
+        (
+            9,
+            &[
+                "settings.takeover",
+                "settings.win_e",
+                "settings.start_menu",
+                "settings.external_preview",
+                "settings.external_copy",
+            ],
+        ),
+        (
+            10,
+            &[
+                "settings.settings_file",
+                "whats_new.link",
+                "whats_new.auto",
+                "onboarding.settings_title",
+                "report.title",
+            ],
+        ),
     ];
     cx.simulate_keystrokes("ctrl-f");
-    for (page, title) in cases {
-        cx.simulate_keystrokes("ctrl-a");
-        cx.simulate_input(&title);
-        settle(cx);
-        let found = hits(cx);
-        assert!(
-            found.contains(&(page, title.to_string())),
-            "{title} on page {page}: {found:?}"
-        );
+    for (page, keys) in cases {
+        for key in *keys {
+            let title = t!(*key).into_owned();
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(&title);
+            settle(cx);
+            let found = hits(cx);
+            assert!(
+                found.contains(&(*page, title.clone())),
+                "{title} on page {page}: {found:?}"
+            );
+        }
     }
+}
+
+/// The words a row is also found by: "quicklook" finds the program Space hands items to, under
+/// Integration.
+#[gpui::test]
+fn a_row_is_found_by_its_extra_words(cx: &mut TestAppContext) {
+    let (_ws, cx) = settings_window(cx);
+    let found = search(cx, "quicklook");
+    assert_eq!(
+        found,
+        [(9, t!("settings.external_preview").into_owned())],
+        "{found:?}"
+    );
 }
 
 /// Enter goes to the hit: its page shows, the box empties, and the row is lit and scrolled into
@@ -178,16 +330,21 @@ fn every_page_is_searched(cx: &mut TestAppContext) {
 #[gpui::test]
 fn enter_shows_the_page_and_lights_the_setting(cx: &mut TestAppContext) {
     let (ws, cx) = settings_window(cx);
-    assert_eq!(target(&ws, cx), (0, None), "Appearance first");
-    let title = t!("settings.fast_recycle").into_owned();
+    assert_eq!(target(&ws, cx), (0, None), "General first");
+    // The last row of the longest page.
+    let title = t!("settings.details_tree").into_owned();
     let found = search(cx, &title.to_lowercase());
-    assert_eq!(found.first(), Some(&(1, title.clone())), "{found:?}");
+    assert_eq!(found.first(), Some(&(2, title.clone())), "{found:?}");
     assert!(cx.debug_bounds("settings-search-results").is_some());
     assert!(cx.debug_bounds("settings-search-target").is_none());
 
     cx.simulate_keystrokes("enter");
     settle(cx);
-    assert_eq!(target(&ws, cx), (1, Some(title)), "Files, with the row lit");
+    assert_eq!(
+        target(&ws, cx),
+        (2, Some(title)),
+        "Browsing, with the row lit"
+    );
     assert_eq!(typed(cx), "", "the box empties");
     assert!(cx.debug_bounds("settings-search-results").is_none());
     let lit = cx
@@ -202,7 +359,7 @@ fn enter_shows_the_page_and_lights_the_setting(cx: &mut TestAppContext) {
     assert!(scrolled < gpui::px(0.), "the page scrolled down to it");
 
     // Another page from the categories: nothing is lit there.
-    settings_category(cx, &t!("settings.sorting"));
+    settings_category(cx, &t!("settings.page_file_ops"));
     settle(cx);
     assert!(cx.debug_bounds("settings-search-target").is_none());
 }
@@ -223,7 +380,7 @@ fn arrows_pick_a_hit_and_a_click_goes_there(cx: &mut TestAppContext) {
     assert_eq!(target(&ws, cx), (page, lit));
 
     let found = search(cx, &t!("settings.autostart").to_lowercase());
-    assert_eq!(found.first().map(|h| h.0), Some(3), "{found:?}");
+    assert_eq!(found.first().map(|h| h.0), Some(0), "{found:?}");
     let bounds = cx
         .debug_bounds("settings-search-hit 0")
         .expect("the first hit is drawn");
@@ -231,7 +388,7 @@ fn arrows_pick_a_hit_and_a_click_goes_there(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(
         target(&ws, cx),
-        (3, Some(t!("settings.autostart").into_owned()))
+        (0, Some(t!("settings.autostart").into_owned()))
     );
 }
 
@@ -267,21 +424,25 @@ fn a_category_ends_the_search(cx: &mut TestAppContext) {
     let (ws, cx) = settings_window(cx);
     assert!(search(cx, "zzzz no such setting").is_empty());
     assert!(cx.debug_bounds("settings-search-results").is_some());
-    settings_category(cx, &t!("settings.files"));
+    settings_category(cx, &t!("settings.page_browsing"));
     settle(cx);
     assert_eq!(typed(cx), "");
     assert!(cx.debug_bounds("settings-search-results").is_none());
-    assert_eq!(target(&ws, cx), (1, None), "the Files page is shown");
+    assert_eq!(target(&ws, cx), (2, None), "the Browsing page is shown");
 }
 
-/// What a drag with no key does is found by its name, on the Files page.
+/// What a drag with no key does is found by its name, on the File operations page.
 #[gpui::test]
 fn the_drag_default_setting_is_found(cx: &mut TestAppContext) {
     let (ws, cx) = settings_window(cx);
     let title = t!("settings.drag_default").into_owned();
     let found = search(cx, &title.to_lowercase());
-    assert_eq!(found.first(), Some(&(1, title.clone())), "{found:?}");
+    assert_eq!(found.first(), Some(&(5, title.clone())), "{found:?}");
     cx.simulate_keystrokes("enter");
     settle(cx);
-    assert_eq!(target(&ws, cx), (1, Some(title)), "Files, with the row lit");
+    assert_eq!(
+        target(&ws, cx),
+        (5, Some(title)),
+        "File operations, with the row lit"
+    );
 }

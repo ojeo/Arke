@@ -10,10 +10,11 @@ use rust_i18n::t;
 
 use super::access::{Cues, add_rows, own_access};
 use super::archive::{is_archive, zip_stem_for_targets};
+use super::new_types::{NewList, new_rows};
 use super::{
-    ContextMenu, EarlyMenu, Label, MenuCommand, MenuEntry, MenuItem, OpenContextMenu, OpenWithApp,
-    ShellMenuEvent, action, checked_item, decorate, glyph_for, item, item_if, lab, lab_with,
-    open_with_list, placeholder,
+    ContextMenu, EarlyMenu, Label, MenuCommand, MenuEntry, MenuItem, OpenContextMenu,
+    OpenExtendedContextMenu, OpenWithApp, ShellMenuEvent, action, checked_item, decorate,
+    glyph_for, item, item_if, lab, lab_with, open_with_list, placeholder,
 };
 use crate::assets::Icon;
 use crate::explorer::drop_policy::{Choice, Offers, Transfer};
@@ -38,6 +39,8 @@ impl Explorer {
             return;
         }
         window.focus(&self.list_focus, cx);
+        // This press decides what the menu is for; a pending point-to-select must not (#935).
+        self.press.hover_pick = None;
         if self.search.mode {
             self.search_right_press(ix);
         } else if let Some(view) = self.view()
@@ -66,6 +69,7 @@ impl Explorer {
         if self.renaming.is_some() || self.model.is_none() {
             return;
         }
+        self.press.hover_pick = None;
         if !self.search.mode {
             self.selection.clear();
         }
@@ -76,15 +80,37 @@ impl Explorer {
         window.prevent_default();
     }
 
-    /// Shift+F10: opens the menu from the keyboard, a third of the way down the list.
+    /// Shift+F10 or the Menu key: opens the menu from the keyboard, a third of the way down the
+    /// list. Shift+F10's Shift is part of the key, so the menu is the plain one, as in File
+    /// Explorer (M-3).
     pub(in crate::explorer) fn open_context_menu_action(
         &mut self,
         _: &OpenContextMenu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_menu_from_keyboard(false, window, cx);
+    }
+
+    /// Shift+Menu: the extended menu from the keyboard, as a right click with Shift held.
+    pub(in crate::explorer) fn open_extended_context_menu_action(
+        &mut self,
+        _: &OpenExtendedContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu_from_keyboard(true, window, cx);
+    }
+
+    fn open_menu_from_keyboard(
+        &mut self,
+        extended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let size = window.viewport_size();
-        self.open_context_menu(point(size.width / 2., size.height / 3.), window, cx);
+        let at = point(size.width / 2., size.height / 3.);
+        self.open_context_menu_with(at, extended, window, cx);
         // Opened from the keyboard: the access keys are underlined from the start.
         if let Some(menu) = self.context_menu.open.as_mut() {
             menu.cues = Cues::opened(true, menu.cues.shown());
@@ -123,6 +149,8 @@ impl Explorer {
             .collect()
     }
 
+    /// Opens the menu at `position`; with Shift held, the extended one (Windows' Shift-only
+    /// commands under "More options", #272).
     pub(crate) fn open_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -130,6 +158,16 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let extended = window.modifiers().shift;
+        self.open_context_menu_with(position, extended, window, cx);
+    }
+
+    fn open_context_menu_with(
+        &mut self,
+        position: Point<Pixels>,
+        extended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let targets = self.menu_targets();
         let (mut menu, early_events) = match self.context_menu.early.take() {
             Some(early)
@@ -191,6 +229,10 @@ impl Explorer {
                     result: Ok(menu), ..
                 }
                 | ShellMenuEvent::Part {
+                    result: Ok((menu, _)),
+                    ..
+                }
+                | ShellMenuEvent::Packaged {
                     result: Ok((menu, _)),
                     ..
                 } => shell.release_shell_menu(menu.session),
@@ -256,7 +298,16 @@ impl Explorer {
             }
             _ => None,
         };
-        let mut entries = self.build_menu(&targets, pinned, (undo, redo), &apps, net_search);
+        // A folder's "New" lists the file types read last (#735), never waiting for a read.
+        let new_list = targets.is_empty().then(|| self.new_list(cx));
+        let mut entries = self.build_menu(
+            &targets,
+            pinned,
+            (undo, redo),
+            &apps,
+            net_search,
+            new_list.as_ref(),
+        );
         if let Some(kept) = cloud {
             add_cloud_items(&mut entries, kept);
         }
@@ -295,15 +346,35 @@ impl Explorer {
         // Shift held, as File Explorer: the Windows menu includes commands registered to show
         // only then (#272).
         menu.extended = extended;
+        // A server's "New" has Arke's own rows only, and keeps them.
+        menu.new_list = new_list.filter(|_| !on_server);
         menu.shell_slot = menu
             .entries
             .iter()
             .position(|e| matches!(e, MenuEntry::Submenu { shell: true, .. }));
-        if menu.shell_slot.is_some() && self.services.shell.shell_menu_prefetch() {
+        // The items of "More options" in the main menu, asked for as the menu opens whatever the
+        // prefetch setting says: there is no submenu to open them from. Empty rows hold their
+        // place until they are read.
+        let expand = menu.shell_slot.is_some() && {
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            settings.expand_more_options
+        };
+        if expand {
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            let rows = settings
+                .more_options_rows
+                .get(menu.target_kind())
+                .map_or(0, |n| usize::try_from(*n).unwrap_or(0));
+            let tip = !settings.pin_hint_seen;
+            menu.expand(rows, tip);
+        }
+        if menu.shell_slot.is_some() && (expand || self.services.shell.shell_menu_prefetch()) {
             self.request_shell_menu(&mut menu);
             if let Some(request) = menu.shell_request {
                 self.request_menu_parts(&mut menu, request, cx);
             }
+            // Not asked for after all (nothing to ask about): no rows held.
+            menu.refresh_inline();
         }
         menu
     }
@@ -354,6 +425,12 @@ impl Explorer {
                     None,
                     C::ViewColumns,
                     mode == ViewMode::Columns,
+                ),
+                checked_item(
+                    lab("view_photos", t!("view.photos")),
+                    Some("Ctrl+Shift+9"),
+                    C::ViewPhotos,
+                    mode == ViewMode::Photos,
                 ),
             ],
             shell: false,
@@ -465,24 +542,17 @@ impl Explorer {
         (undo, redo): (Option<String>, Option<String>),
         apps: &[OpenWithApp],
         net_search: Option<bool>,
+        new_list: Option<&NewList>,
     ) -> Vec<MenuEntry> {
         use MenuCommand as C;
         if targets.is_empty() {
+            // Folder, Shortcut and the file types programs register, as in File Explorer (#735).
+            let none = NewList::default();
+            let new = new_rows(new_list.unwrap_or(&none));
             let mut entries = vec![
-                Self::new_submenu(vec![
-                    item(
-                        lab("new_folder", t!("menu.new_folder")),
-                        Some("Ctrl+Shift+N"),
-                        C::NewFolder,
-                    ),
-                    item(
-                        lab("new_text", t!("menu.new_text_file")),
-                        None,
-                        C::NewTextFile,
-                    ),
-                ]),
+                Self::new_submenu(new),
                 item_if(
-                    self.services.shell.clipboard_has_files(),
+                    self.can_paste_here(),
                     lab("paste", t!("menu.paste")),
                     Some("Ctrl+V"),
                     C::Paste,
@@ -681,9 +751,11 @@ impl Explorer {
                 None,
                 C::OpenInNewWindow,
             ));
+            entries.push(item(t!("menu.open_in_split"), None, C::OpenInSplit));
         }
-        // Apps the user added, single selection only.
-        if single {
+        // Apps the user added, single selection only: a folder's as rows of their own, a file's
+        // in its "Open with" submenu (#821).
+        if single && *is_dir {
             for (ix, app) in apps.iter().enumerate() {
                 entries.push(item(
                     t!("menu.open_with", name = app.name.as_str()),
@@ -700,20 +772,33 @@ impl Explorer {
                 C::GoToLinkTarget,
             ));
         }
-        // Single file: Windows "Open with"; shortcuts also get "Open file location".
+        // A search result: the folder it is in, here (one hit) or in new tabs (#487, #695). It
+        // stands for "Open file location" of shortcuts too, as in File Explorer's results.
+        if self.search.mode {
+            if single {
+                entries.push(item(
+                    t!("menu.open_file_location"),
+                    None,
+                    C::OpenHitLocation,
+                ));
+            }
+            entries.push(item(
+                t!("menu.open_file_location_new_tab"),
+                None,
+                C::OpenHitLocationInNewTab,
+            ));
+        }
+        // Single file: "Open with", a submenu as in File Explorer (#821); shortcuts also get
+        // "Open file location".
         if single && !*is_dir {
-            if name.to_lowercase().ends_with(".lnk") {
+            if !self.search.mode && name.to_lowercase().ends_with(".lnk") {
                 entries.push(item(
                     lab("file_location", t!("menu.open_file_location")),
                     None,
                     C::OpenFileLocation,
                 ));
             }
-            entries.push(item(
-                lab("choose_app", t!("menu.choose_app")),
-                None,
-                C::ChooseApp,
-            ));
+            entries.push(super::open_with::open_with_submenu(apps));
         }
         entries.push(item(
             lab("shelf", t!("menu.add_to_shelf")),
@@ -819,6 +904,36 @@ impl Explorer {
         self.show_menu(menu, window, cx);
     }
 
+    /// Right-click on the preview's text (#273): Copy (while some is selected) and Select all, as
+    /// in a document viewer. Nothing in it edits.
+    pub(crate) fn open_preview_text_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use MenuCommand as C;
+        let selected = self.preview.read(cx).has_text_selection();
+        let entries = vec![
+            item_if(
+                selected,
+                lab("copy", t!("menu.copy")),
+                Some("Ctrl+C"),
+                C::CopyText,
+            ),
+            item(
+                lab("select_all", t!("menu.select_all")),
+                None,
+                C::SelectAllText,
+            ),
+        ];
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.release_shell_menu();
+        let menu = ContextMenu::new(position, entries, focus, Vec::new());
+        self.show_menu(menu, window, cx);
+    }
+
     /// Whether the menu target `path` is a symlink or junction (from the listing, no I/O).
     fn target_is_link(&self, path: &std::path::Path) -> bool {
         if self.search.mode {
@@ -882,9 +997,11 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         use MenuCommand as C;
+        // Into the folder the items are in already, the policy offers a copy or shortcuts (#667).
         if drop.virtual_files.is_none()
             && let Some(dest) = &drop.dest
             && !crate::explorer::dnd::useful_drop(&drop.sources, dest)
+            && !crate::explorer::dnd::already_in(&drop.sources, dest)
         {
             return;
         }
@@ -958,7 +1075,7 @@ fn pref_key(entry: &MenuEntry) -> Option<&'static str> {
             C::TogglePin => Some("pin"),
             C::OpenTerminal => Some("terminal"),
             C::Compress | C::ExtractToFolder | C::ExtractHere => Some("archive"),
-            C::OpenWith(_) | C::ChooseApp => Some("open_with"),
+            C::OpenWith(_) | C::OpenWithType(_) | C::ChooseApp => Some("open_with"),
             C::CopyPath => Some("copy_path"),
             C::CopyRelativePath => Some("relative_path"),
             C::SearchInFolder => Some("search_folder"),
@@ -969,6 +1086,7 @@ fn pref_key(entry: &MenuEntry) -> Option<&'static str> {
             C::ViewDetails
             | C::ViewIcons
             | C::ViewColumns
+            | C::ViewPhotos
             | C::SortBy(_)
             | C::SortDirection(_)
             | C::Refresh => Some("view"),
@@ -1013,24 +1131,38 @@ const fn local_only(command: &MenuCommand) -> bool {
             | C::OpenInNewWindow
             | C::Properties
             | C::OpenWith(_)
+            | C::OpenWithType(_)
             | C::Shell(_)
             | C::KeepOnDevice
             | C::FreeUpSpace
             | C::ChooseApp
+            | C::NewShortcut
+            | C::NewOfType(_)
             | C::OpenFileLocation
             | C::ToggleSearchNetwork
     )
 }
 
 /// The menu for items on a server: without local-only commands and "Show more options" (the
-/// Windows menu needs local files).
+/// Windows menu needs local files). Arke's own submenus lose theirs too ("New" › "Shortcut").
 pub(crate) fn remote_menu(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
     let kept = entries
         .into_iter()
-        .filter(|e| match e {
-            MenuEntry::Item(item) => !local_only(&item.command),
-            MenuEntry::Submenu { shell, .. } => !shell,
-            MenuEntry::Actions(_) | MenuEntry::Separator => true,
+        .filter_map(|mut entry| {
+            match &mut entry {
+                MenuEntry::Item(item) if local_only(&item.command) => return None,
+                // A file's "Open with": its apps are this PC's.
+                MenuEntry::Submenu { shell: true, .. }
+                | MenuEntry::Submenu {
+                    key: Some(super::open_with::OPEN_WITH),
+                    ..
+                } => return None,
+                MenuEntry::Submenu { children, .. } => {
+                    *children = remote_menu(std::mem::take(children));
+                }
+                MenuEntry::Item(_) | MenuEntry::Actions(_) | MenuEntry::Separator => {}
+            }
+            Some(entry)
         })
         .collect();
     hide_entries(kept, &[])

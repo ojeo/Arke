@@ -199,6 +199,46 @@ fn defaults_reach_folders_without_a_remembered_view(cx: &mut TestAppContext) {
     assert_eq!(sort_of(&view, cx), (SortColumn::Name, true), "and its sort");
 }
 
+/// #477: the default view can be icons at one of the four named sizes. The size reaches folders
+/// without a remembered view (open now or opened later); a size picked by hand is remembered and
+/// later defaults leave it.
+#[gpui::test]
+fn the_default_icon_size_reaches_folders_without_a_remembered_view(cx: &mut TestAppContext) {
+    use crate::explorer::IconSize;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![file("x.txt", 1)]);
+    fs.insert_dir(r"C:\deep\b", vec![file("y.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\a");
+    wait_until(cx, &view, "load a", loaded(r"C:\a"));
+    let size =
+        |view: &Entity<Explorer>, cx: &mut VisualTestContext| view.update(cx, |v, _| v.icons.size);
+    assert_eq!(size(&view, cx), IconSize::LARGE, "as before the setting");
+
+    change_settings(cx, |s| {
+        s.default_view = ViewMode::Icons;
+        s.default_icon_size = IconSize::SMALL;
+    });
+    assert_eq!(view_mode(&view, cx), ViewMode::Icons);
+    assert_eq!(size(&view, cx), IconSize::SMALL, "A follows the default");
+    go(&view, cx, r"C:\deep\b");
+    assert_eq!(
+        size(&view, cx),
+        IconSize::SMALL,
+        "so does a folder opened later"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-1");
+    assert_eq!(size(&view, cx), IconSize::EXTRA_LARGE);
+    change_settings(cx, |s| s.default_icon_size = IconSize::MEDIUM);
+    assert_eq!(
+        size(&view, cx),
+        IconSize::EXTRA_LARGE,
+        "B keeps the size picked there"
+    );
+    go(&view, cx, r"C:\a");
+    assert_eq!(size(&view, cx), IconSize::MEDIUM, "A has none of its own");
+}
+
 /// "Reset folder views": everything is forgotten and a tab showing a remembered view goes back to
 /// the defaults right away.
 #[gpui::test]
@@ -373,6 +413,9 @@ fn picks_while_opening_and_failed_opens(cx: &mut TestAppContext) {
 /// Saved to `folder_views.json` in the background and read back at the next start.
 #[gpui::test]
 fn remembered_views_survive_a_restart(cx: &mut TestAppContext) {
+    // The "restart" below puts a new list in the same window: the old one, with the keyboard,
+    // is simply gone, which a real restart never shows.
+    crate::workspace::allow_focus_loss();
     let tmp_dir = tempfile::tempdir().unwrap();
     let file = tmp_dir.path().join("folder_views.json");
     cx.update(|cx| {

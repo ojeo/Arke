@@ -20,13 +20,14 @@ use arke_core::office::{
 use arke_core::{Entry, Fs};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, ObjectFit,
-    Pixels, Point, RenderImage, SharedString, StyledText, div, img, point, prelude::*, px,
+    Pixels, Point, RenderImage, SharedString, div, img, point, prelude::*, px,
 };
 use rust_i18n::t;
 
 use super::super::{AppEvent, kind_icon, spawn_thread};
 use super::pane::{PANE_IMAGE_RATIO, PreviewPane};
 use super::quick_look::{pdf_pad, pdf_pad_bottom};
+use super::select::{TextSelect, text_piece};
 use super::zoom::fit_rect;
 use super::{IMAGE_SIDE, PageTurn, PreviewBody, PreviewData};
 use crate::a11y::A11yExt as _;
@@ -77,8 +78,8 @@ impl SlidesView {
         }
     }
 
-    /// Whether the embedded thumbnail decoded (tests).
-    #[cfg(test)]
+    /// Whether the embedded thumbnail decoded: the pane shows it for a single slide instead of
+    /// the slide's text.
     pub(crate) const fn has_thumb(&self) -> bool {
         self.thumb.is_some()
     }
@@ -317,6 +318,7 @@ impl PreviewPane {
             true,
             self.doc_zoom(),
             &self.previewer.look_scroll,
+            &self.previewer.look_select,
         );
         // Zoomed text can outgrow the card, which then scrolls.
         let card = div()
@@ -360,13 +362,15 @@ impl PreviewPane {
 
 // ───────────────────────── Documents ─────────────────────────
 
-/// A document's blocks, scrollable like the Markdown preview (a reading column in Quick Look).
+/// A document's blocks, scrollable like the Markdown preview (a reading column in Quick Look),
+/// their text selectable on `select`'s surface.
 pub(super) fn document_body(
     doc: &Document,
     large: bool,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
-    document_at(doc, large.then_some(1.), scroll)
+    document_at(doc, large.then_some(1.), scroll, select)
 }
 
 /// [`document_body`]; `zoom` is Quick Look's text scale (`None` in the pane).
@@ -374,6 +378,7 @@ pub(super) fn document_at(
     doc: &Document,
     zoom: Option<f32>,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let large = zoom.is_some();
     let zoom = zoom.unwrap_or(1.);
@@ -397,13 +402,13 @@ pub(super) fn document_at(
                             .map(theme::preview_sheet)
                             .rounded(theme::r_12())
                     })
-                    .child(document_view(doc, large, zoom)),
+                    .child(document_view(doc, large, zoom, select)),
             ),
         )
         .into_any_element()
 }
 
-fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
+fn document_view(doc: &Document, large: bool, zoom: f32, select: &TextSelect) -> AnyElement {
     let body = if large {
         theme::fs_15()
     } else {
@@ -419,10 +424,10 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
                 _ => body,
             })
             .font_weight(theme::FW_STRONG)
-            .child(rich(spans))
+            .child(rich(spans, select))
             .into_any_element(),
         Block::Paragraph(spans) if spans.is_empty() => div().h(theme::s_4()).into_any_element(),
-        Block::Paragraph(spans) => div().child(rich(spans)).into_any_element(),
+        Block::Paragraph(spans) => div().child(rich(spans, select)).into_any_element(),
         Block::ListItem { depth, spans } => div()
             .flex()
             .gap(theme::s_6())
@@ -433,9 +438,9 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
                     .text_color(theme::text_subtle())
                     .child("•"),
             )
-            .child(div().flex_1().min_w_0().child(rich(spans)))
+            .child(div().flex_1().min_w_0().child(rich(spans, select)))
             .into_any_element(),
-        Block::Table(rows) => table_view(rows, small),
+        Block::Table(rows) => table_view(rows, small, select),
         Block::PageBreak => div()
             .my(theme::s_8())
             .h(px(1.))
@@ -474,8 +479,8 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// Text runs with their bold and italic ranges.
-fn rich(spans: &[Span]) -> StyledText {
+/// Text runs with their bold and italic ranges, a piece of the selectable text.
+fn rich(spans: &[Span], select: &TextSelect) -> gpui::Div {
     let mut text = String::new();
     let mut marks = Vec::new();
     for span in spans {
@@ -492,11 +497,11 @@ fn rich(spans: &[Span]) -> StyledText {
             ));
         }
     }
-    StyledText::new(SharedString::from(text)).with_highlights(marks)
+    text_piece(select, SharedString::from(text), marks)
 }
 
-/// A table as an even grid with hairlines.
-fn table_view(rows: &[Vec<String>], text: Pixels) -> AnyElement {
+/// A table as an even grid with hairlines; each cell's text is a piece of the selectable text.
+fn table_view(rows: &[Vec<String>], text: Pixels, select: &TextSelect) -> AnyElement {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     div()
         .my(theme::s_4())
@@ -517,7 +522,11 @@ fn table_view(rows: &[Vec<String>], text: Pixels) -> AnyElement {
                         .px(theme::s_6())
                         .py(theme::s_4())
                         .when(c > 0, |d| d.border_l_1().border_color(theme::line()))
-                        .child(row.get(c).cloned().unwrap_or_default())
+                        .child(text_piece(
+                            select,
+                            SharedString::from(row.get(c).cloned().unwrap_or_default()),
+                            Vec::new(),
+                        ))
                 }))
         }))
         .into_any_element()
@@ -778,8 +787,9 @@ fn sheet_grid_at(
 
 // ───────────────────────── Slides ─────────────────────────
 
-/// The pane: the embedded thumbnail, or the first slide's text without one.
-pub(super) fn slides_pane(view: &SlidesView) -> AnyElement {
+/// The pane: the embedded thumbnail, or the first slide's text without one (selectable on
+/// `select`'s surface).
+pub(super) fn slides_pane(view: &SlidesView, select: &TextSelect) -> AnyElement {
     match &view.thumb {
         Some(image) => img(Arc::clone(image))
             .size_full()
@@ -792,6 +802,7 @@ pub(super) fn slides_pane(view: &SlidesView) -> AnyElement {
             None,
             false,
             &gpui::ScrollHandle::new(),
+            select,
         ),
     }
 }
@@ -803,8 +814,9 @@ fn slide_card(
     size: Option<gpui::Size<Pixels>>,
     large: bool,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
-    slide_card_at(slide, size, large, 1., scroll)
+    slide_card_at(slide, size, large, 1., scroll, select)
 }
 
 /// [`slide_card`] with its text scaled by `zoom` (Quick Look's Ctrl+wheel); the card keeps its
@@ -815,6 +827,7 @@ fn slide_card_at(
     large: bool,
     zoom: f32,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let (title_size, line_size) = if large {
         (theme::fs_24() * zoom, theme::fs_15() * zoom)
@@ -857,20 +870,25 @@ fn slide_card_at(
                 .flex_none()
                 .text_size(title_size)
                 .font_weight(theme::FW_STRONG)
-                .child(slide.title.clone()),
+                .child(slide_text_piece(select, &slide.title)),
         )
     })
     .children(
         slide
             .lines
             .iter()
-            .map(|(depth, text)| bullet(*depth, text, indent, line_size)),
+            .map(|(depth, text)| bullet(*depth, text, indent, line_size, select)),
     )
     .into_any_element()
 }
 
+/// A slide's title or line, a piece of the selectable text.
+fn slide_text_piece(select: &TextSelect, text: &str) -> gpui::Div {
+    text_piece(select, SharedString::from(text.to_owned()), Vec::new())
+}
+
 /// One of a slide's text lines, indented by its level.
-fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels) -> gpui::Div {
+fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels, select: &TextSelect) -> gpui::Div {
     div()
         .flex()
         .flex_none()
@@ -884,16 +902,23 @@ fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels) -> gpui::Div {
                 .text_color(theme::text_subtle())
                 .child("•"),
         )
-        .child(div().flex_1().min_w_0().child(text.to_owned()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(slide_text_piece(select, text)),
+        )
 }
 
 /// The pane on a presentation with several slides: each slide under its number, the embedded
 /// thumbnail as the first (it is a picture of it) and the others as text cards, `width` wide.
-/// Text is all there is to show of the rest without a slide renderer.
+/// Text is all there is to show of the rest without a slide renderer; it can be selected on
+/// `select`'s surface.
 pub(super) fn slides_list(
     view: &SlidesView,
     width: Pixels,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let slides = &view.deck.slides;
     let items = slides.iter().enumerate().map(|(ix, slide)| {
@@ -911,7 +936,7 @@ pub(super) fn slides_list(
                     .child(img(Arc::clone(image)).size_full())
                     .into_any_element()
             }
-            _ => slide_text(slide),
+            _ => slide_text(slide, select),
         };
         div()
             .flex()
@@ -949,7 +974,7 @@ pub(super) fn slides_list(
 }
 
 /// A slide's text as a card in the pane's list, as tall as its text.
-fn slide_text(slide: &Slide) -> AnyElement {
+fn slide_text(slide: &Slide, select: &TextSelect) -> AnyElement {
     let card = div()
         .flex()
         .flex_none()
@@ -974,14 +999,14 @@ fn slide_text(slide: &Slide) -> AnyElement {
             div()
                 .text_size(theme::fs_13())
                 .font_weight(theme::FW_STRONG)
-                .child(slide.title.clone()),
+                .child(slide_text_piece(select, &slide.title)),
         )
     })
     .children(
         slide
             .lines
             .iter()
-            .map(|(depth, text)| bullet(*depth, text, theme::s_12(), theme::fs_11())),
+            .map(|(depth, text)| bullet(*depth, text, theme::s_12(), theme::fs_11(), select)),
     )
     .into_any_element()
 }

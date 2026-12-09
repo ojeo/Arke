@@ -416,19 +416,40 @@ impl Remotes {
         })
     }
 
-    /// Downloads one file to `dest` (created or replaced). On failure or cancel the partial
-    /// file is removed.
+    /// Downloads one file to `dest`. On failure or cancel the partial file is removed. A file
+    /// already there is replaced only once the new one is complete: it is written beside it
+    /// first.
     pub fn download_file(
         &self,
         url: &RemoteUrl,
         dest: &Path,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
-        let mut out = std::fs::File::create(dest)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let new = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        let (mut out, part) = match new(dest) {
+            Ok(out) => (out, None),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !dest.is_dir() => {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let part = dest.with_file_name(format!("arke-new-{}-{n}.tmp", std::process::id()));
+                (new(&part)?, Some(part))
+            }
+            Err(e) => return Err(e.into()),
+        };
         let result = self.download_to(url, &mut out, sink);
         drop(out);
+        let written = part.as_deref().unwrap_or(dest);
+        let result = result.and_then(|()| match &part {
+            Some(part) => Ok(std::fs::rename(part, dest)?),
+            None => Ok(()),
+        });
         if result.is_err() {
-            let _ = std::fs::remove_file(dest);
+            let _ = std::fs::remove_file(written);
         }
         result
     }

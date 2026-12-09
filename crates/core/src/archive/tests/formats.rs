@@ -9,6 +9,60 @@
 //! by Python 3.14's zipfile, `zstd-frames.zip` made by hand with its data in two frames.
 
 use super::*;
+
+/// Extracted into a folder that holds things already, every format leaves a link there alone and
+/// still fills the plain folder beside it.
+#[test]
+#[cfg(windows)]
+fn extracting_leaves_links_there_alone() {
+    let sb = Sandbox::new("links-there");
+    let names = [
+        "Linked/a.txt",
+        "plain/a.txt",
+        "plain/deep/a.txt",
+        "new/a.txt",
+    ];
+    let zip = sb.0.join("x.zip");
+    write_zip(&zip, &names.map(|n| (n.as_bytes(), &b"x"[..])));
+    let tar = sb.0.join("x.tar");
+    let mut builder = tar::Builder::new(File::create(&tar).unwrap());
+    let seven = sb.0.join("x.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&seven).unwrap();
+    for name in names {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_cksum();
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        writer.push_archive_entry(entry, Some(&b"x"[..])).unwrap();
+    }
+    builder.into_inner().unwrap();
+    writer.finish().unwrap();
+    for (archive, kind) in [
+        (&zip, ArchiveKind::Zip),
+        (&tar, ArchiveKind::Tar),
+        (&seven, ArchiveKind::SevenZip),
+    ] {
+        let dir = sb.0.join(kind.label());
+        let (dest, elsewhere) = (dir.join("dest"), dir.join("elsewhere"));
+        fs::create_dir_all(dest.join("plain")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        for link in [dest.join("linked"), dest.join(r"plain\deep")] {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(&elsewhere)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "junction");
+        }
+        let cancel = AtomicBool::new(false);
+        let summary = extract(archive, &dest, kind, &opts(&cancel, &|_| {})).unwrap();
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{kind:?}");
+        assert_eq!((summary.files, summary.skipped_unsafe), (2, 2), "{kind:?}");
+        assert!(dest.join(r"plain\a.txt").is_file() && dest.join(r"new\a.txt").is_file());
+    }
+}
 use zip::CompressionMethod;
 
 const BODY: &[u8] = b"Arke reads this back unchanged. ";

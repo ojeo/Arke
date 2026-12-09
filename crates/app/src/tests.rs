@@ -30,6 +30,7 @@ use crate::workspace::{CloseTab, NewTab, Workspace};
 
 mod a11y_tree;
 mod archive_password;
+mod arrange;
 mod blank_disc;
 mod check_over_thumbnail;
 mod click_parity;
@@ -40,7 +41,9 @@ mod conflicts;
 mod dialog_keys;
 mod dividers;
 mod drag_threshold;
+mod edit_layout;
 mod elevate;
+mod expanded_more_options;
 mod external_programs;
 mod extract_queue;
 mod favorites;
@@ -50,23 +53,31 @@ mod folder_views;
 mod follow_rename;
 mod idle;
 mod integration_api;
+mod keyboard_reach;
+mod known_folder_icons;
+mod layout_entry;
 mod lazy_submenus;
 mod list_inset;
 #[cfg(windows)]
 mod live_preview_save;
 #[cfg(windows)]
 mod live_recycle;
+mod menu_content;
 mod menu_customize;
 mod menu_parts;
 mod motion;
+mod notice_timeout;
 mod open_many;
 mod ops_panel;
 mod page_filter;
+mod paste_data;
+mod photo_wall;
 mod place_names;
 mod popup_menus;
 mod preview_info;
 mod preview_media;
 mod preview_resave;
+mod preview_select;
 mod preview_shelf;
 mod preview_text;
 mod properties_card;
@@ -77,10 +88,12 @@ mod quick_look_video;
 mod quiet_toasts;
 mod quiet_update;
 mod remote;
+mod row_marquee;
 mod scale;
 mod screen;
 mod search_columns;
 mod search_select;
+mod settings_reset;
 mod settings_search;
 mod side_menus;
 mod sidebar_keys;
@@ -92,6 +105,7 @@ mod sort_options;
 mod status_chip;
 mod stuck_drag;
 mod tab_drag;
+mod tab_menu;
 mod tab_strip;
 mod tabs;
 mod tests_columns;
@@ -101,6 +115,7 @@ mod tests_home_keys;
 mod tests_onboarding;
 mod tests_quick_access;
 mod text_input_menu;
+mod title_bar_tabs;
 mod toast_layout;
 mod too_big_for_bin;
 mod top_bar;
@@ -110,6 +125,7 @@ mod views;
 mod virtual_drop;
 mod whats_new;
 mod windows;
+mod workspaces_more;
 
 // The tests that were in this file, by topic; the helpers above them stay here.
 mod context_menu;
@@ -196,16 +212,21 @@ impl FakeVideoHost {
                     text: "no codec (test)".into(),
                 });
             } else {
+                // An audio file: the host answers with no picture size, and never sends frames.
+                let audio = Path::new(&name).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("flac")
+                });
+                let (width, height) = if audio { (0, 0) } else { (64, 36) };
                 send(Report::Opened {
                     session: id,
-                    width: 64,
-                    height: 36,
+                    width,
+                    height,
                     duration: Some(60.),
                     has_audio: true,
                     handles: Vec::new(),
                     adapter: 0,
                 });
-                if !name.starts_with("slow") {
+                if !audio && !name.starts_with("slow") {
                     send(Report::Frame {
                         session: id,
                         index: 0,
@@ -283,6 +304,10 @@ struct FakeShell {
     remote_clipboard: Mutex<Option<(Arc<crate::remote_shell::RemoteItems>, u32)>>,
     /// Virtual files on the clipboard (a Remote Desktop copy), read when there are no files.
     virtual_clipboard: Mutex<Option<FakeClipboardData>>,
+    /// A picture or text on the clipboard, read when there are no files (#675).
+    data_clipboard: Mutex<Option<crate::shell::ClipboardData>>,
+    /// The local time `local_parts` tells (`None`: it can't be told).
+    clock: Mutex<Option<[u16; 6]>>,
     seq: AtomicU32,
     /// Simulates an operation's effect on the file system (e.g. a new folder appears in FakeFs).
     on_op: Mutex<Option<OpHook>>,
@@ -316,6 +341,13 @@ struct FakeShell {
     packaged_types: Mutex<Vec<(String, Vec<String>)>>,
     /// Items added at the end of the whole Windows menu.
     extra_menu: Mutex<Vec<crate::shell::ShellMenuEntry>>,
+    /// Class ids blocked for File Explorer (`Shell Extensions\Blocked`, #731).
+    blocked_extensions: Mutex<Vec<String>>,
+    /// The file types under "New" (#735), and how many times they were read.
+    new_types: Mutex<crate::shell::NewTypes>,
+    new_types_read: std::sync::atomic::AtomicUsize,
+    /// New files given what their type starts with (path, fill).
+    filled: Mutex<Vec<(PathBuf, crate::shell::NewFill)>>,
     /// While set, reading one source's menu waits for a message on it (a slow source).
     part_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Submenus the whole menu says are still filling ([`crate::shell::ShellMenu::filling`]).
@@ -355,6 +387,10 @@ struct FakeShell {
     purge_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Files handed to Windows drag and drop (dragged into other apps).
     dragged_out: Mutex<Vec<Vec<PathBuf>>>,
+    /// Recycle Bin items whose shell IDs were read for a drag out (their `now` places), and how
+    /// many items each drag handed to Windows.
+    recycle_ids_read: Mutex<Vec<Vec<String>>>,
+    dragged_recycled: Mutex<Vec<usize>>,
     /// Programs started with files dropped on them (program, files).
     programs_run: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
     /// Drag-and-drop handlers of every folder and their menus (sessions from 200).
@@ -377,6 +413,8 @@ struct FakeShell {
     drag_returns: std::sync::atomic::AtomicBool,
     /// Another program's window is on top of Arke at the cursor.
     covered: std::sync::atomic::AtomicBool,
+    /// Esc was pressed since it was last asked about (`Shell::escape_pressed`).
+    escape: std::sync::atomic::AtomicBool,
     /// For each drag out, whether it was handed over after a lost press (`Shell::drag_out`).
     dragged_out_after_lost_press: Mutex<Vec<bool>>,
     /// Extra places (e.g. Downloads pointing at a temp folder).
@@ -394,6 +432,8 @@ struct FakeShell {
     /// Windows' recent files list, newest first, and the limit Arke asked for.
     recent: Mutex<Vec<crate::home::RecentFile>>,
     recent_limit: Mutex<Option<usize>>,
+    /// The files taken off the recent list (`remove_recent_file`).
+    recent_removed: Mutex<Vec<PathBuf>>,
     /// Windows' "Show recently used files" is off.
     recent_off: std::sync::atomic::AtomicBool,
     /// What the next file dialogs return (`None` is Cancel), and the requests they got.
@@ -432,6 +472,14 @@ struct FakeShell {
     pipe_missing: std::sync::atomic::AtomicBool,
     /// Files Windows' "Choose another app" dialog was opened for.
     chose_app: Mutex<Vec<PathBuf>>,
+    /// The apps every file's type offers in the "Open with" submenu (#821), as (id, name), and
+    /// how many times they were read.
+    type_apps: Mutex<Vec<(String, String)>>,
+    type_apps_read: std::sync::atomic::AtomicUsize,
+    /// Files opened with one of those apps: the file and the app's id.
+    opened_with: Mutex<Vec<(PathBuf, String)>>,
+    /// Files the "choose the default app" dialog (Properties "Change...") was opened for.
+    set_default_app_calls: Mutex<Vec<PathBuf>>,
     /// Attribute changes asked for (paths, bits set, bits cleared); they fail while
     /// `fail_attributes` is set.
     attribute_calls: Mutex<Vec<(Vec<PathBuf>, u32, u32)>>,
@@ -445,6 +493,14 @@ struct FakeShell {
     native_properties: Mutex<Vec<Vec<PathBuf>>>,
     /// Drives holding a blank disc.
     blank_discs: Mutex<Vec<PathBuf>>,
+    /// Drives handed to File Explorer (`hand_drive_to_explorer`).
+    pub(crate) handed_drives: Mutex<Vec<PathBuf>>,
+    /// Texts the fake shell knows as places that aren't file-system folders (`is_namespace_path`).
+    pub(crate) namespace_paths: Mutex<Vec<String>>,
+    /// What was handed to File Explorer as typed (`open_namespace_in_explorer`).
+    pub(crate) namespace_opened: Mutex<Vec<String>>,
+    /// Extensions (lowercase, no dot) Windows opens with Arke itself (`opens_with_arke`, #913).
+    pub(crate) arke_types: Mutex<Vec<String>>,
     /// Operations run as administrator ("Continue as administrator", #586).
     elevated: Mutex<Vec<crate::shell::SettledOp>>,
     /// Copies and moves run as settled with the user (`Shell::file_op_settled`).
@@ -548,6 +604,18 @@ impl Shell for FakeShell {
         self.opened.lock().extend(paths.iter().cloned());
         self.opened_batches.lock().push(paths.to_vec());
         Vec::new()
+    }
+
+    fn opens_with_arke(&self, path: &Path) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "opens_with_arke called on the UI thread"
+        );
+        let Some(ext) = path.extension() else {
+            return false;
+        };
+        let ext = ext.to_string_lossy().to_lowercase();
+        self.arke_types.lock().contains(&ext)
     }
 
     fn expand_env(&self, input: &str) -> String {
@@ -857,6 +925,10 @@ impl Shell for FakeShell {
         })
     }
 
+    fn escape_pressed(&self) -> bool {
+        self.escape.swap(false, Ordering::Relaxed)
+    }
+
     fn covered_at_cursor(&self, _owner: Option<WindowRef>) -> bool {
         self.covered.load(Ordering::Relaxed)
     }
@@ -947,6 +1019,57 @@ impl Shell for FakeShell {
                 .collect(),
         ));
         Ok(OpOutcome::Done)
+    }
+
+    fn recycle_restore_to(
+        &self,
+        items: &[crate::shell::RecycledItem],
+        dest: &Path,
+        _owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_restore_to called on the UI thread"
+        );
+        self.recycled.lock().retain(|kept| !items.contains(kept));
+        self.undone.lock().push(crate::shell::Undo::PutBack(
+            items
+                .iter()
+                .map(|item| crate::shell::PutBack {
+                    now: item.now.clone(),
+                    parent: dest.to_path_buf(),
+                    name: item.name.clone(),
+                })
+                .collect(),
+        ));
+        Ok(OpOutcome::Done)
+    }
+
+    fn recycle_drag_ids(
+        &self,
+        items: &[crate::shell::RecycledItem],
+    ) -> Result<crate::shell::RecycleIds, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_drag_ids called on the UI thread"
+        );
+        self.recycle_ids_read
+            .lock()
+            .push(items.iter().map(|item| item.now.clone()).collect());
+        Ok(crate::shell::RecycleIds {
+            folder: vec![0],
+            children: vec![vec![0]; items.len()],
+        })
+    }
+
+    fn drag_out_recycled(
+        &self,
+        ids: &crate::shell::RecycleIds,
+        _image: Option<&crate::shell::DragImage>,
+        _after_lost_press: bool,
+    ) -> Result<crate::shell::DragOutEnd, ShellError> {
+        self.dragged_recycled.lock().push(ids.children.len());
+        Ok(crate::shell::DragOutEnd::Finished)
     }
 
     fn recycle_purge(
@@ -1067,6 +1190,22 @@ impl Shell for FakeShell {
         self.clipboard.lock().is_some()
             || self.remote_clipboard.lock().is_some()
             || self.virtual_clipboard.lock().is_some()
+    }
+
+    fn clipboard_has_data(&self) -> bool {
+        self.data_clipboard.lock().is_some()
+    }
+
+    fn clipboard_data(&self) -> Result<Option<crate::shell::ClipboardData>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        Ok(self.data_clipboard.lock().clone())
+    }
+
+    fn local_parts(&self, _time: SystemTime) -> Option<[u16; 6]> {
+        *self.clock.lock()
     }
 
     fn is_local_disk(&self, path: &Path) -> bool {
@@ -1228,6 +1367,40 @@ impl Shell for FakeShell {
             .collect()
     }
 
+    fn packaged_commands_of_type(&self, kind: &str) -> Vec<String> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.packaged_types
+            .lock()
+            .iter()
+            .filter(|(_, types)| types.iter().any(|t| t.eq_ignore_ascii_case(kind)))
+            .map(|(clsid, _)| clsid.clone())
+            .collect()
+    }
+
+    fn blocked_shell_extensions(&self) -> Arc<[String]> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.blocked_extensions.lock().clone().into()
+    }
+
+    fn new_file_types(&self) -> crate::shell::NewTypes {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "New's file types read on the UI thread"
+        );
+        self.new_types_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.new_types.lock().clone()
+    }
+
+    fn fill_new_file(&self, path: &Path, fill: &crate::shell::NewFill) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "a new file filled on the UI thread"
+        );
+        self.filled.lock().push((path.to_path_buf(), fill.clone()));
+        Ok(())
+    }
+
     fn shell_menu_handlers(
         &self,
         _paths: &[PathBuf],
@@ -1303,6 +1476,8 @@ impl Shell for FakeShell {
             "clipboard opened on the UI thread"
         );
         *self.clipboard_text.lock() = Some(text.to_owned());
+        // Another clipboard now, as the real one's sequence number says.
+        self.seq.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1416,6 +1591,27 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        self.handed_drives.lock().push(root.to_path_buf());
+    }
+
+    fn is_namespace_path(&self, text: &str) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "is_namespace_path called on the UI thread"
+        );
+        self.namespace_paths.lock().iter().any(|p| p == text)
+    }
+
+    fn open_namespace_in_explorer(&self, target: &str) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_namespace_in_explorer called on the UI thread"
+        );
+        self.namespace_opened.lock().push(target.to_owned());
+        Ok(())
+    }
+
     fn is_optical(&self, root: &Path) -> bool {
         self.blank_discs.lock().iter().any(|d| d == root)
     }
@@ -1461,6 +1657,16 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn set_default_app(&self, path: &Path, _owner: Option<WindowRef>) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "set_default_app called on the UI thread"
+        );
+        self.set_default_app_calls.lock().push(path.to_path_buf());
+        *self.app_name.lock() = Some("Paint".into());
+        Ok(())
+    }
+
     fn choose_app(&self, path: &Path, _owner: Option<WindowRef>) -> Result<(), ShellError> {
         assert!(
             !arke_core::fs::is_ui_thread(),
@@ -1469,6 +1675,38 @@ impl Shell for FakeShell {
         self.chose_app.lock().push(path.to_path_buf());
         *self.app_name.lock() = Some("Paint".into());
         Ok(())
+    }
+
+    fn type_apps(&self, _: &Path, _: u32) -> Vec<crate::shell::TypeApp> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "type_apps called on the UI thread"
+        );
+        self.type_apps_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.type_apps
+            .lock()
+            .iter()
+            .map(|(id, name)| crate::shell::TypeApp {
+                id: id.clone(),
+                name: name.clone(),
+                icon: None,
+            })
+            .collect()
+    }
+
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_with_type_app called on the UI thread"
+        );
+        let offered = self.type_apps.lock().iter().any(|(known, _)| known == id);
+        if offered {
+            self.opened_with
+                .lock()
+                .push((path.to_path_buf(), id.to_owned()));
+        }
+        Ok(offered)
     }
 
     fn file_details(&self, _: &Path) -> crate::shell::FileDetails {
@@ -1608,6 +1846,16 @@ impl Shell for FakeShell {
         );
         *self.recent_limit.lock() = Some(limit);
         self.recent.lock().clone()
+    }
+
+    fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recent file removed on the UI thread"
+        );
+        self.recent.lock().retain(|r| r.path != path);
+        self.recent_removed.lock().push(path.to_path_buf());
+        Ok(())
     }
 
     fn pick_file(
@@ -1759,9 +2007,13 @@ fn setup<'a>(
     let (host, cx) = cx.add_window_view(move |window, cx| {
         use gpui::AppContext as _;
         let view = cx.new(|cx| Explorer::new(services, start, None, Instant::now(), window, cx));
+        // As in the window's own (`Workspace::new`): losing the keyboard fails the test.
+        let focus_lost =
+            cx.on_focus_lost(window, |_, window, _| crate::workspace::focus_lost(window));
         PaneHost {
             view,
             title: crate::explorer::TitleLayout::default(),
+            _focus_lost: focus_lost,
         }
     });
     let view = host.read_with(cx, |host, _| host.view.clone());
@@ -1772,6 +2024,7 @@ fn setup<'a>(
 struct PaneHost {
     view: Entity<Explorer>,
     title: crate::explorer::TitleLayout,
+    _focus_lost: gpui::Subscription,
 }
 
 impl gpui::Render for PaneHost {
@@ -2086,17 +2339,33 @@ fn middle_click_drawn(cx: &mut VisualTestContext, selector: &'static str) {
 
 /// Opens Home from the sidebar's Home row; `new_tab`: with Ctrl held, in a new tab.
 fn open_home(cx: &mut VisualTestContext, new_tab: bool) {
+    // Ctrl alone opens it behind (#591): Ctrl+Shift opens it in front.
     let modifiers = if new_tab {
-        gpui::Modifiers::control()
+        gpui::Modifiers::control_shift()
     } else {
         gpui::Modifiers::none()
     };
+    cx.run_until_parked();
+    // The sidebar collapsed to its column of icons has Home as a button there.
+    if cx.debug_bounds("open-home").is_none() {
+        assert!(
+            !new_tab,
+            "a new tab from the column of icons isn't needed yet"
+        );
+        press_as(cx, "Button", &t!("home.title"));
+        return;
+    }
     click_drawn_with(cx, "open-home", modifiers);
 }
 
-/// Opens the Recycle Bin from its row in the sidebar.
+/// Opens the Recycle Bin from its row in the sidebar (its button in the collapsed one).
 fn open_recycle(cx: &mut VisualTestContext) {
-    press_as(cx, "TreeItem", &t!("recycle.title"));
+    let title = t!("recycle.title");
+    screen::connect(cx);
+    let in_tree = screen::Screen::read(cx)
+        .with_role("TreeItem")
+        .any(|n| n.label() == title);
+    press_as(cx, if in_tree { "TreeItem" } else { "Button" }, &title);
 }
 
 /// Closes Settings from the sidebar's Settings row, which closes it while it is shown.
@@ -2475,9 +2744,11 @@ fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
         active_pane: 0,
         ratio: 0.5,
         pinned: false,
+        name: None,
         synced: false,
         home,
         page: None,
+        expanded: Vec::new(),
         other: serde_json::Map::new(),
     }
 }

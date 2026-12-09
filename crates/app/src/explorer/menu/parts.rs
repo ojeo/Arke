@@ -77,6 +77,21 @@ pub(crate) enum ShellMenuEvent {
     PinTypes(Vec<(String, Vec<String>)>),
     /// A submenu filled only when opened (`explorer/menu/lazy.rs`).
     Submenu(super::lazy::Filled),
+    /// A packaged app's command for these items, read on its own beside the whole menu (#809):
+    /// its class id and its menu.
+    Packaged {
+        request: u64,
+        clsid: String,
+        result: PartResult,
+    },
+    /// The file types under a folder's "New" were read (`explorer/menu/new_types.rs`, #735).
+    NewTypes(Box<super::new_types::NewRead>),
+    /// The apps Windows offers for a file's type were read for the "Open with" submenu of the
+    /// context menu `menu` (its serial; `explorer/menu/open_with.rs`, #821).
+    TypeApps {
+        menu: u64,
+        apps: Vec<crate::shell::TypeApp>,
+    },
     /// One drag-and-drop handler's menu for a drop menu (`explorer/menu/drop_parts.rs`), the
     /// handler `order`th in its folder's list.
     DropPart {
@@ -330,6 +345,47 @@ impl Explorer {
         cx.notify();
     }
 
+    /// A packaged app's command for the menu's items, read on its own (#809): kept until the
+    /// whole Windows menu is in, then put under "More options" unless that menu has it already.
+    /// Its rows run in its own menu, released with the others when the menu closes.
+    fn handle_packaged(
+        &mut self,
+        request: u64,
+        clsid: String,
+        result: PartResult,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((part, took)) = result else {
+            return;
+        };
+        let Some(menu) = self
+            .context_menu
+            .open
+            .as_mut()
+            .filter(|m| m.shell_request == Some(request) || m.whole_request == Some(request))
+        else {
+            self.services.shell.release_shell_menu(part.session);
+            return;
+        };
+        if part.entries.is_empty() {
+            // Not shown for these items.
+            self.services.shell.release_shell_menu(part.session);
+            return;
+        }
+        log::info!("menu packaged command {clsid}: {} ms", took.as_millis());
+        let entries: Vec<MenuEntry> = part
+            .entries
+            .into_iter()
+            .map(|e| MenuEntry::from_shell_in(e, &[], Some(part.session)))
+            .collect();
+        menu.parts.push((part.session, entries.clone()));
+        menu.packaged.push((clsid, entries));
+        if menu.whole_request == Some(request) {
+            menu.add_packaged();
+            cx.notify();
+        }
+    }
+
     /// The whole menu is in: learn, in the background, where each pinned command in it comes
     /// from, for the ones not known yet, and the item kind packaged ones showed for.
     pub(super) fn learn_pin_owners(
@@ -339,9 +395,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let settings = &SettingsStore::global(cx).read(cx).settings;
-        let Some(MenuEntry::Submenu { children, .. }) =
-            menu.shell_slot.and_then(|ix| menu.entries.get(ix))
-        else {
+        let Some(children) = menu.shell_children() else {
             return;
         };
         let mut unknown: Vec<(String, Option<String>)> = Vec::new();
@@ -431,6 +485,13 @@ impl Explorer {
             } => self.handle_menu_part(request, &name, &owner, kind, result, cx),
             ShellMenuEvent::PinSeen(seen) => note_pin_seen(seen, cx),
             ShellMenuEvent::Submenu(filled) => self.handle_submenu_filled(filled, cx),
+            ShellMenuEvent::Packaged {
+                request,
+                clsid,
+                result,
+            } => self.handle_packaged(request, clsid, result, cx),
+            ShellMenuEvent::NewTypes(read) => self.new_types_read(*read, cx),
+            ShellMenuEvent::TypeApps { menu, apps } => self.handle_type_apps(menu, apps, cx),
             ShellMenuEvent::DropPart {
                 request,
                 order,

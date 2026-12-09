@@ -317,7 +317,9 @@ impl Render for SearchBox {
 }
 
 /// A page's search box in its title row, as wide as the folder's at rest.
-pub(crate) fn title_slot(search: Entity<SearchBox>) -> AnyElement {
+/// Before a folder's title row was drawn (`workspace::title_bar`, `page_title_middle`); the box
+/// fills it.
+pub(crate) fn title_slot(search: impl IntoElement) -> AnyElement {
     div()
         .flex_shrink(1.)
         .w(gpui::relative(REST_SHARE))

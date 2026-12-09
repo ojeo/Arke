@@ -21,14 +21,18 @@ pub(crate) use crate::platform::error::{EjectError, NetError, PlatformError};
 // What a drive's disc is (`platform/disc.rs`).
 pub(crate) use crate::platform::disc::DiscMedia;
 
+// The file types under "New" (`platform/shell_new.rs`, #735).
+pub(crate) use crate::platform::shell_new::{NewFill, NewType, NewTypes};
+
 // The data the platform layer works with (`platform/types.rs`).
 #[cfg(test)]
 pub(crate) use crate::platform::types::Holder;
 pub(crate) use crate::platform::types::{
-    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers, FileDetails,
-    FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
-    PdfRender, PickRequest, Placed, PutBack, RecycledItem, Seen, SettledOp, ShellMenu,
-    ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
+    Access, AssocApp, ClipboardData, ClipboardFiles, CloudScan, DragImage, DragImageRequest,
+    DragOffers, FileDetails, FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect,
+    OpOutcome, OpProgress, OsError, PdfRender, PickRequest, Placed, PutBack, RecycleIds,
+    RecycledItem, Seen, SettledOp, ShellMenu, ShellMenuEntry, TypeApp, Undo, VolumeInfo, WindowRef,
+    tidy_separators,
 };
 
 /// The system window GPUI draws `window` in, where the platform has one.
@@ -145,6 +149,9 @@ pub(crate) enum ShellError {
     /// Launching was denied, usually by antivirus or policy blocking other programs.
     #[error("{}", t!("error.open_blocked", error = .0.message()))]
     OpenBlocked(#[source] OsError),
+    /// The file's type opens with Arke itself, so opening it would only come back here (#913).
+    #[error("{}", t!("error.opens_with_arke"))]
+    OpensWithArke,
     /// Not available on this shell (default trait implementations).
     #[error("{}", t!("undo.unsupported"))]
     Unsupported,
@@ -266,6 +273,7 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
         }
         FailReason::InUse => t!("fail.in_use", name = name),
         FailReason::AccessDenied => t!("fail.access_denied", name = name),
+        FailReason::StillBusy => t!("fail.still_busy", name = name),
         FailReason::ReadOnly => t!("fail.read_only", name = name),
         FailReason::PathTooLong => t!("fail.too_long", name = name),
         FailReason::NoRecycleBin => t!("fail.no_recycle_bin", name = name),
@@ -446,6 +454,7 @@ fn failures_summary_text(summary: &FailureSummary) -> String {
     let why = match summary.reason {
         FailReason::InUse => t!("fail.why_in_use").into_owned(),
         FailReason::AccessDenied => t!("fail.why_denied").into_owned(),
+        FailReason::StillBusy => t!("fail.why_still_busy").into_owned(),
         FailReason::ReadOnly => t!("fail.why_read_only").into_owned(),
         FailReason::PathTooLong => t!("fail.why_too_long").into_owned(),
         FailReason::NoRecycleBin | FailReason::TooBigForBin => t!("fail.why_no_bin").into_owned(),
@@ -785,6 +794,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
             .filter_map(|path| Some((path.clone(), self.open(path, sort).err()?)))
             .collect()
     }
+    /// Whether the system opens `path`, a file, with this Arke: its type's default program is
+    /// Arke's own exe (#913). Handing such a file to [`Self::open`] only starts Arke with it again,
+    /// so it is never handed over. Background thread.
+    fn opens_with_arke(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
     /// Expands environment variables such as `%USERPROFILE%` and a leading `~`. Pure.
     fn expand_env(&self, input: &str) -> String;
     /// Local time for display. Pure.
@@ -876,6 +892,12 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = owner;
         false
     }
+    /// Whether Esc is down or was pressed since this was last asked, whoever got the key: Windows
+    /// takes Ctrl+Esc for Start, so the window never sees the Esc that cancels a Ctrl drag.
+    /// UI thread, no file system access.
+    fn escape_pressed(&self) -> bool {
+        false
+    }
     /// The top-level window under the cursor and where the cursor is in its client area
     /// (physical pixels), for a tab dropped outside its window. `None` when unknown: the caller
     /// then works it out from window bounds. UI thread, no file system access.
@@ -932,6 +954,42 @@ pub(crate) trait Shell: Send + Sync + 'static {
             })
             .collect();
         self.undo(&Undo::PutBack(back), owner)
+    }
+    /// Moves Recycle Bin items out of the bin into the folder `dest`, as File Explorer does when
+    /// they are dragged out or cut and pasted there: each keeps its original name. Windows asks if
+    /// a file with the same name already exists there. Background thread.
+    fn recycle_restore_to(
+        &self,
+        items: &[RecycledItem],
+        dest: &Path,
+        owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        let back = items
+            .iter()
+            .map(|item| PutBack {
+                now: item.now.clone(),
+                parent: dest.to_path_buf(),
+                name: item.name.clone(),
+            })
+            .collect();
+        self.undo(&Undo::PutBack(back), owner)
+    }
+    /// Reads the shell's IDs of Recycle Bin `items`, which a drag of them out of the window needs
+    /// ([`Self::drag_out_recycled`]). Slow for a big bin: background thread, when the drag starts.
+    fn recycle_drag_ids(&self, items: &[RecycledItem]) -> Result<RecycleIds, ShellError> {
+        let _ = items;
+        Ok(RecycleIds::default())
+    }
+    /// Drags Recycle Bin items into another program as the shell's own items, offering a move
+    /// only (the bin has no copy). Like [`Self::drag_out`]: UI thread, while the button is down.
+    fn drag_out_recycled(
+        &self,
+        ids: &RecycleIds,
+        image: Option<&DragImage>,
+        after_lost_press: bool,
+    ) -> Result<DragOutEnd, ShellError> {
+        let _ = (ids, image, after_lost_press);
+        Ok(DragOutEnd::Finished)
     }
     /// Permanently deletes Recycle Bin items (their data and their bin records). Shows no Windows dialogs: the caller
     /// confirms first, progress goes to `progress` and setting `progress.cancel` stops before the next item. Items that
@@ -990,6 +1048,19 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn clipboard_seq(&self) -> u32;
     /// Whether the clipboard has files, virtual ones included (format check only, clipboard not opened). UI thread safe.
     fn clipboard_has_files(&self) -> bool;
+    /// Whether the clipboard has a picture or text, which Paste makes a new file of when there
+    /// are no files (#675). A format check only: the clipboard is not opened or read. UI thread safe.
+    fn clipboard_has_data(&self) -> bool {
+        false
+    }
+    /// Whether Paste has something to paste: files, a picture or text. UI thread safe.
+    fn clipboard_can_paste(&self) -> bool {
+        self.clipboard_has_files() || self.clipboard_has_data()
+    }
+    /// The picture or text on the clipboard (#675); `None` if there is neither. Background thread.
+    fn clipboard_data(&self) -> Result<Option<ClipboardData>, ShellError> {
+        Ok(None)
+    }
 
     /// Whether the path is on a local disk: internal, USB stick, SD card or RAM disk, but not a
     /// network or optical drive (thumbnails, folder sizes and cloud status are local only). Background thread.
@@ -1134,6 +1205,31 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
         Err(ShellError::Unsupported)
     }
+    /// The packaged apps' commands registered for item kind `kind` itself (`.txt`, `Directory`,
+    /// `Drive`, `Directory\Background`), not only for every file (`*`): the classic Windows
+    /// menu brings those already, so only these are read on their own (#809). Background thread.
+    fn packaged_commands_of_type(&self, _kind: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Class ids of the shell extensions and commands blocked for File Explorer
+    /// (`Shell Extensions\Blocked`): left out of "More options" too (#731). Kept a few minutes
+    /// by the platform. Background thread.
+    fn blocked_shell_extensions(&self) -> Arc<[String]> {
+        Vec::new().into()
+    }
+    /// The file types under "New" in a folder's menu (their `ShellNew` registrations, #735) and
+    /// the shortcut. Reads every extension's key in the registry: a background thread, and the
+    /// caller keeps it.
+    fn new_file_types(&self) -> NewTypes {
+        NewTypes::default()
+    }
+    /// Gives the file just made at `path` what its type starts with: a template's or the
+    /// registry's bytes, or the type's command run on it (the shortcut wizard). Background
+    /// thread.
+    fn fill_new_file(&self, path: &Path, fill: &NewFill) -> Result<(), ShellError> {
+        let _ = (path, fill);
+        Err(ShellError::Unsupported)
+    }
     /// The drag-and-drop handlers of the folder `folder` (`shellex\DragDropHandlers`), whose items
     /// File Explorer adds to the menu of a drop there with the right button. Background thread.
     fn shell_drop_handlers(
@@ -1158,6 +1254,24 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError>;
     /// Opens in Windows Explorer, selecting the item when `select` is set. Background thread.
     fn reveal_in_explorer(&self, path: &Path, select: bool) -> Result<(), ShellError>;
+    /// Whether `text` names a place that isn't a file-system folder (a Control Panel page, a
+    /// virtual `shell:` folder, a `::{CLSID}` object), which only File Explorer shows (#504).
+    /// Background thread.
+    fn is_namespace_path(&self, text: &str) -> bool {
+        let _ = text;
+        false
+    }
+    /// Opens `target`, a place from [`Self::is_namespace_path`] as it was typed, in File Explorer
+    /// (#504). Background thread.
+    fn open_namespace_in_explorer(&self, target: &str) -> Result<(), ShellError> {
+        let _ = target;
+        Err(ShellError::Unsupported)
+    }
+    /// Hands the drive at `root` to File Explorer (a blank disc to burn, #470): while File
+    /// Explorer keeps opening folders on it, "Open folders in Arke" leaves them to it.
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        let _ = root;
+    }
     /// Shortcut (`.lnk`) target and whether it is a folder. Uses the data stored in the link (`IShellLink`) without
     /// touching the target, so disconnected network targets do not hang. `None` for non-file-system targets
     /// (Control Panel, URLs, ...). Background thread.
@@ -1192,6 +1306,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn recent_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
         let _ = limit;
         Vec::new()
+    }
+    /// Takes `path` off the Windows recent list: deletes its shortcut(s) from the user's Recent
+    /// folder, as File Explorer's "Remove from recent files" does. The file itself is not
+    /// touched. Background thread.
+    fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
+        let _ = path;
+        Err(ShellError::Unsupported)
     }
     /// Which physical drive `path` is on, for the operation queue: jobs on the same key run one
     /// after another. The default is the volume (`E:`, or `\\server\share` for network shares). Background thread.
@@ -1235,6 +1356,27 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// Windows "Choose another app" dialog, as Explorer opens it, with "Always" (saved by
     /// Windows itself, never by Arke). Background thread.
     fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
+        let _ = (path, owner);
+        Err(ShellError::Unsupported)
+    }
+    /// The apps Windows offers for `path`'s type in its "Open with" submenu (#821), in its order,
+    /// with icons `icon_px` pixels wide. Empty when there are none or they can't be read.
+    /// Background thread.
+    fn type_apps(&self, path: &Path, icon_px: u32) -> Vec<TypeApp> {
+        let _ = (path, icon_px);
+        Vec::new()
+    }
+    /// Opens `path` with the app Windows names `id` (a [`TypeApp::id`] from [`Self::type_apps`]),
+    /// as File Explorer's "Open with" submenu does. `Ok(false)` when Windows no longer offers
+    /// that app for the type. Background thread.
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        let _ = (path, id);
+        Err(ShellError::Unsupported)
+    }
+    /// Windows' "How do you want to open .xxx files from now on?" chooser, as File Explorer's
+    /// Properties "Change..." shows it: the pick becomes the default app of the file type, and
+    /// nothing is opened. Background thread.
+    fn set_default_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         let _ = (path, owner);
         Err(ShellError::Unsupported)
     }

@@ -24,6 +24,7 @@ static SHOW_SIZE: AtomicBool = AtomicBool::new(true);
 static SHOW_EXTENSION: AtomicBool = AtomicBool::new(false);
 static SHOW_ATTRIBUTES: AtomicBool = AtomicBool::new(false);
 static SHOW_LINK_TARGET: AtomicBool = AtomicBool::new(false);
+static SHOW_DIMENSIONS: AtomicBool = AtomicBool::new(false);
 static SINGLE_CLICK: AtomicBool = AtomicBool::new(false);
 static POINT_TO_SELECT: AtomicBool = AtomicBool::new(true);
 /// Dragged column widths (px, 0 = default), in [`Col`] order
@@ -32,6 +33,12 @@ static WIDTHS: [AtomicU32; Col::ALL.len()] = [const { AtomicU32::new(0) }; Col::
 static PREVIEW_W: AtomicU32 = AtomicU32::new(0);
 /// Dragged share of the preview pane's height for its content (thousandths, 0 = automatic).
 static PREVIEW_SPLIT: AtomicU32 = AtomicU32::new(0);
+/// The preview pane's details are folded away, so the preview takes their room (#180).
+static PREVIEW_INFO_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Dragged width of Quick Look's card (px, 0 = automatic, from the window).
+static LOOK_W: AtomicU32 = AtomicU32::new(0);
+/// Dragged height of Quick Look's card (px, 0 = automatic).
+static LOOK_H: AtomicU32 = AtomicU32::new(0);
 /// Column view widths (px, 0 = default), in [`ViewColumn`] order.
 static VIEW_COLUMN_W: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The columns after Name, left to right.
@@ -68,13 +75,15 @@ pub(crate) enum Col {
     Attributes,
     /// Where a symlink or junction points.
     LinkTarget,
+    /// A picture's width and height ("4000 × 3000"), read from its header in the background.
+    Dimensions,
     /// The folder a search hit is in. Only search results have it: it isn't toggled or moved,
     /// but it is sized like the others.
     Location,
 }
 
 impl Col {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Name,
         Self::Modified,
         Self::Created,
@@ -83,18 +92,20 @@ impl Col {
         Self::Extension,
         Self::Attributes,
         Self::LinkTarget,
+        Self::Dimensions,
         Self::Location,
     ];
 
     /// The columns after Name in their default order. Size comes last, where it has always been;
     /// the newer ones sit between Type and Size.
-    pub(crate) const MOVABLE: [Self; 7] = [
+    pub(crate) const MOVABLE: [Self; 8] = [
         Self::Modified,
         Self::Created,
         Self::Type,
         Self::Extension,
         Self::Attributes,
         Self::LinkTarget,
+        Self::Dimensions,
         Self::Size,
     ];
 
@@ -113,6 +124,7 @@ impl Col {
             Self::Extension => "extension",
             Self::Attributes => "attributes",
             Self::LinkTarget => "link_target",
+            Self::Dimensions => "dimensions",
             Self::Location => "location",
         }
     }
@@ -133,12 +145,14 @@ impl Col {
             Self::Extension => t!("col.extension"),
             Self::Attributes => t!("col.attributes"),
             Self::LinkTarget => t!("col.link_target"),
+            Self::Dimensions => t!("col.dimensions"),
             Self::Location => t!("col.location"),
         }
     }
 
     /// The sort order this column's header picks; `None` for Link target (its values are read in
-    /// the background, so there's nothing to sort the listing by yet).
+    /// the background, so there's nothing to sort the listing by yet). Dimensions sorts once every
+    /// picture's header has been read (`explorer/dimensions.rs`).
     pub(crate) const fn sort_column(self) -> Option<arke_core::SortColumn> {
         use arke_core::SortColumn as S;
         Some(match self {
@@ -149,6 +163,7 @@ impl Col {
             Self::Size => S::Size,
             Self::Extension => S::Extension,
             Self::Attributes => S::Attributes,
+            Self::Dimensions => S::Dimensions,
             Self::LinkTarget | Self::Location => return None,
         })
     }
@@ -164,6 +179,7 @@ impl Col {
             Self::Extension => SHOW_EXTENSION.load(Ordering::Relaxed),
             Self::Attributes => SHOW_ATTRIBUTES.load(Ordering::Relaxed),
             Self::LinkTarget => SHOW_LINK_TARGET.load(Ordering::Relaxed),
+            Self::Dimensions => SHOW_DIMENSIONS.load(Ordering::Relaxed),
             Self::Location => false,
         }
     }
@@ -179,6 +195,7 @@ impl Col {
             Self::Extension => settings.show_extension,
             Self::Attributes => settings.show_attributes,
             Self::LinkTarget => settings.show_link_target,
+            Self::Dimensions => settings.show_dimensions,
             Self::Location => false,
         }
     }
@@ -194,6 +211,7 @@ impl Col {
             Self::Extension => &mut settings.show_extension,
             Self::Attributes => &mut settings.show_attributes,
             Self::LinkTarget => &mut settings.show_link_target,
+            Self::Dimensions => &mut settings.show_dimensions,
         })
     }
 
@@ -208,6 +226,7 @@ impl Col {
             Self::Extension => theme::col_extension(),
             Self::Attributes => theme::col_attributes(),
             Self::LinkTarget => theme::col_link_target(),
+            Self::Dimensions => theme::col_dimensions(),
             Self::Location => theme::col_location(),
         }
     }
@@ -295,6 +314,19 @@ pub(crate) fn set_preview_split(share: Option<f32>, cx: &mut App) {
     }
 }
 
+/// Whether the preview pane's details are folded away (#180).
+pub(crate) fn preview_info_hidden() -> bool {
+    PREVIEW_INFO_HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Folds the preview pane's details away or brings them back; every window redraws it. Saved by
+/// the caller.
+pub(crate) fn set_preview_info_hidden(hidden: bool, cx: &mut App) {
+    if PREVIEW_INFO_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {
+        note_change(cx);
+    }
+}
+
 /// Current share for saving (`None` if automatic).
 pub(crate) fn stored_preview_split() -> Option<u16> {
     u16::try_from(PREVIEW_SPLIT.load(Ordering::Relaxed))
@@ -307,6 +339,38 @@ pub(crate) fn stored_preview_width() -> Option<u16> {
     u16::try_from(PREVIEW_W.load(Ordering::Relaxed))
         .ok()
         .filter(|&w| w != 0)
+}
+
+/// The size the user dragged Quick Look's card to: width and height, each `None` while automatic
+/// (it follows the window).
+pub(crate) fn look_size() -> (Option<Pixels>, Option<Pixels>) {
+    let read = |slot: &AtomicU32| match slot.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(px(v as f32)),
+    };
+    (read(&LOOK_W), read(&LOOK_H))
+}
+
+/// Sets the card's size while dragging (`None`: automatic again); every window redraws it on
+/// change. The caller clamps it and saves it on release.
+pub(crate) fn set_look_size(size: (Option<Pixels>, Option<Pixels>), cx: &mut App) {
+    let value = |v: Option<Pixels>| v.map_or(0, |v| f32::from(v).round().max(1.) as u32);
+    let (w, h) = (value(size.0), value(size.1));
+    let changed = LOOK_W.swap(w, Ordering::Relaxed) != w;
+    let changed = LOOK_H.swap(h, Ordering::Relaxed) != h || changed;
+    if changed {
+        note_change(cx);
+    }
+}
+
+/// Current card size for saving (`None`: automatic).
+pub(crate) fn stored_look_size() -> (Option<u16>, Option<u16>) {
+    let read = |slot: &AtomicU32| {
+        u16::try_from(slot.load(Ordering::Relaxed))
+            .ok()
+            .filter(|&v| v != 0)
+    };
+    (read(&LOOK_W), read(&LOOK_H))
 }
 
 /// The column view's resizable columns (the third one, the preview, takes what they leave).
@@ -419,6 +483,7 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
         (&SHOW_EXTENSION, settings.show_extension),
         (&SHOW_ATTRIBUTES, settings.show_attributes),
         (&SHOW_LINK_TARGET, settings.show_link_target),
+        (&SHOW_DIMENSIONS, settings.show_dimensions),
     ] {
         changed |= slot.swap(value, Ordering::Relaxed) != value;
     }
@@ -437,6 +502,15 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
         u32::from(v).clamp(PREVIEW_SPLIT_RANGE.0, PREVIEW_SPLIT_RANGE.1)
     });
     changed |= PREVIEW_SPLIT.swap(split, Ordering::Relaxed) != split;
+    let info_hidden = settings.preview_info_hidden;
+    changed |= PREVIEW_INFO_HIDDEN.swap(info_hidden, Ordering::Relaxed) != info_hidden;
+    for (slot, value) in [
+        (&LOOK_W, settings.look_width),
+        (&LOOK_H, settings.look_height),
+    ] {
+        let value = value.map_or(0, u32::from);
+        changed |= slot.swap(value, Ordering::Relaxed) != value;
+    }
     let view_columns = &settings.column_view_widths;
     for (col, width) in [
         (ViewColumn::Parent, view_columns.parent),
@@ -525,6 +599,7 @@ mod tests {
                 Col::Extension,
                 Col::Attributes,
                 Col::LinkTarget,
+                Col::Dimensions,
                 Col::Modified,
                 Col::Created,
             ]

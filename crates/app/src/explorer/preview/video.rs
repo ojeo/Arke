@@ -39,6 +39,7 @@ use gpui::{
 };
 use rust_i18n::t;
 
+use super::super::kind_icon;
 use super::Preview;
 use super::pane::PreviewPane;
 use super::quick_look::{floating, open_button};
@@ -119,9 +120,9 @@ enum Status {
 }
 
 struct Playback {
-    texture: gpui::SharedTexture,
+    texture: crate::platform::SharedTexture,
     /// The ring the picture moved to after a size change, drawn from its first frame on.
-    next_ring: Option<gpui::SharedTexture>,
+    next_ring: Option<crate::platform::SharedTexture>,
     /// A frame has arrived; until then the poster frame stays.
     shown: bool,
     position: f64,
@@ -129,6 +130,9 @@ struct Playback {
     drawn_position: f64,
     duration: Option<f64>,
     has_audio: bool,
+    /// An audio file: no picture, no textures, no frames; the stage shows its icon and the bar
+    /// always shows.
+    audio_only: bool,
     state: PlayState,
     /// The last frame or move of the position (executor time).
     progress_at: Instant,
@@ -174,11 +178,11 @@ impl Default for Sound {
     }
 }
 
-/// Whether Quick Look plays this item: a local video with content (an online-only file isn't
-/// downloaded by looking at it, and servers' files aren't Windows').
+/// Whether Quick Look plays this item: a local video or audio file with content (an online-only
+/// file isn't downloaded by looking at it, and servers' files aren't Windows').
 fn plays(path: &Path, entry: &Entry) -> bool {
     // A `.ts` recording once its preview has read it (D703).
-    known_kind(path, entry) == FileKind::Video
+    matches!(known_kind(path, entry), FileKind::Video | FileKind::Audio)
         && !entry.is_dir_like()
         && !entry.is_cloud_placeholder()
         && entry.size > 0
@@ -191,8 +195,8 @@ fn clock(seconds: f64) -> String {
 }
 
 /// A new ring of textures from a host's handles; its first frame is texture 0.
-fn ring(handles: Vec<u64>, width: u32, height: u32) -> gpui::SharedTexture {
-    gpui::SharedTexture {
+fn ring(handles: Vec<u64>, width: u32, height: u32) -> crate::platform::SharedTexture {
+    crate::platform::SharedTexture {
         id: NEXT_RING.fetch_add(1, Ordering::Relaxed),
         handles: Arc::from(handles),
         current: Arc::new(AtomicUsize::new(0)),
@@ -361,14 +365,18 @@ impl PreviewPane {
                     if let Some(session) = &view.session {
                         session.keep_handles(&handles);
                     }
+                    // The host's answer for a file with sound and no picture: no size.
+                    let audio_only = width == 0 && height == 0 && has_audio;
                     *status = Status::Ready(Playback {
                         texture: ring(handles, width, height),
                         next_ring: None,
-                        shown: false,
+                        // No first frame to wait for.
+                        shown: audio_only,
                         position: 0.,
                         drawn_position: 0.,
                         duration,
                         has_audio,
+                        audio_only,
                         // Asked to play as it opened.
                         state: PlayState::Playing,
                         progress_at: now,
@@ -572,6 +580,11 @@ impl PreviewPane {
             || view.volume.dragging.get()
             || view.sound_hover;
         let quiet = now.saturating_duration_since(view.controls.active_at);
+        // The bar of an audio file is all there is to see: it stays.
+        if matches!(&view.status, Status::Ready(p) if p.audio_only) {
+            view.controls.hide_pending = false;
+            return None;
+        }
         if !view.controls.shown {
             view.controls.hide_pending = false;
             return None;
@@ -667,7 +680,13 @@ impl PreviewPane {
     /// F, the fullscreen button and a double click on the picture: in or out of fullscreen.
     /// Returns whether there was a video to do it to.
     pub(in crate::explorer) fn video_toggle_fullscreen(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.props.look_open || !self.video_ready() {
+        // No picture to enlarge in an audio file.
+        if !self.props.look_open
+            || !self.video_ready()
+            || self
+                .playing_video()
+                .is_some_and(|(_, play)| play.audio_only)
+        {
             return false;
         }
         let full = &mut self.previewer.full;
@@ -740,6 +759,12 @@ impl PreviewPane {
         self.ready_video(preview).is_some()
     }
 
+    /// Whether the item Quick Look plays is an audio file (no picture, no fullscreen).
+    pub(super) fn audio_shown(&self, preview: &Preview) -> bool {
+        self.ready_video(preview)
+            .is_some_and(|(_, play)| play.audio_only)
+    }
+
     /// The stage while the video plays: its frame, letterboxed in black, and the controls over
     /// its bottom. `None` before the first frame and when it isn't played, so the poster frame
     /// shows.
@@ -752,11 +777,34 @@ impl PreviewPane {
         if !play.shown {
             return None;
         }
-        let picture = gpui::surface(play.texture.clone())
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full();
+        // An audio file has no picture: its kind's icon, large, in the middle of the stage.
+        let picture = if play.audio_only {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(kind_icon(
+                    known_kind(&preview.path, &preview.entry),
+                    theme::icon_hero(),
+                ))
+                .into_any_element()
+        } else {
+            #[cfg(windows)]
+            let picture = gpui::surface(play.texture.clone());
+            // Only Windows draws another process's textures: no video plays elsewhere yet.
+            #[cfg(not(windows))]
+            let picture = div();
+            picture
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .into_any_element()
+        };
         let controls = (view.controls.shown || view.controls.fading)
             .then(|| self.video_controls(view, play, cx))
             .map(|bar| {
@@ -839,14 +887,16 @@ impl PreviewPane {
             )
             .child(div().flex_1())
             .children(play.has_audio.then(|| self.video_sound(view, this, cx)))
-            .child(player_button(
-                "ql-video-fullscreen",
-                full_icon,
-                format!("{full_tip} (F)"),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.video_toggle_fullscreen(cx);
-                }),
-            ));
+            .children((!play.audio_only).then(|| {
+                player_button(
+                    "ql-video-fullscreen",
+                    full_icon,
+                    format!("{full_tip} (F)"),
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.video_toggle_fullscreen(cx);
+                    }),
+                )
+            }));
         div()
             .id("ql-video-controls")
             .debug_selector(|| "ql-video-controls".into())

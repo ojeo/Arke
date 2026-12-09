@@ -20,9 +20,33 @@ fn refresh(cx: &mut VisualTestContext) {
     }
 }
 
-fn listed(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(PathBuf, String)> {
-    ws.update(cx, |ws, cx| ws.home_favorites_for_test(cx))
-        .expect("Home is open")
+/// The favorite cards Home shows, in order, as `(folder, name)`: the name a screen reader reads,
+/// the folder from the card's id (`home-quick-<path>`).
+fn listed(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(PathBuf, String)> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    assert!(
+        screen
+            .with_role("Heading")
+            .any(|n| n.label() == t!("home.drives")),
+        "Home is open"
+    );
+    screen
+        .in_order()
+        .into_iter()
+        .filter(|n| n.role() == "Button")
+        .filter_map(|n| {
+            // The id as GPUI prints it: `Name("home-quick-C:\\w\\a")`.
+            let path = n
+                .element()
+                .strip_prefix("Name(\"home-quick-")?
+                .strip_suffix("\")")?;
+            Some((
+                PathBuf::from(path.replace("\\\\", "\\")),
+                n.label().to_owned(),
+            ))
+        })
+        .collect()
 }
 
 /// Home lists the sidebar's favorites in its order with the names given to them, and follows
@@ -268,4 +292,108 @@ fn home_cards_reorder_like_the_tiles(cx: &mut TestAppContext) {
         "it glides into its cell from under the pointer"
     );
     crate::motion::force_for_test(false);
+}
+
+/// A favorite that has a custom folder icon (#274) shows it on its Home card, as its sidebar tile
+/// does: the icon is asked for at the size the card draws it, not left to the plain folder glyph.
+#[gpui::test]
+fn home_cards_show_a_favorites_custom_icon(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\w",
+        vec![Entry::new("a", EntryKind::Dir, 0, None, 0x11), dir("b")],
+    );
+    fs.insert_dir(p("a"), Vec::new());
+    fs.insert_dir(p("b"), Vec::new());
+    // As File Explorer writes it: UTF-16 with a byte order mark.
+    let mut ini = vec![0xFF, 0xFE];
+    ini.extend(
+        "[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    fs.set_content(r"C:\w\a\desktop.ini", ini);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\w");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\w"));
+    change(cx, |st| st.favorites = Some(vec![p("a"), p("b")]));
+    open_home(cx, true);
+    refresh(cx);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let card = crate::media::icon_source_px(f32::from(crate::home::card_icon()), scale);
+    let cover = PathBuf::from(r"C:\w\a\cover.ico");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !shell
+        .resource_icons
+        .lock()
+        .iter()
+        .any(|(file, _, px)| *file == cover && *px == card)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "Home never asked for the icon at its card's size {card}: {:?}",
+            shell.resource_icons.lock()
+        );
+        refresh(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shell
+            .resource_icons
+            .lock()
+            .iter()
+            .all(|(file, ..)| !file.starts_with(p("b"))),
+        "a favorite without a custom icon asks for none"
+    );
+}
+
+/// #808: with the sidebar collapsed, a favorite with a custom folder icon (#274) shows it in the
+/// column of icons too, asked for at the size drawn there, as on its tile.
+#[gpui::test]
+fn the_collapsed_sidebar_shows_a_favorites_custom_icon(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\w",
+        vec![Entry::new("a", EntryKind::Dir, 0, None, 0x11), dir("b")],
+    );
+    fs.insert_dir(p("a"), Vec::new());
+    fs.insert_dir(p("b"), vec![file("x.txt", 1)]);
+    let mut ini = vec![0xFF, 0xFE];
+    ini.extend(
+        "[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    fs.set_content(r"C:\w\a\desktop.ini", ini);
+    let shell = Arc::new(FakeShell::default());
+    // On another folder: the list showing `a` would ask for its icon at this size itself.
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\w\b");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\w\b"));
+    change(cx, |st| {
+        st.favorites = Some(vec![p("a"), p("b")]);
+        st.sidebar_collapsed = true;
+    });
+    refresh(cx);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let rail = crate::media::icon_source_px(f32::from(crate::theme::icon()), scale);
+    let cover = PathBuf::from(r"C:\w\a\cover.ico");
+    let asked = |shell: &FakeShell| {
+        shell
+            .resource_icons
+            .lock()
+            .iter()
+            .any(|(file, _, px)| *file == cover && *px == rail)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !asked(&shell) {
+        assert!(
+            Instant::now() < deadline,
+            "the column never asked for the icon at its size {rail}: {:?}",
+            shell.resource_icons.lock()
+        );
+        refresh(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

@@ -11,6 +11,7 @@ mod cache;
 mod changes;
 mod checkpoint;
 mod folders;
+mod hot;
 mod journal;
 mod search;
 

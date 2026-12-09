@@ -57,11 +57,27 @@ fn click_header(
     cx.run_until_parked();
 }
 
+/// Where `col` is among the sort keys (0 is the primary) and its direction, as its header shows
+/// them with its arrow and number.
 fn key(view: &Entity<Explorer>, cx: &mut VisualTestContext, col: Col) -> Option<(usize, bool)> {
-    view.update(cx, |v, _| v.header_for_test())
+    let column = col.sort_column()?;
+    view.update(cx, |v, _| v.sort.key_of(column))
+}
+
+/// The Details header as a screen reader reads it: its column headers' names, left to right.
+pub(super) fn header_read(cx: &mut VisualTestContext) -> Vec<String> {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .in_order()
         .into_iter()
-        .find(|(c, _)| *c == col)
-        .and_then(|(_, k)| k)
+        .filter(|n| n.role() == "ColumnHeader")
+        .map(|n| n.label().to_owned())
+        .collect()
+}
+
+/// The names `cols`' headers have.
+pub(super) fn header_names(cols: &[Col]) -> Vec<String> {
+    cols.iter().map(|c| c.label().into_owned()).collect()
 }
 
 /// Plain click sorts by one column; Shift+click adds the next key (and flips it when clicked
@@ -123,15 +139,9 @@ fn dragging_a_header_reorders_columns(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\r");
     wait_until(cx, &view, "load", loaded(r"C:\r"));
     apply_prefs(cx);
-    let shown = |view: &Entity<Explorer>, cx: &mut VisualTestContext| -> Vec<Col> {
-        view.update(cx, |v, _| v.header_for_test())
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect()
-    };
     assert_eq!(
-        shown(&view, cx),
-        [Col::Name, Col::Modified, Col::Type, Col::Size]
+        header_read(cx),
+        header_names(&[Col::Name, Col::Modified, Col::Type, Col::Size])
     );
     let from = header_x(&view, cx, Col::Size);
     let to = header_x(&view, cx, Col::Modified);
@@ -146,8 +156,8 @@ fn dragging_a_header_reorders_columns(cx: &mut TestAppContext) {
     cx.run_until_parked();
     apply_prefs(cx);
     assert_eq!(
-        shown(&view, cx),
-        [Col::Name, Col::Size, Col::Modified, Col::Type]
+        header_read(cx),
+        header_names(&[Col::Name, Col::Size, Col::Modified, Col::Type])
     );
     let order = cx.update(|_, cx| {
         SettingsStore::global(cx)
@@ -204,21 +214,16 @@ fn header_menu_toggles_columns(cx: &mut TestAppContext) {
     apply_prefs(cx);
     assert!(cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.show_attributes));
     change_settings(cx, |st| st.show_extension = true);
-    let cols: Vec<Col> = view
-        .update(cx, |v, _| v.header_for_test())
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
     assert_eq!(
-        cols,
-        [
+        header_read(cx),
+        header_names(&[
             Col::Name,
             Col::Modified,
             Col::Type,
             Col::Extension,
             Col::Attributes,
             Col::Size
-        ]
+        ])
     );
     // Attributes sort by their letters.
     click_header(&view, cx, Col::Attributes, Modifiers::none());
@@ -473,13 +478,22 @@ fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\l");
     wait_until(cx, &view, "load", loaded(r"C:\l"));
     change_settings(cx, |st| st.show_link_target = true);
-    wait_until(cx, &view, "link target read", |v| {
-        v.link_target_for_test("proj").as_deref() == Some(r"D:\code\proj")
+    // The column's text is read with its row, as a screen reader reads the other columns.
+    let row_read = |cx: &mut VisualTestContext, name: &str| -> Option<String> {
+        screen::connect(cx);
+        let start = format!("{name}, ");
+        screen::Screen::read(cx)
+            .with_role("ListBoxOption")
+            .map(|n| n.label().to_owned())
+            .find(|label| label == name || label.starts_with(&start))
+    };
+    wait_screen(cx, "link target read", |cx| {
+        row_read(cx, "proj").is_some_and(|row| row.ends_with(r", D:\code\proj"))
     });
-    assert_eq!(
-        view.update(cx, |v, _| v.link_target_for_test("note.txt")),
-        None,
-        "unreadable links show nothing"
+    let note = row_read(cx, "note.txt").expect("note.txt's row is listed");
+    assert!(
+        !note.contains(r":\"),
+        "unreadable links show nothing: {note}"
     );
 
     let row = |v: &Explorer, name: &str| names(v).iter().position(|n| n == name);
@@ -500,6 +514,100 @@ fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     run_command(&view, cx, MenuCommand::GoToLinkTarget);
     wait_until(cx, &view, "target folder with the target selected", |v| {
         loaded(r"D:\code")(v) && selected_names(v) == ["proj"]
+    });
+}
+
+/// A folder of pictures at `dir`: each of `shapes` is a PNG of that width and height, named in
+/// order `a.png`, `b.png`..., plus a text file. Unique paths per test: the header cache is shared.
+fn dimensions_fs(dir: &str, shapes: &[(u32, u32)]) -> Arc<FakeFs> {
+    let fs = FakeFs::new();
+    let mut entries = vec![file("note.txt", 5)];
+    for (i, &(w, h)) in shapes.iter().enumerate() {
+        let name = format!(
+            "{}.png",
+            char::from(b'a' + u8::try_from(i).expect("few shapes"))
+        );
+        let bytes = png_bytes(w, h);
+        entries.push(file(&name, bytes.len() as u64));
+        fs.set_content(format!(r"{dir}\{name}"), bytes);
+    }
+    fs.insert_dir(dir, entries);
+    fs
+}
+
+/// #151: the Dimensions column is off by default, and a folder shown without it reads no picture
+/// header. Turned on, a picture's row shows its width and height once its header is read in the
+/// background (the screen reader reads them with the row), and a text file shows nothing. Turned
+/// off again, the column goes.
+#[gpui::test]
+fn dimensions_column_shows_picture_sizes_once_read(cx: &mut TestAppContext) {
+    let dir = r"C:\dim151a";
+    let (view, cx) = setup(
+        cx,
+        dimensions_fs(dir, &[(400, 300), (50, 20)]),
+        Arc::new(FakeShell::default()),
+        dir,
+    );
+    wait_until(cx, &view, "load", loaded(dir));
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        view.update(cx, |v, _| v.dimension_reads_for_test()),
+        0,
+        "no header is read while the column is off"
+    );
+    let columns = view.update(cx, |v, _| v.header_columns_for_test());
+    assert!(columns.iter().all(|(c, ..)| *c != Col::Dimensions));
+
+    change_settings(cx, |st| st.show_dimensions = true);
+    let row_read = |cx: &mut VisualTestContext, name: &str| -> Option<String> {
+        screen::connect(cx);
+        let start = format!("{name}, ");
+        screen::Screen::read(cx)
+            .with_role("ListBoxOption")
+            .map(|n| n.label().to_owned())
+            .find(|label| label == name || label.starts_with(&start))
+    };
+    wait_screen(cx, "sizes read", |cx| {
+        row_read(cx, "a.png").is_some_and(|row| row.ends_with(", 400 \u{d7} 300"))
+            && row_read(cx, "b.png").is_some_and(|row| row.ends_with(", 50 \u{d7} 20"))
+    });
+    let note = row_read(cx, "note.txt").expect("note.txt's row is listed");
+    assert!(!note.contains('\u{d7}'), "a text file has no size: {note}");
+    assert_eq!(
+        view.update(cx, |v, _| v.dimension_reads_for_test()),
+        2,
+        "only the two pictures were asked for"
+    );
+
+    change_settings(cx, |st| st.show_dimensions = false);
+    let columns = view.update(cx, |v, _| v.header_columns_for_test());
+    assert!(columns.iter().all(|(c, ..)| *c != Col::Dimensions));
+}
+
+/// #151: a click on the Dimensions header sorts by pixel count, largest first (not by width or
+/// by file size), once every picture's header is read.
+#[gpui::test]
+fn dimensions_column_sorts_by_pixel_count(cx: &mut TestAppContext) {
+    let dir = r"C:\dim151b";
+    // 90 000, 40 000 and 100 000 pixels: by width b comes first, by pixels c does.
+    let (view, cx) = setup(
+        cx,
+        dimensions_fs(dir, &[(300, 300), (400, 100), (100, 1000)]),
+        Arc::new(FakeShell::default()),
+        dir,
+    );
+    wait_until(cx, &view, "load", loaded(dir));
+    change_settings(cx, |st| st.show_dimensions = true);
+    click_header(&view, cx, Col::Dimensions, Modifiers::none());
+    wait_until(cx, &view, "sorted by pixels", |v| {
+        names(v) == ["c.png", "a.png", "b.png", "note.txt"]
+    });
+    click_header(&view, cx, Col::Dimensions, Modifiers::none());
+    wait_until(cx, &view, "sorted the other way", |v| {
+        names(v) == ["note.txt", "b.png", "a.png", "c.png"]
     });
 }
 

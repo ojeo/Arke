@@ -210,9 +210,9 @@ fn the_icons_grid_scrolls_and_taps_too(cx: &mut TestAppContext) {
         view.update(cx, |v, _| v.view_mode),
         crate::explorer::ViewMode::Icons
     );
-    let tile = view.update(cx, |v, _| v.tile());
+    let (tile, grid_left) = view.update(cx, |v, _| (v.tile(), v.measured.grid_left));
     let second = point(
-        bounds.left() + crate::theme::s_8() + tile.w * 1.5,
+        bounds.left() + grid_left + tile.w * 1.5,
         bounds.top() + crate::theme::s_4() + tile.h * 0.5,
     );
     touch(cx, 2, TouchPhase::Started, second);

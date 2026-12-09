@@ -81,7 +81,7 @@ fn ctrl_f_on_the_recycle_bin_filters_it_by_name_and_location(cx: &mut TestAppCon
         in_page_box(cx, &t!("recycle.search_placeholder")),
         "Ctrl+F is in the bin's own box, which says what it searches"
     );
-    assert!(!cx.update(|window, cx| view.read(cx).filter_focused_for_test(window, cx)));
+    assert!(!super::search::in_search_box(cx));
 
     // By name, fuzzily as in a folder.
     cx.simulate_input("rpt");
@@ -188,6 +188,12 @@ fn ctrl_f_on_home_searches_this_pc(cx: &mut TestAppContext) {
             "Ctrl+F is in Home's box, which names this PC"
         );
 
+        let section = t!("scope.section").into_owned();
+        let strip_shown = |cx: &mut VisualTestContext| {
+            screen::Screen::read(cx)
+                .with_role("RadioGroup")
+                .any(|n| n.label() == section)
+        };
         cx.simulate_input("a");
         cx.run_until_parked();
         assert_eq!(shown_page(cx), None);
@@ -199,7 +205,11 @@ fn ctrl_f_on_home_searches_this_pc(cx: &mut TestAppContext) {
         let active = ws.update(cx, |ws, _| ws.active_view().clone());
         assert_eq!(active.entity_id(), tab.entity_id());
         tab.update(cx, |v, _| assert_eq!(v.scope(), Scope::Computer));
-        assert!(cx.update(|window, cx| tab.read(cx).filter_focused_for_test(window, cx)));
+        assert!(super::search::in_search_box(cx));
+        assert!(
+            !strip_shown(cx),
+            "typing in Home's box closes the scope strip, as in a folder"
+        );
         cx.simulate_input("bc");
         let input = tab.update(cx, |v, _| v.filter_input_for_test());
         assert_eq!(input.update(cx, |i, _| i.committed_text()), "abc");
@@ -219,7 +229,7 @@ fn ctrl_f_elsewhere_is_unchanged(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\t"));
     cx.simulate_keystrokes("ctrl-f");
     cx.run_until_parked();
-    assert!(cx.update(|window, cx| view.read(cx).filter_focused_for_test(window, cx)));
+    assert!(super::search::in_search_box(cx));
     screen::connect(cx);
     let page_boxes = [
         t!("filter.computer_placeholder").into_owned(),

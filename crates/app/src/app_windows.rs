@@ -352,6 +352,8 @@ fn open_workspace_window(
     started_at: Instant,
     received: Option<Instant>,
 ) -> Option<gpui::WindowHandle<Workspace>> {
+    // Opened from the tray or a hotkey, nothing has brought normal priority back yet.
+    crate::resident::leave();
     let services = services.clone();
     let window_bounds = start.bounds.unwrap_or_else(|| {
         WindowBounds::Windowed(Bounds::centered(None, default_window_size(cx), cx))

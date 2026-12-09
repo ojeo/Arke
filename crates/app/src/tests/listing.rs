@@ -116,6 +116,173 @@ fn keyboard_navigation_typeahead_and_history(cx: &mut TestAppContext) {
     wait_until(cx, &view, "back to docs", loaded(r"C:\root\docs"));
     cx.simulate_keystrokes("alt-right");
     wait_until(cx, &view, "forward to root", loaded(r"C:\root"));
+
+    // The Browser Back and Forward keys (and what gesture software sends for them, which the
+    // window delivers as the same keys) go back and forward too (#472).
+    cx.simulate_keystrokes("back");
+    wait_until(cx, &view, "browser back to docs", loaded(r"C:\root\docs"));
+    cx.simulate_keystrokes("forward");
+    wait_until(cx, &view, "browser forward to root", loaded(r"C:\root"));
+}
+
+/// The list takes text input for input methods; a letter typed without one is still taken once,
+/// by the key, not again as the character Windows makes of it (with "bb" it would cycle on to
+/// bravo.txt).
+#[gpui::test]
+fn a_typed_letter_counts_once(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\once",
+        vec![
+            file("alpha.txt", 1),
+            file("beta.txt", 1),
+            file("bravo.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\once");
+    wait_until(cx, &view, "load", loaded(r"C:\once"));
+    cx.simulate_keystrokes("b");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("beta.txt")
+    );
+}
+
+/// Space arriving as a character, as remote desktop tools send typed keys: outside a name being
+/// typed it does what the Space key does (Quick Look); inside one it is a letter of the name.
+#[gpui::test]
+fn a_space_typed_as_a_character_opens_quick_look(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\remote",
+        vec![file("a b.txt", 1), file("a c.txt", 1), file("notes.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\remote");
+    wait_until(cx, &view, "load", loaded(r"C:\remote"));
+    cx.simulate_keystrokes("down");
+    let space = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.replace_text_in_range(None, " ", window, cx));
+        });
+        cx.run_until_parked();
+    };
+    // A remote desktop sends Space as the character: it is the Space key, Quick Look.
+    space(cx);
+    assert!(
+        view.update(cx, |v, _| v.quick_look.open),
+        "Quick Look opens"
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    // Inside a name being typed it is a letter of the name.
+    cx.simulate_keystrokes("a");
+    space(cx);
+    cx.simulate_keystrokes("c");
+    assert!(!view.update(cx, |v, _| v.quick_look.open), "no Quick Look");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("a c.txt")
+    );
+}
+
+/// With an input method (Chinese, Japanese): nothing is selected while it composes, and what it
+/// composes shows in a box under the cursor item; the text it commits selects as typed letters do.
+#[gpui::test]
+fn an_input_method_selects_on_commit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\ime",
+        vec![
+            file("alpha.txt", 1),
+            file("beta.txt", 1),
+            file("\u{6587}\u{6863}.txt", 1),
+            file("\u{7167}\u{7247}.jpg", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\ime");
+    wait_until(cx, &view, "load", loaded(r"C:\ime"));
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(0));
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("alpha.txt")
+    );
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+
+    // Composing "wendang": the cursor stays, the box shows under its row.
+    for typed in ["w", "wen", "wendang"] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, typed, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("alpha.txt"),
+        "nothing jumps while composing"
+    );
+    let row = cx.debug_bounds("row-0").expect("the cursor row is drawn");
+    let shown = cx
+        .debug_bounds("list-ime-composition")
+        .expect("the composition is shown");
+    assert!(
+        shown.top() >= row.bottom() - gpui::px(1.) && shown.top() <= row.bottom() + gpui::px(1.),
+        "under the cursor row: {shown:?}, row {row:?}"
+    );
+    assert!(shown.left() >= row.left() - gpui::px(1.) && shown.left() <= row.left() + gpui::px(1.));
+
+    // Committed: the type-ahead takes the text, and the box goes.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{6587}\u{6863}", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{6587}\u{6863}.txt")
+    );
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+
+    // Given up (Esc in the input method): nothing selected, nothing left shown.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "zhao", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{6587}\u{6863}.txt")
+    );
+}
+
+/// A character the list's keys leave (a letter typed with AltGr, as on a Polish keyboard) comes
+/// to the list's text input, as Windows sends it, and selects by type-ahead.
+#[gpui::test]
+fn a_character_the_keys_leave_reaches_type_ahead(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\altgr",
+        vec![
+            file("alpha.txt", 1),
+            file("\u{142}\u{f3}d\u{17a}.txt", 1),
+            file("zeta.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\altgr");
+    wait_until(cx, &view, "load", loaded(r"C:\altgr"));
+    cx.simulate_keystrokes("ctrl-alt-l->\u{142}");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{142}\u{f3}d\u{17a}.txt")
+    );
 }
 
 #[gpui::test]
@@ -391,6 +558,14 @@ fn multi_select_survives_sort_and_watcher(cx: &mut TestAppContext) {
     );
     // Ctrl+Space deselects c under the cursor.
     cx.simulate_keystrokes("ctrl-space");
+    assert_eq!(
+        view.update(cx, |v, _| selected_names(v)),
+        ["a.txt", "b.txt"]
+    );
+    // Ctrl+Alt+Space does the same, for where Ctrl+Space is the input method's (#944).
+    cx.simulate_keystrokes("ctrl-alt-space");
+    assert_eq!(view.update(cx, |v, _| v.selection.len()), 3);
+    cx.simulate_keystrokes("ctrl-alt-space");
     assert_eq!(
         view.update(cx, |v, _| selected_names(v)),
         ["a.txt", "b.txt"]
@@ -714,17 +889,19 @@ fn grouped_details_have_clickable_headers(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["banana.txt"]);
 }
 
-/// #313: in a narrow window the column chips of Settings › Sorting and view wrap onto more
-/// lines; the card's title keeps a third of the row instead of being squeezed to a letter a line.
+/// #313: in a narrow window the column chips of Settings › Browsing › Details view wrap onto
+/// more lines; the card's title keeps a third of the row instead of being squeezed to a letter a
+/// line.
 #[gpui::test]
 fn column_chips_wrap_in_a_narrow_window(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(900.)));
+    // Narrow, and tall enough for the Browsing page's last group.
+    cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(2400.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    settings_category(cx, &t!("settings.sorting"));
+    settings_category(cx, &t!("settings.page_browsing"));
     for _ in 0..3 {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -763,19 +940,14 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
     let at = |cx: &mut VisualTestContext, width: f32| {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
         cx.run_until_parked();
-        let columns: Vec<_> = view
-            .update(cx, |v, _| v.header_for_test())
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect();
         assert_eq!(
-            columns,
-            [
+            super::tests_columns::header_read(cx),
+            super::tests_columns::header_names(&[
                 crate::prefs::Col::Name,
                 crate::prefs::Col::Modified,
                 crate::prefs::Col::Type,
                 crate::prefs::Col::Size
-            ],
+            ]),
             "every column stays at {width}"
         );
         view.update(cx, |v, _| v.fit_for_test())

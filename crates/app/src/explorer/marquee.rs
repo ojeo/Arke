@@ -1,7 +1,10 @@
 //! Marquee selection: drag from empty list space (below or right of the rows, gaps in the grid) to
 //! select everything inside the box, in a folder's list or in search results. Ctrl adds to the
 //! selection; dragging past the edge auto-scrolls.
-//! Pressing on an item still starts a file drag, like Explorer.
+//! Pressing on an item still starts a file drag, like Explorer. In the Details view and the column
+//! view's current column the blank space of a row that isn't selected counts as empty space, as in
+//! File Explorer (#917): only its icon and the text of its cells drag the item. A selected row
+//! drags from anywhere on it (#973).
 //!
 //! The start point is kept in content coordinates (window minus scroll) so the box grows while
 //! scrolling. Drag events are registered with the window during paint so they arrive outside the
@@ -13,10 +16,13 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, UniformListScrollHandle, canvas, div, point, prelude::*, px,
+    MouseUpEvent, Pixels, Point, UniformListScrollHandle, Window, canvas, div, point, prelude::*,
+    px,
 };
 
-use super::{Explorer, ViewMode};
+use super::{Explorer, ViewMode, layout};
+use crate::prefs::Col;
+use crate::press_guard::is_double_click;
 use crate::theme;
 
 /// Scroll per mouse move when dragged past the edge, as a fraction of the overshoot
@@ -31,6 +37,9 @@ pub(crate) struct Marquee {
     base: Vec<Arc<str>>,
     /// Past the threshold: only then draw the box and change the selection
     dragging: bool,
+    /// The item whose row's blank space it was started from (#917): that row doesn't drag its
+    /// item meanwhile. `None`: started from empty list space.
+    row: Option<usize>,
 }
 
 /// Visible list bounds (for marquee and auto-scroll)
@@ -50,14 +59,30 @@ impl Explorer {
         self.marquee_list().0.borrow().base_handle.offset()
     }
 
-    /// Marquee works in the plain list or grid and in search results, not in the column view.
+    /// Marquee works in the plain list or grid, in search results and in the column view's
+    /// current column.
     fn marquee_allowed(&self) -> bool {
-        self.model.is_some() && !self.columns_active() && self.renaming.is_none()
+        self.model.is_some() && self.renaming.is_none()
+    }
+
+    /// Where the rows start: the list's corner, and in the column view the current column's (right
+    /// of the parent column, under its top padding).
+    fn marquee_origin(&self) -> Point<Pixels> {
+        let origin = self.list_bounds.get().origin;
+        if self.columns_active() {
+            origin + point(self.parent_column_drawn(), theme::s_4())
+        } else {
+            origin
+        }
     }
 
     /// Left press on the list. Items handle their own presses; empty space starts a marquee.
     pub(super) fn on_list_left_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.press.row) || !self.marquee_allowed() {
+            return;
+        }
+        // Presses in the parent column are not the current column's: no marquee, nothing cleared.
+        if self.columns_active() && event.position.x < self.marquee_origin().x {
             return;
         }
         let additive = event.modifiers.control;
@@ -77,11 +102,144 @@ impl Explorer {
             current: event.position,
             base,
             dragging: false,
+            row: None,
         });
         cx.notify();
     }
 
+    /// A left press on item `ix`'s row (`on_name`: on its name). When it lands on the row's blank
+    /// space, returns the selection a marquee drawn from there starts from, as one from empty
+    /// space does: the selection before the press with Ctrl, nothing without. `None`: the press
+    /// is on the item (its icon or a text) or the item was selected already, and may drag it.
+    pub(super) fn blank_press_base(
+        &self,
+        ix: usize,
+        on_name: bool,
+        event: &MouseDownEvent,
+        window: &Window,
+    ) -> Option<Vec<Arc<str>>> {
+        let selected = self
+            .view()
+            .and_then(|v| v.get(ix).map(|e| self.selection.contains(&e.name)))
+            .unwrap_or(false);
+        if selected
+            || is_double_click(event.click_count)
+            || !self.marquee_allowed()
+            || !self.press_on_blank(ix, on_name, event.position, window)
+        {
+            return None;
+        }
+        Some(if event.modifiers.control {
+            self.selection.names().cloned().collect()
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Starts the marquee [`Self::blank_press_base`] allowed, from item `ix`'s row. The press has
+    /// already selected the row, as a click does; the box replaces that selection with `base`
+    /// and the rows it reaches once the pointer moves past the drag threshold.
+    pub(super) fn start_row_marquee(
+        &mut self,
+        ix: usize,
+        position: Point<Pixels>,
+        base: Vec<Arc<str>>,
+    ) {
+        let offset = self.scroll_offset();
+        self.marquee = Some(Marquee {
+            start: position - offset,
+            current: position,
+            base,
+            dragging: false,
+            row: Some(ix),
+        });
+    }
+
+    /// Whether item `ix`'s row drags its item: not while a marquee started from its blank space.
+    pub(super) fn row_drags(&self, ix: usize) -> bool {
+        self.marquee.as_ref().is_none_or(|m| m.row != Some(ix))
+    }
+
+    /// Whether a left press at `position` on item `ix`'s row lands on the row's blank space rather
+    /// than on the item's icon or the text of one of its cells, in the Details view or the column
+    /// view's current column (`on_name`: it landed on the name, whose own handler tells). Measured
+    /// only now, at the press, and only the cell under the pointer: drawing the rows costs
+    /// nothing more. A text cut off with an ellipsis covers its cell.
+    fn press_on_blank(
+        &self,
+        ix: usize,
+        on_name: bool,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> bool {
+        let columns = self.columns_active();
+        let details = self.view_mode == ViewMode::Details && !self.search.mode;
+        if on_name || !(columns || details) {
+            return false;
+        }
+        let Some(view) = self.view() else {
+            return false;
+        };
+        let Some(entry) = view.get(ix) else {
+            return false;
+        };
+        // Rows start after the list's left inset, moved by its sideways scroll; their content
+        // after the row's padding, which is blank.
+        let x = position.x
+            - self.marquee_origin().x
+            - theme::list_inset()
+            - self.scroll_offset().x
+            - layout::row_pad_l();
+        if x < px(0.) {
+            return true;
+        }
+        // Before the name: the checkbox and the tree's chevron take their own presses; the
+        // tree's indent and a file's empty chevron slot are blank. The icon and the gap after it,
+        // up to the name, are the item's.
+        let depth = self.tree_active().then(|| self.tree_row(ix).depth);
+        let lead = self.name_lead(depth);
+        if x < lead {
+            return x < lead - layout::col_gap() - theme::icon();
+        }
+        // Past the lead the Name column is blank but for the name, which told already. The
+        // column view's rows have nothing else to drag by (the folder arrow is a sign, not text).
+        let Some(cols) = self.measured.cols.filter(|_| details) else {
+            return true;
+        };
+        let text_w = |text: &str, size: Pixels| {
+            super::details::text_width(window, text, size, gpui::FontWeight::NORMAL)
+        };
+        let mut start = cols.name;
+        for col in self.detail_columns() {
+            // The gap between two columns is blank.
+            start += layout::col_gap();
+            if x < start {
+                return true;
+            }
+            let width = crate::prefs::width(col);
+            if x < start + width {
+                let text = self.cell_text_width(col, entry, &text_w).min(width);
+                let at = x - start;
+                // Size is aligned right, the others left.
+                return if col == Col::Size {
+                    at < width - text
+                } else {
+                    at >= text
+                };
+            }
+            start += width;
+        }
+        true
+    }
+
     fn marquee_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        // A file drag that started anyway (the press moved on before the row was drawn without
+        // its drag) wins over a marquee from that row.
+        if self.marquee.as_ref().is_some_and(|m| m.row.is_some()) && cx.has_active_drag() {
+            self.marquee = None;
+            cx.notify();
+            return;
+        }
         // Read from the list before the marquee is borrowed.
         let handle = self.marquee_list().0.borrow().base_handle.clone();
         let offset = handle.offset();
@@ -114,9 +272,17 @@ impl Explorer {
     }
 
     fn marquee_up(&mut self, cx: &mut Context<Self>) {
-        if self.marquee.take().is_some() {
-            cx.notify();
+        let Some(marquee) = self.marquee.take() else {
+            return;
+        };
+        if marquee.dragging && marquee.row.is_some() {
+            // Drawn from a row: letting go over that row selects only the box's rows, opens
+            // nothing and renames nothing (this runs before the row's click).
+            self.press.after_marquee = true;
+            self.press.on_release = None;
+            self.press.rename = None;
         }
+        cx.notify();
     }
 
     /// Update the selection from the box.
@@ -125,9 +291,9 @@ impl Explorer {
             return;
         };
         let offset = self.scroll_offset();
-        let bounds = self.list_bounds.get();
+        let origin = self.marquee_origin();
         // Convert to list content coordinates (origin at the list's top-left when scrolled to top).
-        let to_content = |p: Point<Pixels>| p - bounds.origin;
+        let to_content = |p: Point<Pixels>| p - origin;
         let a = to_content(marquee.start + offset) - offset;
         let b = to_content(marquee.current) - offset;
         let area = Bounds::from_corners(
@@ -143,7 +309,9 @@ impl Explorer {
             return;
         };
         let len = view.len();
-        let hits = if self.view_mode == ViewMode::Icons {
+        let hits = if self.photos_active() {
+            self.photo_marquee(area)
+        } else if self.view_mode == ViewMode::Icons {
             self.marquee_tiles(area, len)
         } else {
             // Grouped rows include headers: map to items and skip the headers.
@@ -168,7 +336,7 @@ impl Explorer {
         let (x0, x1, y0, y1) = (area.left(), area.right(), area.top(), area.bottom());
         let cols = self.measured.grid_cols.max(1);
         let top = theme::s_4();
-        let left = theme::s_8();
+        let left = self.measured.grid_left;
         let tile = self.tile();
         let row = |y: Pixels| ((y - top) / tile.h).floor();
         let col = |x: Pixels| ((x - left) / tile.w).floor();
@@ -276,7 +444,12 @@ impl Explorer {
         let active = self.marquee.is_some();
         let this = cx.entity();
         let capture = canvas(
-            move |b, _, _| bounds.set(b),
+            // A new width draws again: the icon grid's columns come from it (#854).
+            move |b, window, _| {
+                if bounds.replace(b).size.width != b.size.width {
+                    window.refresh();
+                }
+            },
             move |_, (), window, _| {
                 if !active {
                     return;
@@ -307,8 +480,14 @@ impl Explorer {
         let mut out = vec![capture];
         if let Some(marquee) = self.marquee.as_ref().filter(|m| m.dragging) {
             let origin = self.list_bounds.get().origin;
+            // In the column view the box stays in the current column.
+            let left = self.marquee_origin().x - origin.x;
             let start = marquee.start + self.scroll_offset() - origin;
             let end = marquee.current - origin;
+            let (start, end) = (
+                point(start.x.max(left), start.y),
+                point(end.x.max(left), end.y),
+            );
             let (x0, y0) = (start.x.min(end.x), start.y.min(end.y));
             let (w, h) = ((start.x - end.x).abs(), (start.y - end.y).abs());
             out.push(

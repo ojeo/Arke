@@ -3,6 +3,7 @@
 //!
 //! No RAR decoder is linked: the UnRAR license isn't AGPL-compatible, and libarchive's own RAR
 //! reader is only used as the copy Windows ships (archiveint.dll, or tar.exe on older systems).
+//! Split sets (`x.7z.001`, `x.zip.001`, and `x.zip` with `x.z01`...) are read as one file (`split`).
 //! Every format's entries go through the same `safe_relative_path` and `write_new_file` below, so
 //! the rules are the same for all of them.
 //!
@@ -29,9 +30,12 @@ mod bsdtar;
 #[cfg(windows)]
 mod libarchive;
 mod sevenz;
+mod split;
 mod system;
 mod zip_parallel;
 mod zstd;
+
+use split::Source;
 
 /// Why an archive could not be extracted, compressed or listed.
 ///
@@ -62,6 +66,12 @@ pub enum ArchiveError {
         /// Underlying error.
         #[source]
         source: io::Error,
+    },
+    /// A part of a split archive (`x.7z.002`, `x.z01`...) isn't there.
+    #[error("{}", t!("archive.missing_part", name = .path.display()))]
+    MissingPart {
+        /// The part that is missing.
+        path: PathBuf,
     },
     /// An extracted file could not be written.
     #[error("{}", t!("archive.write_failed", path = .path.display(), error = .source))]
@@ -301,6 +311,10 @@ const MAX_VOLUMES: u32 = 9999;
 
 /// Case-insensitive suffix match (`get` avoids slicing inside a multibyte char).
 fn suffix_len(name: &str) -> Option<(usize, ArchiveKind)> {
+    if let Some(split) = byte_split(name) {
+        // The set is opened from its first volume; the others aren't offered on their own.
+        return (split.number == 1).then_some((split.suffix_len, split.kind));
+    }
     let (len, kind) = SUFFIXES.iter().find_map(|(suffix, kind)| {
         let start = name.len().checked_sub(suffix.len())?;
         name.get(start..)?
@@ -315,6 +329,45 @@ fn suffix_len(name: &str) -> Option<(usize, ArchiveKind)> {
         return (part.number == 1).then_some((len + part.suffix_len, kind));
     }
     Some((len, kind))
+}
+
+/// The `.001` in `name.7z.001` or `name.zip.001`: 7-Zip's "split to volumes", one archive cut
+/// into pieces.
+#[derive(Debug, PartialEq, Eq)]
+struct ByteSplit {
+    kind: ArchiveKind,
+    /// Length of `.7z.001`.
+    suffix_len: usize,
+    /// Length of the name up to the volume number.
+    prefix_len: usize,
+    /// Number of digits (`001` → 3), kept when naming the next volumes.
+    width: usize,
+    number: u32,
+}
+
+/// A plain `x.001` isn't one: it has to say what the pieces make.
+fn byte_split(name: &str) -> Option<ByteSplit> {
+    let dot = name.rfind('.')?;
+    let digits = &name[dot + 1..];
+    if !(3..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stem = &name[..dot];
+    let (inner, kind) = [(".7z", ArchiveKind::SevenZip), (".zip", ArchiveKind::Zip)]
+        .into_iter()
+        .find(|(inner, _)| {
+            stem.len()
+                .checked_sub(inner.len())
+                .and_then(|start| stem.get(start..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(inner))
+        })?;
+    Some(ByteSplit {
+        kind,
+        suffix_len: inner.len() + 1 + digits.len(),
+        prefix_len: dot + 1,
+        width: digits.len(),
+        number: digits.parse().ok()?,
+    })
 }
 
 /// The `.partN` in `name.partN.rar` (the stem passed here has `.rar` removed).
@@ -344,6 +397,17 @@ fn rar_part(stem: &str) -> Option<RarPart> {
     })
 }
 
+/// Byte range of the last run of ASCII digits in `stem` (at most 9 digits, so it fits a `u64`).
+fn last_digit_run(stem: &str) -> Option<(usize, usize)> {
+    let bytes = stem.as_bytes();
+    let end = bytes.iter().rposition(u8::is_ascii_digit)? + 1;
+    let start = bytes[..end]
+        .iter()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    (end - start <= 9).then_some((start, end))
+}
+
 /// Every volume of the RAR set starting at `first` (`x.part1.rar`, `x.part2.rar`... or the older
 /// `x.rar`, `x.r00`, `x.r01`...), in order and stopping at the first missing one. Just `first` for a
 /// single-volume archive.
@@ -356,17 +420,29 @@ fn rar_volumes(first: &Path) -> Vec<PathBuf> {
         return out;
     };
     let ext = &name[stem.len()..];
-    let next_names: Box<dyn Iterator<Item = String>> = match rar_part(stem) {
-        Some(part) => {
-            let base = &stem[..stem.len() - part.suffix_len];
-            // Keep the original spelling of ".part" (5 ASCII bytes).
-            let word = &stem[base.len()..base.len() + 5];
-            Box::new(
-                (part.number + 1..=MAX_VOLUMES)
-                    .map(move |n| format!("{base}{word}{n:0width$}{ext}", width = part.width)),
-            )
+    let next_names: Box<dyn Iterator<Item = String>> = if let Some(part) = rar_part(stem) {
+        let base = &stem[..stem.len() - part.suffix_len];
+        // Keep the original spelling of ".part" (5 ASCII bytes).
+        let word = &stem[base.len()..base.len() + 5];
+        Box::new(
+            (part.number + 1..=MAX_VOLUMES)
+                .map(move |n| format!("{base}{word}{n:0width$}{ext}", width = part.width)),
+        )
+    } else {
+        let old_style = first.with_file_name(format!("{stem}.r00"));
+        match last_digit_run(stem) {
+            // WinRAR's "last number + 1" naming, only when the old `.r00` set isn't there.
+            Some((start, end)) if !old_style.is_file() => {
+                let (head, tail) = (&stem[..start], &stem[end..]);
+                let width = end - start;
+                let number: u64 = stem[start..end].parse().unwrap_or(0);
+                Box::new(
+                    (number + 1..number + u64::from(MAX_VOLUMES))
+                        .map(move |n| format!("{head}{n:0width$}{tail}{ext}")),
+                )
+            }
+            _ => Box::new((0..100).map(move |n| format!("{stem}.r{n:02}"))),
         }
-        None => Box::new((0..100).map(move |n| format!("{stem}.r{n:02}"))),
     };
     for next in next_names {
         let path = first.with_file_name(next);
@@ -454,7 +530,7 @@ pub fn extract(
         source,
     })?;
     match kind {
-        ArchiveKind::Zip => extract_zip(file, archive, dest, opts),
+        ArchiveKind::Zip => extract_zip(Source::open(file, archive, kind)?, archive, dest, opts),
         ArchiveKind::Tar => {
             let total = file.metadata().map_or(0, |m| m.len());
             extract_tar(CountingReader::new(file), total, dest, opts)
@@ -466,13 +542,54 @@ pub fn extract(
             let gz = flate2::read::GzDecoder::new(counting);
             extract_tar_with_counter(gz, &|| read.load(Ordering::Relaxed), total, dest, opts)
         }
-        ArchiveKind::SevenZip => sevenz::extract(file, dest, opts),
+        ArchiveKind::SevenZip => sevenz::extract(Source::open(file, archive, kind)?, dest, opts),
         ArchiveKind::TarXz | ArchiveKind::TarBz2 | ArchiveKind::TarZst | ArchiveKind::Rar => {
             // Opened above only to report a missing or locked file the same way for every kind.
             drop(file);
             system::extract(kind, archive, dest, opts)
         }
     }
+}
+
+/// After extracting into a new folder: when the folder holds exactly one item and it is a folder
+/// (an archive with a single top-level folder, #450), moves that folder's contents up into `dest`
+/// and removes it, so the result isn't `name\name\`. Archives with several top-level items, or
+/// with a single file, are left as they are. Returns whether anything moved. Only call it on a
+/// folder that was empty before the extraction, so nothing the user already had is touched.
+///
+/// Renames only, on one volume, so it costs next to nothing. If it fails part way, everything is
+/// still under `dest` (some of it one level down).
+pub fn flatten_single_folder(dest: &Path) -> io::Result<bool> {
+    let mut items = fs::read_dir(dest)?;
+    let Some(only) = items.next().transpose()? else {
+        return Ok(false);
+    };
+    if items.next().is_some() || !only.file_type()?.is_dir() {
+        return Ok(false);
+    }
+    drop(items);
+    let mut inner = only.path();
+    let inner_name = only.file_name();
+    let mut children = Vec::new();
+    for child in fs::read_dir(&inner)? {
+        children.push(child?.file_name());
+    }
+    // A child named like its folder (`a\a`) would be in the way of moving it up; the folder
+    // steps aside first. Otherwise the folder itself is never renamed, which a scanner holding
+    // a file inside could refuse.
+    let clash = children
+        .iter()
+        .any(|c| c.to_string_lossy().to_lowercase() == inner_name.to_string_lossy().to_lowercase());
+    if clash {
+        let aside = dest.join(format!("{}.arke-flatten", inner_name.to_string_lossy()));
+        fs::rename(&inner, &aside)?;
+        inner = aside;
+    }
+    for name in &children {
+        fs::rename(inner.join(name), dest.join(name))?;
+    }
+    fs::remove_dir(&inner)?;
+    Ok(true)
 }
 
 // ───────────────────────── Compress ─────────────────────────
@@ -933,7 +1050,14 @@ pub fn list_path(
         path: path.to_path_buf(),
         source,
     })?;
-    list(kind, BufReader::new(file), max, decode_legacy)
+    // Split sets are read as one file. The other kinds go through `Source` too, so the zip and 7z
+    // readers aren't compiled a second time for a plain file.
+    let source = if matches!(kind, ArchiveKind::Zip | ArchiveKind::SevenZip) {
+        Source::open(file, path, kind)?
+    } else {
+        Source::Plain(file)
+    };
+    list(kind, BufReader::new(source), max, decode_legacy)
 }
 
 /// Lists archive contents without extracting. zip and 7z read only their directory; tar
@@ -1094,6 +1218,66 @@ impl Written {
     }
 }
 
+/// Where entries go in a destination that may hold things already: never into or over a link that
+/// is there. The destination itself may be one.
+struct Places<'a> {
+    dest: &'a Path,
+    /// What the destination held at the start, ASCII lowercase: an entry under any other name
+    /// needs no look at the disk.
+    there: std::collections::HashSet<String>,
+    /// The last folder found to be no link, so its other entries only look at themselves.
+    plain: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl<'a> Places<'a> {
+    fn new(dest: &'a Path) -> Self {
+        let there = fs::read_dir(dest).map_or_default(|items| {
+            items
+                .flatten()
+                .map(|item| item.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        });
+        Self {
+            dest,
+            there,
+            plain: std::cell::RefCell::default(),
+        }
+    }
+
+    /// [`safe_relative_path`] of an entry, unless something on the way there is a link.
+    fn relative(&self, raw: &[u8], decode_legacy: &dyn Fn(&[u8]) -> String) -> Option<PathBuf> {
+        safe_relative_path(raw, decode_legacy).filter(|rel| self.clear(rel))
+    }
+
+    fn clear(&self, rel: &Path) -> bool {
+        let Some(first) = rel.iter().next().map(|n| n.to_string_lossy()) else {
+            return true;
+        };
+        // Windows finds an item by its short name (`LONGNA~1`) too, and has case rules of its own
+        // for other letters: those are looked up.
+        let listed = first.is_ascii() && !first.contains('~');
+        if listed && !self.there.contains(&first.to_ascii_lowercase()) {
+            return true;
+        }
+        let link = |path: &Path| fs::symlink_metadata(path).map(|m| m.is_symlink());
+        let parent = rel.parent().unwrap_or(rel);
+        if self.plain.borrow().as_deref() != Some(parent) {
+            let mut at = self.dest.to_path_buf();
+            for name in parent {
+                at.push(name);
+                match link(&at) {
+                    Ok(true) => return false,
+                    Ok(false) => {}
+                    // Not there yet, so nothing below it is either.
+                    Err(_) => return true,
+                }
+            }
+            *self.plain.borrow_mut() = Some(parent.to_path_buf());
+        }
+        !link(&self.dest.join(rel)).unwrap_or(false)
+    }
+}
+
 /// Writes a file, skipping it if the destination exists. `expected`: the entry's size, when the
 /// archive states it reliably; fewer bytes means it broke off.
 fn write_new_file(
@@ -1215,14 +1399,16 @@ impl ZipOutcome {
 }
 
 fn extract_zip(
-    file: File,
+    source: Source,
     archive: &Path,
     dest: &Path,
     opts: &ExtractOptions<'_>,
 ) -> Result<ExtractSummary, ArchiveError> {
-    let mut zip = zip::ZipArchive::new(BufReader::new(file))
+    let reopen = source.reopen_handle(archive);
+    let mut zip = zip::ZipArchive::new(BufReader::new(source))
         .map_err(|source| ArchiveError::NotZip { source })?;
     let mut progress = ExtractProgress::default();
+    let places = Places::new(dest);
     let entries: Vec<ZipEntryInfo> = (0..zip.len())
         .map(|i| {
             let Ok(entry) = zip.by_index_data(i) else {
@@ -1237,7 +1423,7 @@ fn extract_zip(
             ZipEntryInfo {
                 encrypted: entry.encrypted() && !entry.is_dir(),
                 method,
-                rel: safe_relative_path(entry.name_raw(), opts.decode_legacy),
+                rel: places.relative(entry.name_raw(), opts.decode_legacy),
                 dir: entry.is_dir(),
             }
         })
@@ -1255,7 +1441,7 @@ fn extract_zip(
     (opts.progress)(progress);
     let workers = zip_parallel::workers(&entries, opts.workers);
     if workers > 1 {
-        return zip_parallel::extract(zip, archive, &entries, dest, opts, progress, workers);
+        return zip_parallel::extract(zip, &reopen, &entries, dest, opts, progress, workers);
     }
     let mut summary = ExtractSummary::default();
     for (i, info) in entries.iter().enumerate() {
@@ -1404,13 +1590,14 @@ fn extract_tar_with_counter(
     let entries = archive
         .entries()
         .map_err(|source| ArchiveError::NotTar { source })?;
+    let places = Places::new(dest);
     for entry in entries {
         if cancelled(opts) {
             summary.cancelled = true;
             return Ok(summary);
         }
         let mut entry = entry.map_err(|source| ArchiveError::CorruptTar { source })?;
-        let Some(rel) = safe_relative_path(&entry.path_bytes(), opts.decode_legacy) else {
+        let Some(rel) = places.relative(&entry.path_bytes(), opts.decode_legacy) else {
             summary.skipped_unsafe += 1;
             continue;
         };
@@ -1476,8 +1663,10 @@ mod tests {
     use parking_lot::Mutex;
     use zip::write::SimpleFileOptions;
 
+    mod flatten;
     mod formats;
     mod parallel;
+    mod split_sets;
 
     /// Tests run only in their own folder under %TEMP%, deleted afterwards (also when a test
     /// panics). The second field is what deletes it.
@@ -2036,6 +2225,51 @@ mod tests {
             rar_volumes(&sb.0.join("single.rar")),
             [sb.0.join("single.rar")]
         );
+    }
+
+    #[test]
+    fn rar_volumes_follow_winrars_last_number_rule() {
+        let sb = Sandbox::new("rar-last-number");
+        for name in [
+            "迅雷Thunder 25.1.60.1785.1.rar",
+            "迅雷Thunder 25.1.60.1785.2.rar",
+            "pad.01.rar",
+            "pad.02.rar",
+            "pad.03.rar",
+            "report2024.rar",
+            "wrap.9.rar",
+            "wrap.10.rar",
+        ] {
+            fs::write(sb.0.join(name), b"").unwrap();
+        }
+        assert_eq!(
+            rar_volumes(&sb.0.join("迅雷Thunder 25.1.60.1785.1.rar")),
+            [
+                "迅雷Thunder 25.1.60.1785.1.rar",
+                "迅雷Thunder 25.1.60.1785.2.rar"
+            ]
+            .map(|n| sb.0.join(n))
+        );
+        // Zero padding is kept.
+        assert_eq!(
+            rar_volumes(&sb.0.join("pad.01.rar")),
+            ["pad.01.rar", "pad.02.rar", "pad.03.rar"].map(|n| sb.0.join(n))
+        );
+        // The number grows past its width.
+        assert_eq!(
+            rar_volumes(&sb.0.join("wrap.9.rar")),
+            ["wrap.9.rar", "wrap.10.rar"].map(|n| sb.0.join(n))
+        );
+        // No next file: a lone "report2024.rar" is a single archive.
+        assert_eq!(
+            rar_volumes(&sb.0.join("report2024.rar")),
+            [sb.0.join("report2024.rar")]
+        );
+        // Names without digits or with a huge digit run stay single.
+        assert_eq!(archive_kind("report2024.rar"), Some(ArchiveKind::Rar));
+        assert_eq!(last_digit_run("a.12.b"), Some((2, 4)));
+        assert_eq!(last_digit_run("abc"), None);
+        assert_eq!(last_digit_run("1234567890"), None);
     }
 
     /// Writes a 7z: `solid` entries go into one solid block, after the separate ones.

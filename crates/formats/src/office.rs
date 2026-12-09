@@ -215,7 +215,7 @@ fn rel_of(rels: &[Rel], suffix: &str) -> Option<String> {
 }
 
 /// A relationship target as an absolute part name (`..` resolved, no leading slash).
-fn resolve(dir: &str, target: &str) -> String {
+pub(crate) fn resolve(dir: &str, target: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let joined;
     let path = if let Some(abs) = target.strip_prefix('/') {
@@ -271,7 +271,7 @@ impl<'a> Xml<'a> {
 }
 
 /// An attribute by local name (the prefix is ignored), unescaped.
-fn attr(e: &BytesStart, name: &str) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart, name: &str) -> Option<String> {
     let mut attrs = e.attributes();
     attrs.with_checks(false);
     attrs

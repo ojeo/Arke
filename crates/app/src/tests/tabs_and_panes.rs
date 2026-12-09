@@ -124,6 +124,70 @@ fn ctrl_t_opens_typed_paths_recent_folders_and_splits(cx: &mut TestAppContext) {
     });
 }
 
+/// "Open in split pane" (the command, and a folder's menu item): the folder under the cursor opens
+/// in the other side of the tab, which splits first when it isn't; with the tab already split, the
+/// other side goes there and no tab or third pane is made.
+#[gpui::test]
+fn a_folder_opens_in_the_other_pane_from_its_command_and_menu(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![dir("one"), dir("two"), file("a.txt", 1)]);
+    fs.insert_many(r"C:\t\one", 1);
+    fs.insert_many(r"C:\t\two", 2);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\t"));
+    assert!(
+        crate::commands::find("open_in_split").is_some(),
+        "it is a command"
+    );
+
+    // A folder's menu has it, a file's doesn't.
+    right_click(&first, cx, Some(0));
+    let split = t!("menu.open_in_split").into_owned();
+    assert!(
+        menu_labels(&first, cx).unwrap().contains(&split),
+        "a folder offers it"
+    );
+    cx.simulate_keystrokes("escape");
+    right_click(&first, cx, Some(2));
+    assert!(
+        !menu_labels(&first, cx).unwrap().contains(&split),
+        "a file doesn't"
+    );
+    cx.simulate_keystrokes("escape");
+
+    // Not split yet, the menu on "one": the tab splits and the new side shows it.
+    right_click(&first, cx, Some(0));
+    run_command(&first, cx, MenuCommand::OpenInSplit);
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        let panes = ws.pane_views();
+        assert_eq!(panes.len(), 2, "the tab became a split");
+        assert_eq!(
+            panes[1].read(cx).display_path(),
+            Some(Path::new(r"C:\t\one"))
+        );
+        assert_eq!(tab_paths(ws, cx).len(), 1, "no extra tab");
+    });
+
+    // Split already, and the left side asks for "two": the other side goes there.
+    first.update(cx, |_, cx| {
+        cx.emit(ExplorerEvent::OpenInSplit {
+            path: PathBuf::from(r"C:\t\two"),
+        });
+    });
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        let panes = ws.pane_views();
+        assert_eq!(panes.len(), 2, "still two panes");
+        assert_eq!(
+            panes[1].read(cx).display_path(),
+            Some(Path::new(r"C:\t\two"))
+        );
+        assert_eq!(panes[0].read(cx).display_path(), Some(Path::new(r"C:\t")));
+    });
+}
+
 #[gpui::test]
 fn split_panes_copy_to_the_other_side_and_switch_with_tab(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -166,11 +230,17 @@ fn split_panes_copy_to_the_other_side_and_switch_with_tab(cx: &mut TestAppContex
         other => panic!("expected a copy, got {other:?}"),
     }
 
-    // Unsplit: the other side becomes its own tab instead of being lost.
+    // Unsplit: the other side closes, as a closed tab would (#796) ...
     left.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
         assert_eq!(ws.pane_views().len(), 1);
+        assert_eq!(tab_paths(ws, cx), [Some(PathBuf::from(r"C:\t\one"))]);
+    });
+    // ... and Ctrl+Shift+T brings it back as a tab of its own, after the one it was in.
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
         assert_eq!(
             tab_paths(ws, cx),
             [

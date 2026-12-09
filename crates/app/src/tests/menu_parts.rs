@@ -73,6 +73,26 @@ fn owners(cx: &mut VisualTestContext) -> std::collections::BTreeMap<String, Stri
     })
 }
 
+/// Opens "Show more options" with the keys, as a keyboard user does, and reads its rows as a
+/// screen reader is told them (from the main window, which keeps the menu's keys); then closes it
+/// again with Left, back on its row in the menu.
+fn more_options_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    super::popup_menus::highlight_row(cx, &t!("menu.more_options"));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let screen = screen::Screen::read(cx);
+    let rows = screen.with_role("Menu").next().map_or_default(|menu| {
+        menu.children()
+            .into_iter()
+            .filter(|n| n.role() == "MenuItem")
+            .map(|n| n.label().to_owned())
+            .collect()
+    });
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    rows
+}
+
 fn rows_above_more_options(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<String> {
     let more_options = format!("{} ›", t!("menu.more_options"));
     let labels = menu_labels(view, cx).unwrap_or_default();
@@ -212,6 +232,25 @@ fn shift_right_click_reads_the_extended_windows_menu(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.simulate_modifiers_change(gpui::Modifiers::shift());
     right_click(&view, cx, None);
+    wait_shell("extended menu", || shell.menu_extended.lock().len() == 2);
+    assert_eq!(*shell.menu_extended.lock(), [false, true]);
+}
+
+/// From the keyboard the same: the menu key alone reads the plain menu, and with Shift held the
+/// extended one, as Shift+F10 does (#795).
+#[gpui::test]
+fn shift_and_the_menu_key_read_the_extended_windows_menu(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\t");
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+
+    cx.simulate_keystrokes("down menu");
+    wait_shell("plain menu", || shell.menu_extended.lock().len() == 1);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_modifiers_change(gpui::Modifiers::shift());
+    cx.simulate_keystrokes("shift-menu");
     wait_shell("extended menu", || shell.menu_extended.lock().len() == 2);
     assert_eq!(*shell.menu_extended.lock(), [false, true]);
 }
@@ -1135,12 +1174,7 @@ fn pin_to_start_stays_out_of_more_options(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let items = view.update(cx, |v, _| {
-        let Some(menu) = v.context_menu.open.as_ref() else {
-            return Vec::new();
-        };
-        menu.shell_items_for_test()
-    });
+    let items = more_options_rows(cx);
     assert!(items.iter().any(|i| i == "Share"), "{items:?}");
     assert!(!items.iter().any(|i| i == "Pin to Start"), "{items:?}");
 }
@@ -1148,10 +1182,6 @@ fn pin_to_start_stays_out_of_more_options(cx: &mut TestAppContext) {
 /// "More options" says once what its pins do: the line is there until the submenu has been open,
 /// then it doesn't come back.
 #[gpui::test]
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "ContextMenu lives in a private explorer submodule, so its methods can't be named by path"
-)]
 fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\p", vec![file("a.txt", 1)]);
@@ -1165,14 +1195,6 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             s.update(|st| st.pin_hint_seen = false, cx);
         });
     });
-    let items = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
-        view.update(cx, |v, _| {
-            v.context_menu
-                .open
-                .as_ref()
-                .map_or_default(|m| m.shell_items_for_test())
-        })
-    };
     let seen = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             crate::settings::SettingsStore::global(cx)
@@ -1189,14 +1211,11 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    assert!(items(&view, cx).contains(&hint), "{:?}", items(&view, cx));
     assert!(!seen(cx), "not until More options opens");
-
-    super::popup_menus::highlight_row(cx, &t!("menu.more_options"));
-    cx.simulate_keystrokes("right");
-    cx.run_until_parked();
+    let items = more_options_rows(cx);
+    assert!(items.contains(&hint), "{items:?}");
     assert!(seen(cx), "shown once");
-    cx.simulate_keystrokes("escape escape");
+    cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
     right_click(&view, cx, Some(0));
@@ -1206,5 +1225,6 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    assert!(!items(&view, cx).contains(&hint), "{:?}", items(&view, cx));
+    let items = more_options_rows(cx);
+    assert!(!items.contains(&hint), "{items:?}");
 }

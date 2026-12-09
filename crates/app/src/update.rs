@@ -793,7 +793,6 @@ impl UpdateState {
 
     pub(crate) fn set(cx: &mut App, state: Self) {
         cx.set_global(state);
-        cx.refresh_windows();
     }
 
     #[cfg(test)]
@@ -822,8 +821,9 @@ pub(crate) fn start_check(channel: Channel, cx: &mut App) {
     }
     UpdateState::set(cx, UpdateState::Checking);
     let (tx, rx) = flume::bounded(1);
+    let host = crate::update_quiet::host(cx);
     crate::explorer::spawn_thread("update-check", move || {
-        let _ = tx.send(check(channel));
+        let _ = tx.send(host.check(channel));
     });
     cx.spawn(async move |cx| {
         let Ok(result) = rx.recv_async().await else {
@@ -1116,6 +1116,33 @@ pub(crate) fn channel_changed(channel: Channel, cx: &mut App) {
     }
 }
 
+/// "Update automatically" was just flipped in Settings. Turning it on looks for an update right
+/// away (not at the next hourly round), so the card shows what there is: found, then
+/// downloading in the background.
+pub(crate) fn auto_changed(cx: &mut App) {
+    let settings = crate::settings::SettingsStore::global(cx)
+        .read(cx)
+        .settings
+        .clone();
+    if !settings.update_auto || !crate::update_quiet::host(cx).can_update() {
+        return;
+    }
+    start_check(settings.update_channel(), cx);
+}
+
+/// The version a pre-release will become (`0.12.0` for `0.12.0-rc.2`), when `current` is a
+/// pre-release and `channel` is Stable: a stable check found nothing newer, so this test version
+/// is ahead of the stable releases, and Arke has no downgrade to offer (it follows the stable
+/// channel again once that release is out).
+pub(crate) fn ahead_of_stable(channel: Channel, current: &str) -> Option<String> {
+    let version = Version::parse(current)?;
+    if channel != Channel::Stable || version.channel() == Channel::Stable {
+        return None;
+    }
+    let (a, b, c) = version.core;
+    Some(format!("{a}.{b}.{c}"))
+}
+
 /// Least time between two automatic checks. A release can follow another within hours (0.10.0
 /// and 0.10.1 came out the same day), so Arke looks about once an hour, as VS Code does; just
 /// under the hour, so the hourly timer in `lib.rs` isn't skipped by a few seconds' drift. When
@@ -1173,6 +1200,24 @@ mod tests {
             check_due(Some(at), at - 3 * 86_400),
             "clock set back three days"
         );
+    }
+
+    /// A test version newer than the stable release says so on the stable channel; a stable build,
+    /// or any other channel, says nothing.
+    #[test]
+    fn a_prerelease_ahead_of_stable_names_the_release_it_becomes() {
+        assert_eq!(
+            ahead_of_stable(Channel::Stable, "0.12.0-rc.2").as_deref(),
+            Some("0.12.0")
+        );
+        assert_eq!(
+            ahead_of_stable(Channel::Stable, "0.12.1-nightly.20261201").as_deref(),
+            Some("0.12.1")
+        );
+        assert_eq!(ahead_of_stable(Channel::Stable, "0.11.2"), None);
+        assert_eq!(ahead_of_stable(Channel::Rc, "0.12.0-rc.2"), None);
+        assert_eq!(ahead_of_stable(Channel::Nightly, "0.12.0-rc.2"), None);
+        assert_eq!(ahead_of_stable(Channel::Stable, "garbage"), None);
     }
 
     #[test]

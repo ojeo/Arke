@@ -9,7 +9,7 @@ use crate::shell::Access;
 
 /// Whether `locale` writes the key after the text, as `(C)`, not under a letter of it.
 fn writes_key_after(locale: &str) -> bool {
-    locale.starts_with("zh") || locale.starts_with("ja")
+    locale.starts_with("zh") || locale.starts_with("ja") || locale.starts_with("ko")
 }
 
 /// The access key for `letter` in `label`: its first occurrence there, compared without case and
@@ -44,6 +44,25 @@ fn access_in(locale: &str, name: &str, label: &str, skip: Option<&str>) -> Optio
 
 pub(super) fn own_access(name: &str, label: &str, skip: Option<&str>) -> Option<Access> {
     access_in(&rust_i18n::locale(), name, label, skip)
+}
+
+/// The access keys of the rows of a menu built outside the file list's (the sidebar's, the tab
+/// strip's, Home's): each row is its `access.*` name, if it takes a key, and its label. As in the
+/// file list's menu a key belongs to one row: the first to have it, so a row never lights up
+/// together with another.
+pub(crate) fn assign_access(rows: &[(Option<&'static str>, &str)]) -> Vec<Option<Access>> {
+    let mut taken: Vec<char> = Vec::new();
+    rows.iter()
+        .map(|&(name, label)| {
+            let access = own_access(name?, label, None)?;
+            let key = access.key.to_lowercase().next()?;
+            if taken.contains(&key) {
+                return None;
+            }
+            taken.push(key);
+            Some(access)
+        })
+        .collect()
 }
 
 /// Whether access keys are drawn underlined, by the Windows rule: not in a menu opened with the
@@ -139,8 +158,8 @@ pub(super) const fn shift_hit(hit: AccessHit, shift: bool) -> AccessHit {
 /// beside a folder's Open loses its O. Sharing with a top-row button is fine, as everywhere.
 pub(super) fn add_rows(entries: &mut Vec<MenuEntry>, added: Vec<MenuEntry>) {
     let key = |entry: &MenuEntry| match entry {
-        MenuEntry::Item(row) => row.access.map(|a| a.key.to_ascii_lowercase()),
-        MenuEntry::Submenu { access, .. } => access.map(|a| a.key.to_ascii_lowercase()),
+        MenuEntry::Item(row) => row.access.and_then(|a| a.key.to_lowercase().next()),
+        MenuEntry::Submenu { access, .. } => access.and_then(|a| a.key.to_lowercase().next()),
         MenuEntry::Actions(_) | MenuEntry::Separator => None,
     };
     for mut entry in added {
@@ -201,7 +220,9 @@ mod access_tests {
     use super::super::{MenuItem, action, decorate, item};
     use super::*;
 
-    const LOCALES: [&str; 7] = ["en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja"];
+    const LOCALES: [&str; 10] = [
+        "en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja", "ru", "fr", "ko",
+    ];
 
     /// No key for these: every letter of their words was taken by something they share a menu
     /// with.
@@ -267,8 +288,15 @@ mod access_tests {
             "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_remove \
          props more undo",
         ),
-        ("view_sub", "view_details view_icons view_columns"),
-        ("new_bg", "new_folder new_text"),
+        (
+            "view_sub",
+            "view_details view_icons view_columns view_photos",
+        ),
+        // A file's "Open with" (#821): the apps come with their own names, without a key.
+        ("open_with_sub", "choose_other"),
+        // The folder's "New": Folder, Shortcut and the text document (the other file types
+        // Windows registers come with their own names, without a key).
+        ("new_bg", "new_sub_folder new_shortcut new_text"),
         ("new_in", "new_file_in new_folder_in"),
         ("sort_sub", "asc desc"),
         (
@@ -287,10 +315,40 @@ mod access_tests {
             "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_remove \
          props more undo_op",
         ),
+        // The sidebar's, Home's and the tab strip's menus (#795).
+        (
+            "side_folder",
+            "open_tab fav_add move_list move_tiles rename disconnect eject format cleanup \
+         search_net forget secure terminal open_explorer copy_path props",
+        ),
+        (
+            "side_folder_rm",
+            "open_tab fav_remove move_list move_tiles rename disconnect eject format cleanup \
+         search_net forget secure terminal open_explorer copy_path props",
+        ),
+        ("side_file", "open file_location copy_path props"),
+        (
+            "side_tab",
+            "pin_tab rename_tab dup_tab fav_add close_tab close_others close_right close_dups \
+         close_all reopen_tab unsplit close_side save_ws",
+        ),
+        (
+            "side_tab_rm",
+            "pin_tab rename_tab dup_tab fav_remove close_tab close_others close_right \
+         close_dups close_all reopen_tab unsplit close_side save_ws",
+        ),
+        (
+            "side_window",
+            "reopen_tab win_min win_max win_restore win_close settings",
+        ),
+        ("side_recycle", "open_tab fav_remove"),
+        // The Recycle Bin page's menu (#844).
+        ("recycle", "restore open_from purge"),
     ];
 
     /// The `access.*` key of each row and the `menu.*`-style key of the label it comes with.
     const LABELS: &str = "open=menu.open open_tab=menu.open_in_new_tab new=menu.new new_folder=menu.new_folder \
+         new_sub_folder=menu.new_sub_folder new_shortcut=menu.new_shortcut \
          new_text=menu.new_text_file new_file_in=menu.new_file_in \
          new_folder_in=menu.new_folder_in search_folder=menu.search_in_folder \
          fav_add=sidebar.add_favorite fav_remove=sidebar.remove_favorite \
@@ -298,19 +356,34 @@ mod access_tests {
          extract_here=menu.extract_here set_bg=menu.set_background \
          import=menu.import_settings compress=menu.compress move_new=menu.move_to_new_folder \
          new_window=menu.open_new_window link=menu.go_to_link_target \
-         file_location=menu.open_file_location choose_app=menu.choose_app \
+         file_location=menu.open_file_location choose_app=menu.open_with_menu \
+         choose_other=menu.choose_another_app \
          shelf=menu.add_to_shelf copy_path=menu.copy_path copy_rel=menu.copy_relative_path \
          reveal=menu.reveal_in_explorer props=menu.properties more=menu.more_options \
          keep=menu.keep_on_device free=menu.free_up_space cut=menu.cut copy=menu.copy \
          rename=menu.rename delete=menu.delete paste=menu.paste undo=menu.undo \
          undo_op=menu.undo_op redo_op=menu.redo_op refresh=menu.refresh \
          open_explorer=menu.open_in_explorer view=menu.view view_details=menu.view_details \
-         view_icons=view.icons view_columns=settings.view_columns sort_by=settings.sort_by \
+         view_icons=view.icons view_columns=settings.view_columns view_photos=view.photos \
+         sort_by=settings.sort_by \
          asc=settings.ascending desc=settings.descending copy_address=menu.copy_address \
          copy_as_path=menu.copy_as_path edit_address=menu.edit_address \
          clear_history=menu.clear_history reset_cols=menu.reset_column_order \
          drop_move=dnd.menu_move drop_copy=dnd.menu_copy drop_shortcut=dnd.menu_shortcut \
-         drop_cancel=dnd.menu_cancel sync=compare.sync_tip compare=compare.compare_tip";
+         drop_cancel=dnd.menu_cancel sync=compare.sync_tip compare=compare.compare_tip \
+         move_list=sidebar.move_to_list move_tiles=sidebar.move_to_tiles \
+         disconnect=sidebar.disconnect_drive eject=sidebar.eject format=menu.format_drive \
+         cleanup=menu.disk_cleanup search_net=sidebar.search_network \
+         forget=sidebar.forget_share secure=sidebar.require_secure pin_tab=sidebar.pin_tab \
+         dup_tab=sidebar.duplicate_tab close_tab=sidebar.close_tab \
+         close_others=sidebar.close_other_tabs close_all=sidebar.close_all_tabs \
+         close_right=sidebar.close_tabs_right close_dups=sidebar.close_duplicate_tabs \
+         rename_tab=menu.rename \
+         reopen_tab=sidebar.reopen_closed_tab unsplit=sidebar.unsplit \
+         close_side=sidebar.close_side save_ws=workspaces.save_tabs \
+         win_min=window.minimize win_max=window.maximize \
+         win_restore=window.restore win_close=window.close settings=settings.menu \
+         restore=recycle.restore open_from=recycle.open_from purge=recycle.purge";
 
     /// The pane row's "⋯" adds to a menu (#474): "Sort by" to the selection's, and in a split
     /// tab synchronized browsing and compare to it or to the folder's.
@@ -366,11 +439,11 @@ mod access_tests {
                         );
                         continue;
                     };
-                    let letter = letter.to_ascii_lowercase();
+                    // Unicode lower case: a Russian letter is Cyrillic, not ASCII.
+                    let letter = letter.to_lowercase().next().unwrap_or(letter);
                     // A row may share its letter with a top-row button: the letter only
                     // highlights the row (`access_hit`). Two rows or two buttons may not.
-                    // ("New folder" is a row in the "New" menu.)
-                    let is_button = |n: &str| BUTTONS.contains(&n) && menu != "new_bg";
+                    let is_button = |n: &str| BUTTONS.contains(&n);
                     let button = is_button(name);
                     if let Some((_, other)) = seen
                         .iter()
@@ -384,16 +457,25 @@ mod access_tests {
         }
     }
 
+    /// Letters taken from File Explorer that its own words have and ours don't: "Pin to Quick
+    /// access" is Q there, and so is our "Add to favorites" (#702), shown as `(Q)` after the text.
+    const AFTER_THE_TEXT: [(&str, &str); 2] = [("en", "fav_add"), ("en", "fav_remove")];
+
     /// A letter that is not in its label would fall back to `(K)` after the text, which is right
     /// but not what our own languages are meant to do: every Western letter is in its word.
     #[test]
     fn every_letter_of_a_western_language_is_in_its_label() {
-        for locale in ["en", "de", "es", "pt-BR"] {
+        // Russian is one too: its keys are Cyrillic letters of its words, not Latin ones after
+        // the text. Korean is written after the text, as Japanese is.
+        for locale in ["en", "de", "es", "pt-BR", "ru", "fr"] {
             for pair in LABELS.split_whitespace() {
                 let (name, label_key) = pair.split_once('=').expect("name=key");
                 let Some(letter) = letter(locale, name) else {
                     continue;
                 };
+                if AFTER_THE_TEXT.contains(&(locale, name)) {
+                    continue;
+                }
                 let label = t!(label_key, locale = locale, name = "", dest = "", op = "");
                 let access = access_in(locale, name, &label, None).expect("a letter");
                 assert!(
@@ -406,9 +488,39 @@ mod access_tests {
         }
     }
 
+    /// The letters File Explorer's menu has for the same commands (#702, M-1): Open with H, Copy
+    /// path A, Pin to Quick access Q, New › Folder F and Shortcut S; Arke's own ones made way
+    /// (the shelf L), File Explorer itself is X everywhere, and More options keeps I. Chinese uses
+    /// the same letters, written as `(H)` after the text.
     #[test]
-    fn chinese_and_japanese_write_the_key_after_the_text() {
-        for locale in ["zh-TW", "zh-CN", "ja"] {
+    fn the_letters_follow_file_explorer() {
+        let want = [
+            ("choose_app", 'H'),
+            ("shelf", 'L'),
+            ("copy_path", 'A'),
+            ("fav_add", 'Q'),
+            ("fav_remove", 'Q'),
+            ("open_explorer", 'X'),
+            ("reveal", 'X'),
+            ("new", 'W'),
+            ("new_sub_folder", 'F'),
+            ("new_shortcut", 'S'),
+            ("more", 'I'),
+        ];
+        for locale in ["en", "zh-TW", "zh-CN"] {
+            for (name, letter_wanted) in want {
+                assert_eq!(
+                    letter(locale, name),
+                    Some(letter_wanted),
+                    "{locale}: access.{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_japanese_and_korean_write_the_key_after_the_text() {
+        for locale in ["zh-TW", "zh-CN", "ja", "ko"] {
             for pair in LABELS.split_whitespace() {
                 let (name, label_key) = pair.split_once('=').expect("name=key");
                 let label = t!(label_key, locale = locale, name = "", dest = "", op = "");
@@ -517,6 +629,22 @@ mod access_tests {
         // Sort by loses the O Open has; Compare keeps the M it shares with a button.
         assert_eq!(keys, [Some('O'), None, None, None, Some('n'), Some('m')]);
         assert_eq!(access_hit(&entries, None, 'o'), AccessHit::Run(C::Open));
+    }
+
+    /// A key belongs to the first row to have it: the menus built outside the file list's never
+    /// light two rows with one letter (#795).
+    #[test]
+    fn a_menu_gives_a_key_to_one_row_only() {
+        let keys = assign_access(&[
+            (Some("terminal"), "Open in Terminal"),
+            (None, "Loading…"),
+            (Some("terminal"), "Open in Terminal"),
+            (Some("props"), "Properties"),
+        ]);
+        assert_eq!(keys[0].map(|a| a.key), Some('T'));
+        assert_eq!(keys[1], None);
+        assert_eq!(keys[2], None, "the second T gives it up");
+        assert_eq!(keys[3].map(|a| a.key), Some('r'));
     }
 
     #[test]

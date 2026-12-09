@@ -1711,6 +1711,7 @@ impl Window {
                 is_minimizable,
                 focus,
                 show,
+                maximized: matches!(window_bounds, WindowBounds::Maximized(_)),
                 display_id,
                 window_min_size,
                 app_id: app_id.clone(),
@@ -1738,10 +1739,6 @@ impl Window {
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
-        let active = Rc::new(Cell::new(platform_window.is_active()));
-        let visibility = platform_window.visibility();
-        #[cfg(feature = "profiler")]
-        profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
@@ -1751,12 +1748,6 @@ impl Window {
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
-
-        match window_bounds {
-            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
-            WindowBounds::Maximized(_) => platform_window.zoom(),
-            WindowBounds::Windowed(_) => {}
-        }
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
@@ -1883,6 +1874,22 @@ impl Window {
                 })
                 .detach();
         }
+
+        // Arke: a platform that waits for the accessibility adapter before showing the window
+        // (Windows) shows it now, so a screen reader that asks as the window appears finds the
+        // adapter, not a bare window it then ignores; the state read below is the shown window's.
+        platform_window.show_deferred();
+
+        match window_bounds {
+            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+            WindowBounds::Maximized(_) => platform_window.zoom(),
+            WindowBounds::Windowed(_) => {}
+        }
+
+        let active = Rc::new(Cell::new(platform_window.is_active()));
+        let visibility = platform_window.visibility();
+        #[cfg(feature = "profiler")]
+        profiler::journal::record_window_visibility(handle.window_id(), visibility);
 
         platform_window.on_close(Box::new({
             let window_id = handle.window_id();
@@ -2303,6 +2310,30 @@ impl Window {
                     .update(&mut cx, |_, window, _cx| {
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
                             if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                                return Some(*area);
+                            }
+                        }
+                        None
+                    })
+                    .with_context(|| {
+                        format!(
+                            "hit-testing window controls for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err()
+                    .unwrap_or(None)
+            })
+        });
+        platform_window.on_hit_test_window_control_at({
+            let mut cx = cx.to_async();
+            Box::new(move |position| {
+                handle
+                    .update(&mut cx, |_, window, _cx| {
+                        // Arke (#658): what is at the point asked about, in the frame on screen.
+                        let hit = window.rendered_frame.hit_test(position);
+                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
+                            if hit.ids.contains(&hitbox.id) {
                                 return Some(*area);
                             }
                         }
@@ -4097,6 +4128,16 @@ impl Window {
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
             self.a11y.begin_frame();
+            // Arke: the root node covers the window's client area, so a client asking where the
+            // window is (NVDA looks for the status bar at its bottom-left corner) gets it rather
+            // than an empty rectangle.
+            let scale = self.scale_factor();
+            self.a11y.set_root_bounds(accesskit::Rect {
+                x0: 0.,
+                y0: 0.,
+                x1: f64::from(self.viewport_size.width.0 * scale),
+                y1: f64::from(self.viewport_size.height.0 * scale),
+            });
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());

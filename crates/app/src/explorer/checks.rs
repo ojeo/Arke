@@ -105,7 +105,7 @@ impl Explorer {
         if let Some(view) = self.view() {
             self.selection.toggle(&view, ix);
             self.cursor = Some(ix);
-            self.press.narrow_to = None;
+            self.press.on_release = None;
             cx.notify();
         }
     }

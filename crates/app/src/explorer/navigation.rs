@@ -11,7 +11,7 @@ use gpui::{Context, ScrollStrategy, SharedString, Window};
 
 use super::{
     AppEvent, ErrorAction, Explorer, ExplorerEvent, GoBack, GoForward, GoUp, HISTORY_MENU_MAX,
-    PageClosed, PendingNav, Refresh, ToggleHidden, same_folder, spawn_thread,
+    PageClosed, PendingNav, Refresh, ToggleExtensions, ToggleHidden, same_folder, spawn_thread,
 };
 use crate::settings::SettingsStore;
 
@@ -211,6 +211,7 @@ impl Explorer {
                 sort: self.list_sort(),
                 show_hidden: self.display.show_hidden,
                 watch: true,
+                follow_shortcut: !self.shortcut_targets.iter().any(|t| same_folder(t, &path)),
             },
         );
         self.retry_token += 1;
@@ -289,13 +290,16 @@ impl Explorer {
         .detach();
     }
 
-    /// Open the blank disc's drive in File Explorer, which burns through its own staging area.
+    /// Open the blank disc's drive in File Explorer, which burns through its own staging area. The
+    /// drive stays with File Explorer while it burns: the windows it opens on it on the way aren't
+    /// taken back (#470).
     pub(crate) fn burn_in_file_explorer(&self) {
         let Some(root) = self.blank_disc.clone() else {
             return;
         };
         let shell = Arc::clone(&self.services.shell);
         spawn_thread("burn-in-explorer", move || {
+            shell.hand_drive_to_explorer(&root);
             if let Err(e) = shell.reveal_in_explorer(&root, false) {
                 log::info!("open {} in File Explorer: {e}", root.display());
             }
@@ -307,17 +311,19 @@ impl Explorer {
         let Some(action) = self.error_action.take() else {
             return;
         };
-        self.error = None;
+        let shown = self.error.take();
         match action {
             ErrorAction::Retry(path) => self.retry(path, cx),
             ErrorAction::RetryOp(op) => self.retry_op(*op, cx),
             ErrorAction::OpenDefault(path) => self.open_file(path, cx),
             ErrorAction::Login(path) => {
                 // Arke's own dialog (opened by Workspace) asks for credentials and reopens this tab
-                // on success.
-                // Keep the message and button so they can be used again after a cancel or failure.
+                // on success. The message and button stay as they are, to be used again after a
+                // cancel or failure. Not rewritten: a new message is read out (an alert) just as
+                // the dialog takes the keyboard, and the dialog's own reading was lost under it
+                // (#795).
                 let _ = window;
-                self.error = Some(t!("error.login_failed", name = path.display()).into_owned());
+                self.error = shown;
                 self.error_action = Some(ErrorAction::Login(path.clone()));
                 cx.emit(ExplorerEvent::NetLogin(path));
             }
@@ -702,7 +708,21 @@ impl Explorer {
             // From a share root (`\\server\docs`) up to the server: select the share.
             let came_from = arke_core::path::leaf_name(&here).map(Arc::from);
             self.navigate_selecting(parent, NavKind::New, came_from, cx);
+        } else if is_drive_root(&here) {
+            // A drive's root has no folder above it: Home lists the drives (#878).
+            cx.emit(ExplorerEvent::UpToHome(here));
         }
+    }
+
+    /// Whether Up has somewhere to go: a parent folder, or Home from a drive's root.
+    pub(super) fn can_go_up(&self) -> bool {
+        self.display_path()
+            .is_some_and(|p| arke_core::path::parent(p).is_some() || is_drive_root(p))
+    }
+
+    /// Whether the folder shown (or opening) is a drive's root, which Up leaves for Home.
+    pub(crate) fn at_drive_root(&self) -> bool {
+        self.display_path().is_some_and(is_drive_root)
     }
 
     pub(crate) fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -784,6 +804,30 @@ impl Explorer {
         let show = !self.display.show_hidden;
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.show_hidden = show, cx));
     }
+
+    /// The "Show or hide file name extensions" command (#880): flips the setting the view
+    /// options' "File name extensions" switch flips, for all tabs.
+    pub(super) fn toggle_extensions(
+        &mut self,
+        _: &ToggleExtensions,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let show = !self.display.show_extensions;
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.show_extensions = show, cx);
+        });
+    }
+}
+
+/// Whether `path` is the root of a drive (`C:\`), where `arke_core::path::parent` stops. Share
+/// roots and servers (`\\server`) are not: those go up to the server, or nowhere.
+fn is_drive_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) && path.parent().is_none()
 }
 
 /// `path` after the folder `from` became `to`: `Some` when `path` is `from` or under it. Local

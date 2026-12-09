@@ -17,10 +17,10 @@ use std::sync::OnceLock;
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
     DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, deferred, div, fill, point,
-    prelude::*, px, relative, size, svg,
+    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, LineLayout, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored,
+    deferred, div, fill, point, prelude::*, px, relative, size, svg,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -121,6 +121,7 @@ pub fn bind_keys(cx: &mut App) {
         // The edit menu from the keyboard, as in a Windows edit box.
         KeyBinding::new("shift-f10", OpenMenu, ctx),
         KeyBinding::new("menu", OpenMenu, ctx),
+        KeyBinding::new("shift-menu", OpenMenu, ctx),
         // Move in the open edit menu; without one they pass on (a list or popup below the box).
         KeyBinding::new("up", MenuUp, ctx),
         KeyBinding::new("down", MenuDown, ctx),
@@ -155,6 +156,10 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// How far the text is scrolled left so the caret stays in view when it is wider than the field.
     scroll_x: Pixels,
+    /// The offset a click put the caret at against the character after it, where right-to-left
+    /// text puts the two sides of a caret apart ([`CaretSide`]). Anything else that moves the
+    /// caret clears it, back to the side of the character before.
+    caret_before_next: Option<usize>,
     is_selecting: bool,
     /// Password field: drawn as dots, copy and cut disabled
     masked: bool,
@@ -279,6 +284,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             scroll_x: Pixels::ZERO,
+            caret_before_next: None,
             is_selecting: false,
             masked: false,
             key_stop: false,
@@ -392,13 +398,6 @@ impl TextInput {
     #[cfg(any(test, feature = "test-support"))]
     pub const fn bounds_for_test(&self) -> Option<Bounds<Pixels>> {
         self.last_bounds
-    }
-
-    /// Tests: the text shown while the input is empty. Still read by the search box tests in
-    /// `top_bar.rs`, through the explorer's own hook to its box.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn placeholder_for_test(&self) -> String {
-        self.placeholder.to_string()
     }
 
     /// Replaces the text shown while the box is empty.
@@ -573,11 +572,11 @@ impl TextInput {
     /// Shift+F10 or the menu key: the edit menu under the caret, its first usable row chosen.
     fn open_menu_from_keyboard(&mut self, _: &OpenMenu, _: &mut Window, cx: &mut Context<Self>) {
         let position = match (self.last_bounds, self.last_layout.as_ref()) {
-            (Some(bounds), Some(line)) => point(
-                bounds.left() + line.x_for_index(self.display_offset(self.cursor_offset()))
-                    - self.scroll_x,
-                bounds.bottom(),
-            ),
+            (Some(bounds), Some(line)) => {
+                let cursor = self.display_offset(self.cursor_offset());
+                let x = caret_x(line, cursor, self.caret_side());
+                point(bounds.left() + x - self.scroll_x, bounds.bottom())
+            }
             (Some(bounds), None) => bounds.bottom_left(),
             _ => point(px(0.), px(0.)),
         };
@@ -697,26 +696,9 @@ impl TextInput {
         cx.notify();
     }
 
-    /// Whether `position` is over the selected text.
-    fn over_selection(&self, position: Point<Pixels>) -> bool {
-        if self.selected_range.is_empty() {
-            return false;
-        }
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
-        else {
-            return false;
-        };
-        if position.y < bounds.top() || position.y > bounds.bottom() {
-            return false;
-        }
-        let x = position.x - bounds.left() + self.scroll_x;
-        let from = line.x_for_index(self.display_offset(self.selected_range.start));
-        let to = line.x_for_index(self.display_offset(self.selected_range.end));
-        x >= from && x <= to
-    }
-
-    /// Right-click: keeps the selection when it lands on it, otherwise puts the caret there (like
-    /// a Windows edit box), then opens the edit menu.
+    /// Right-click: keeps the selection wherever in the box it lands, so Cut and Copy act on it,
+    /// as in Notepad and File Explorer's address bar and rename box (#693). Without a selection
+    /// it puts the caret there. Then it opens the edit menu.
     fn on_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -727,8 +709,10 @@ impl TextInput {
         cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
         self.is_selecting = false;
-        if !self.over_selection(event.position) {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+        if self.selected_range.is_empty() {
+            let (at, side) = self.index_for_mouse_position(event.position);
+            self.move_to(at, window, cx);
+            self.set_clicked_side(at, side);
         }
         self.show_menu(event.position, cx);
     }
@@ -801,7 +785,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let at = self.index_for_mouse_position(event.position);
+        let (at, side) = self.index_for_mouse_position(event.position);
         // Double-click selects the word, triple-click everything, as in a Windows edit box (#284).
         if event.click_count >= 2 && !event.modifiers.shift {
             self.is_selecting = false;
@@ -812,6 +796,7 @@ impl TextInput {
             };
             self.selected_range = range;
             self.selection_reversed = false;
+            self.caret_before_next = None;
             self.step = None;
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
@@ -823,6 +808,7 @@ impl TextInput {
         } else {
             self.move_to(at, window, cx);
         }
+        self.set_clicked_side(at, side);
     }
 
     const fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
@@ -836,7 +822,9 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let (at, side) = self.index_for_mouse_position(event.position);
+            self.select_to(at, window, cx);
+            self.set_clicked_side(at, side);
         }
     }
 
@@ -870,6 +858,7 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.caret_before_next = None;
         self.step = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
@@ -883,28 +872,49 @@ impl TextInput {
         }
     }
 
-    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+    /// Where the caret goes for the mouse at `position`, and the side it is drawn on (#868): the
+    /// line is measured from where it was drawn, scrolled by `scroll_x` as the drawing was.
+    fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, CaretSide) {
+        let start = (0, CaretSide::default());
         if self.content.is_empty() {
-            return 0;
+            return start;
         }
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
         else {
-            return 0;
+            return start;
         };
         if position.y < bounds.top() {
-            return 0;
+            return start;
         }
         if position.y > bounds.bottom() {
-            return self.content.len();
+            return (self.content.len(), CaretSide::default());
         }
-        let offset = self
-            .content_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x));
+        let (offset, side) = offset_for_x(line, position.x - bounds.left() + self.scroll_x);
         // `line` is from the last frame. If the text changed since (Tab completing the path during
         // a drag), the offset may be past the end or inside a character of the new text.
-        self.content.floor_char_boundary(offset)
+        (
+            self.content
+                .floor_char_boundary(self.content_offset(offset)),
+            side,
+        )
+    }
+
+    /// After a click or drag put the caret at `offset`: draw it on the `side` the pointer was.
+    fn set_clicked_side(&mut self, offset: usize, side: CaretSide) {
+        self.caret_before_next = (side == CaretSide::BeforeNext).then_some(offset);
+    }
+
+    /// The side the caret is drawn on ([`Self::caret_before_next`]).
+    fn caret_side(&self) -> CaretSide {
+        if self.caret_before_next == Some(self.cursor_offset()) {
+            CaretSide::BeforeNext
+        } else {
+            CaretSide::AfterPrevious
+        }
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.caret_before_next = None;
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -1145,15 +1155,32 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // An empty box shows its placeholder, so the laid out text isn't the content: the caret
+        // is at the start. An input method asks before the first character (composition starts),
+        // and without an answer Windows puts its candidate window in a corner of the screen
+        // (#876: the search box, the new tab box).
+        if self.content.is_empty() {
+            let left = bounds.left() - self.scroll_x;
+            return Some(Bounds::from_corners(
+                point(left, bounds.top()),
+                point(left, bounds.bottom()),
+            ));
+        }
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.content {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
         let left = bounds.left() - self.scroll_x;
+        // In right-to-left text the range starts on the right (#868).
+        let side = CaretSide::default();
+        let (from, to) = (
+            caret_x(last_layout, range.start, side),
+            caret_x(last_layout, range.end, side),
+        );
         Some(Bounds::from_corners(
-            point(left + last_layout.x_for_index(range.start), bounds.top()),
-            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(left + from.min(to), bounds.top()),
+            point(left + from.max(to), bounds.bottom()),
         ))
     }
 
@@ -1180,7 +1207,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
+        let (utf8_index, _) = offset_for_x(last_layout, line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -1203,6 +1230,316 @@ fn follow_caret(scroll: Pixels, caret: Pixels, text_width: Pixels, field_width: 
     scroll.clamp(Pixels::ZERO, (text_width - view).max(Pixels::ZERO))
 }
 
+/// Where the selected text is drawn on a line: the horizontal spans of the glyphs whose text
+/// offsets are in `range`, left to right, as `(first, rest)` so a selection drawn as one span
+/// (all left-to-right text, the usual case) allocates nothing.
+///
+/// `glyphs` gives each glyph's left edge and the text offset it draws. A glyph reaches to the
+/// next glyph on its right, the last one to `width`. Right-to-left text puts glyphs out of
+/// text order, so a selection can be several spans, and shaping can report runs out of visual
+/// order (#692); then the glyphs are sorted by position first.
+fn selection_spans<I>(
+    glyphs: I,
+    width: Pixels,
+    range: &Range<usize>,
+) -> (Option<Range<Pixels>>, Vec<Range<Pixels>>)
+where
+    I: Iterator<Item = (Pixels, usize)> + Clone,
+{
+    let mut first = None;
+    let mut rest = Vec::new();
+    let mut emit = |span: Range<Pixels>| {
+        if first.is_none() {
+            first = Some(span);
+        } else {
+            rest.push(span);
+        }
+    };
+    if glyphs.clone().is_sorted_by_key(|(x, _)| x) {
+        spans_of_sorted(glyphs, width, range, &mut emit);
+    } else {
+        let mut sorted: Vec<(Pixels, usize)> = glyphs.collect();
+        sorted.sort_by_key(|&(x, _)| x);
+        spans_of_sorted(sorted.into_iter(), width, range, &mut emit);
+    }
+    (first, rest)
+}
+
+/// [`selection_spans`] for glyphs already left to right: each stretch of selected glyphs side by
+/// side is one span.
+fn spans_of_sorted(
+    glyphs: impl Iterator<Item = (Pixels, usize)>,
+    width: Pixels,
+    range: &Range<usize>,
+    emit: &mut impl FnMut(Range<Pixels>),
+) {
+    let mut open: Option<Pixels> = None;
+    for (x, index) in glyphs {
+        match (open, range.contains(&index)) {
+            (None, true) => open = Some(x),
+            (Some(start), false) => {
+                emit(start..x);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = open {
+        emit(start..width);
+    }
+}
+
+/// Every glyph of `line`: its left edge and the text offset it draws.
+fn glyph_edges(line: &ShapedLine) -> impl Iterator<Item = (Pixels, usize)> + Clone {
+    line.runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (glyph.position.x, glyph.index))
+}
+
+/// Which character a caret between two is drawn against. Where right-to-left text meets other
+/// text the two are apart (after "abc" and before a Hebrew word that follows it: right of the
+/// "c", or at the far right of the Hebrew word, where it starts), so the caret has two places.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaretSide {
+    /// Against the character before it, where typing leaves it. Also where nothing before it.
+    #[default]
+    AfterPrevious,
+    /// Against the character after it: a click on the half of that character nearer its start.
+    BeforeNext,
+}
+
+/// Where the caret at byte `offset` of `line`'s text is drawn, from the line's left edge.
+///
+/// GPUI's `x_for_index` takes the first glyph from the left whose offset is not less than
+/// `offset`, which only holds for text drawn in text order: in right-to-left text that is the
+/// leftmost glyph for every offset, so the caret was drawn at the left end whatever its offset
+/// (#868). A line drawn in text order (any left-to-right text) still uses it, so there the caret
+/// is where it always was.
+pub fn caret_x(line: &ShapedLine, offset: usize, side: CaretSide) -> Pixels {
+    if in_text_order(glyph_edges(line)) {
+        return line.x_for_index(offset);
+    }
+    caret_x_in(
+        &clusters(glyph_edges(line), line.width(), &line.text),
+        offset,
+        side,
+        &line.text,
+    )
+}
+
+/// The caret offset in `line`'s text closest to `x` (from the line's left edge), and the side
+/// that draws it there with [`caret_x`]: where a click at `x` puts the caret.
+///
+/// GPUI's `closest_index_for_x` walks glyphs from the left expecting their offsets to grow, which
+/// right-to-left text reverses, so a click inside it put the caret elsewhere (#868). A line drawn
+/// in text order still uses it.
+pub fn offset_for_x(line: &ShapedLine, x: Pixels) -> (usize, CaretSide) {
+    if in_text_order(glyph_edges(line)) {
+        return (line.closest_index_for_x(x), CaretSide::default());
+    }
+    offset_at_x(&clusters(glyph_edges(line), line.width(), &line.text), x)
+}
+
+/// [`offset_for_x`] for a line laid out by a text element rather than shaped here (a preview's
+/// text): the offset in `text`, which `line` draws, closest to `x` from the line's left edge.
+/// Right-to-left text is placed by its clusters as in a text box.
+pub fn offset_in_layout(line: &LineLayout, text: &str, x: Pixels) -> usize {
+    let edges = || {
+        line.runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.position.x, glyph.index))
+    };
+    if in_text_order(edges()) {
+        return line.closest_index_for_x(x);
+    }
+    offset_at_x(&clusters(edges(), line.width, text), x).0
+}
+
+/// Whether glyphs given as (left edge, text offset) are drawn in text order: left to right, each
+/// at an offset no smaller than the one on its left. Then GPUI's own mapping between offsets and
+/// positions is right.
+fn in_text_order(glyphs: impl Iterator<Item = (Pixels, usize)>) -> bool {
+    glyphs.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1)
+}
+
+/// A cluster of a line as drawn: the glyphs for one text offset, side by side.
+#[derive(Clone, Copy, Debug)]
+struct Cluster {
+    left: Pixels,
+    right: Pixels,
+    /// The text it draws: from its glyphs' offset to the next offset any glyph draws (or the end).
+    start: usize,
+    end: usize,
+    /// Drawn right to left: the start of its text is on its right.
+    rtl: bool,
+}
+
+/// The clusters of a line from its glyphs, given as (left edge, text offset), left to right.
+///
+/// Glyphs carry no direction, so it comes from the neighbours: a cluster with the text after it
+/// on its right (or the text before it on its left) is left to right, the other way round right
+/// to left. One with nothing to tell (a single letter among others) takes the direction of its
+/// letter, left to right for a space, digit or symbol.
+fn clusters(
+    glyphs: impl Iterator<Item = (Pixels, usize)>,
+    width: Pixels,
+    text: &str,
+) -> Vec<Cluster> {
+    let mut glyphs: Vec<(Pixels, usize)> = glyphs.collect();
+    // Shaping can report runs out of visual order (#692).
+    glyphs.sort_by_key(|&(x, _)| x);
+    // Marks drawn over a letter are glyphs of their own with the letter's offset.
+    glyphs.dedup_by_key(|&mut (_, index)| index);
+    let mut starts: Vec<usize> = glyphs.iter().map(|&(_, index)| index).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let end_of = |start: usize| {
+        starts
+            .get(starts.partition_point(|&s| s <= start))
+            .copied()
+            .unwrap_or(text.len())
+            .max(start)
+    };
+    let mut clusters: Vec<Cluster> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, &(left, start))| Cluster {
+            left,
+            right: glyphs.get(i + 1).map_or(width, |&(x, _)| x).max(left),
+            start,
+            end: end_of(start),
+            rtl: false,
+        })
+        .collect();
+    let directions: Vec<bool> = (0..clusters.len())
+        .map(|i| {
+            let cluster = clusters[i];
+            let left = i.checked_sub(1).map(|j| clusters[j]);
+            let right = clusters.get(i + 1).copied();
+            let ltr = left.is_some_and(|l| l.end == cluster.start)
+                || right.is_some_and(|r| r.start == cluster.end);
+            let rtl = left.is_some_and(|l| l.start == cluster.end)
+                || right.is_some_and(|r| r.end == cluster.start);
+            match (ltr, rtl) {
+                (true, false) => false,
+                (false, true) => true,
+                _ => text
+                    .get(cluster.start..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(letter_is_right_to_left),
+            }
+        })
+        .collect();
+    for (cluster, rtl) in clusters.iter_mut().zip(directions) {
+        cluster.rtl = rtl;
+    }
+    clusters
+}
+
+/// A letter of a right-to-left script (Hebrew, Arabic, Syriac, Thaana, N'Ko and the others Unicode
+/// gives right-to-left blocks), as GPUI's line wrapper decides it.
+fn letter_is_right_to_left(c: char) -> bool {
+    !c.is_ascii()
+        && c.is_alphabetic()
+        && matches!(
+            u32::from(c),
+            0x0590..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFF
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        )
+}
+
+/// [`caret_x`] on the clusters of a line. A cluster's text starts on its left when it is left to
+/// right, on its right when right to left. The caret is where the text of the character before it
+/// ends ([`CaretSide::AfterPrevious`]; at the start of the text, where the first character starts)
+/// or where the text of the one after it starts ([`CaretSide::BeforeNext`]); inside a cluster of
+/// several characters (an Arabic lam-alef) a share of the way across it.
+fn caret_x_in(clusters: &[Cluster], offset: usize, side: CaretSide, text: &str) -> Pixels {
+    let previous = clusters
+        .iter()
+        .filter(|cluster| cluster.start < offset)
+        .max_by_key(|cluster| cluster.start);
+    let cluster = match (side, previous) {
+        (CaretSide::AfterPrevious, Some(previous)) => Some(previous),
+        // The cluster the offset starts or is inside of; before all of them, the first.
+        _ => clusters
+            .iter()
+            .filter(|cluster| cluster.start <= offset)
+            .max_by_key(|cluster| cluster.start)
+            .or_else(|| clusters.iter().min_by_key(|cluster| cluster.start)),
+    };
+    let Some(cluster) = cluster else {
+        return Pixels::ZERO;
+    };
+    let chars = |range: Range<usize>| text.get(range).map_or(0, |s| s.chars().count());
+    let share = if offset <= cluster.start {
+        0.
+    } else if offset >= cluster.end {
+        1.
+    } else {
+        chars(cluster.start..offset) as f32 / chars(cluster.start..cluster.end).max(1) as f32
+    };
+    let width = cluster.right - cluster.left;
+    if cluster.rtl {
+        cluster.right - width * share
+    } else {
+        cluster.left + width * share
+    }
+}
+
+/// [`offset_for_x`] on the clusters of a line: the edge of the cluster under `x` nearer to it.
+/// The edge where its text starts is the caret before it, the other the caret after it. Left or
+/// right of all the text, the cluster at that end.
+fn offset_at_x(clusters: &[Cluster], x: Pixels) -> (usize, CaretSide) {
+    let Some(last) = clusters.last() else {
+        return (0, CaretSide::default());
+    };
+    let cluster = clusters
+        .iter()
+        .find(|cluster| x < cluster.right)
+        .unwrap_or(last);
+    let left_half = x < cluster.left + (cluster.right - cluster.left) / 2.;
+    if left_half == cluster.rtl {
+        (cluster.end, CaretSide::AfterPrevious)
+    } else {
+        (cluster.start, CaretSide::BeforeNext)
+    }
+}
+
+/// The text runs of a line drawn with `run`: an IME composition in `marked` is underlined.
+fn text_runs(run: TextRun, marked: Option<&Range<usize>>) -> Vec<TextRun> {
+    let Some(marked) = marked else {
+        return vec![run];
+    };
+    let len = run.len;
+    [
+        TextRun {
+            len: marked.start,
+            ..run.clone()
+        },
+        TextRun {
+            len: marked.end - marked.start,
+            underline: Some(UnderlineStyle {
+                color: Some(run.color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            ..run.clone()
+        },
+        TextRun {
+            len: len - marked.end,
+            ..run
+        },
+    ]
+    .into_iter()
+    .filter(|run| run.len > 0)
+    .collect()
+}
+
 struct TextElement {
     input: Entity<TextInput>,
 }
@@ -1210,7 +1547,9 @@ struct TextElement {
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
+    /// The selection's first rectangle, and any more where right-to-left text splits it.
     selection: Option<PaintQuad>,
+    more_selection: Vec<PaintQuad>,
     scroll_x: Pixels,
 }
 
@@ -1280,48 +1619,26 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked_range.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked_range.end - marked_range.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked_range.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
+        let runs = text_runs(run, marked_range.as_ref());
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        // The caret where a click at it would put it, in right-to-left text too (#868); the
+        // scroll below and `index_for_mouse_position` share `scroll_x`.
+        let cursor_pos = caret_x(&line, cursor, input.caret_side());
         let scroll_x = if input.content.is_empty() {
             Pixels::ZERO
         } else {
             follow_caret(input.scroll_x, cursor_pos, line.width(), bounds.size.width)
         };
         let left = bounds.left() - scroll_x;
-        let (selection, cursor) = if selected_range.is_empty() {
+        let (selection, more_selection, cursor) = if selected_range.is_empty() {
             (
                 None,
+                Vec::new(),
                 Some(fill(
                     Bounds::new(
                         point(left + cursor_pos, bounds.top()),
@@ -1331,14 +1648,19 @@ impl Element for TextElement {
                 )),
             )
         } else {
-            (
-                Some(fill(
+            let quad = |span: Range<Pixels>| {
+                fill(
                     Bounds::from_corners(
-                        point(left + line.x_for_index(selected_range.start), bounds.top()),
-                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(left + span.start, bounds.top()),
+                        point(left + span.end, bounds.bottom()),
                     ),
                     theme::text_selection(),
-                )),
+                )
+            };
+            let (first, rest) = selection_spans(glyph_edges(&line), line.width(), &selected_range);
+            (
+                first.map(&quad),
+                rest.into_iter().map(&quad).collect(),
                 None,
             )
         };
@@ -1346,6 +1668,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            more_selection,
             scroll_x,
         }
     }
@@ -1389,6 +1712,9 @@ impl Element for TextElement {
         );
         window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
             if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
+            }
+            for selection in prepaint.more_selection.drain(..) {
                 window.paint_quad(selection);
             }
             if let Err(err) = line.paint(
@@ -1486,14 +1812,12 @@ impl TextInput {
         self.undo.len()
     }
 
-    /// Window position of the left edge of the character at byte `offset`, as drawn last, in the
-    /// middle of the line.
+    /// Window position of the caret at byte `offset` (where the character there starts, the left
+    /// edge of a left-to-right one), as drawn last, in the middle of the line.
     pub fn point_at(&self, offset: usize) -> Option<Point<Pixels>> {
         let (bounds, line) = (self.last_bounds?, self.last_layout.as_ref()?);
-        Some(point(
-            bounds.left() + line.x_for_index(self.display_offset(offset)) - self.scroll_x,
-            bounds.center().y,
-        ))
+        let x = caret_x(line, self.display_offset(offset), CaretSide::BeforeNext);
+        Some(point(bounds.left() + x - self.scroll_x, bounds.center().y))
     }
 }
 
@@ -1863,6 +2187,357 @@ mod scroll_tests {
 }
 
 #[cfg(test)]
+mod selection_span_tests {
+    use super::*;
+
+    /// The selection's spans for glyphs given as (left edge, text offset), in the order shaping
+    /// reports them, each 10 px wide.
+    fn spans(glyphs: &[(f32, usize)], range: Range<usize>) -> Vec<Range<Pixels>> {
+        let width = px(glyphs.iter().map(|&(x, _)| x).fold(0., f32::max) + 10.);
+        let glyphs = glyphs.iter().map(|&(x, index)| (px(x), index));
+        let (first, rest) = selection_spans(glyphs, width, &range);
+        first.into_iter().chain(rest).collect()
+    }
+
+    fn span(from: f32, to: f32) -> Range<Pixels> {
+        px(from)..px(to)
+    }
+
+    #[test]
+    fn left_to_right_text_is_one_span_without_allocating() {
+        // "abcdef"
+        let glyphs = [(0., 0), (10., 1), (20., 2), (30., 3), (40., 4), (50., 5)];
+        assert_eq!(spans(&glyphs, 2..4), [span(20., 40.)]);
+        assert_eq!(spans(&glyphs, 4..6), [span(40., 60.)]);
+        assert_eq!(spans(&glyphs, 0..6), [span(0., 60.)]);
+
+        let edges = glyphs.iter().map(|&(x, index)| (px(x), index));
+        let (first, rest) = selection_spans(edges, px(60.), &(0..6));
+        assert_eq!(first, Some(span(0., 60.)));
+        assert_eq!(rest.capacity(), 0, "no allocation for a single span");
+    }
+
+    #[test]
+    fn right_to_left_text_is_selected_from_the_right() {
+        // "\u{5d0}\u{5d1}\u{5d2}\u{5d3}" (two bytes a letter), drawn right to left.
+        let glyphs = [(0., 6), (10., 4), (20., 2), (30., 0)];
+        assert_eq!(spans(&glyphs, 0..8), [span(0., 40.)], "everything");
+        assert_eq!(spans(&glyphs, 0..2), [span(30., 40.)], "the first letter");
+        assert_eq!(spans(&glyphs, 2..6), [span(10., 30.)]);
+    }
+
+    #[test]
+    fn a_selection_across_directions_is_split() {
+        // "ab \u{5d0}\u{5d1}\u{5d2} cd": the Hebrew word is drawn reversed.
+        let glyphs = [
+            (0., 0),
+            (10., 1),
+            (20., 2),
+            (30., 7),
+            (40., 5),
+            (50., 3),
+            (60., 9),
+            (70., 10),
+            (80., 11),
+        ];
+        assert_eq!(spans(&glyphs, 0..12), [span(0., 90.)], "everything");
+        // "b \u{5d0}": "b" and the space on the left, the first Hebrew letter at the word's right.
+        assert_eq!(spans(&glyphs, 1..5), [span(10., 30.), span(50., 60.)]);
+        assert!(spans(&glyphs, 12..12).is_empty());
+    }
+
+    /// Shaping reported two right-to-left words in text order, the word drawn on the right first
+    /// (#692): Select All used to cover only that word.
+    #[test]
+    fn runs_out_of_visual_order_are_sorted() {
+        // "\u{5d0}\u{5d1} \u{5d2}\u{5d3}", drawn as "\u{5d3}\u{5d2} \u{5d1}\u{5d0}".
+        let glyphs = [(30., 2), (40., 0), (20., 4), (0., 7), (10., 5)];
+        assert_eq!(spans(&glyphs, 0..9), [span(0., 50.)], "everything");
+        assert_eq!(spans(&glyphs, 0..4), [span(30., 50.)], "the first word");
+        assert_eq!(spans(&glyphs, 5..9), [span(0., 20.)], "the second word");
+    }
+}
+
+/// Clicking in and drawing the caret on right-to-left text (#868). The test platform lays every
+/// line out left to right in text order, so these lines are built by hand the way DirectWrite
+/// lays them out: glyphs left to right, right-to-left words reversed.
+#[cfg(test)]
+mod rtl_caret_tests {
+    use std::sync::Arc;
+
+    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
+
+    use super::*;
+
+    /// "Annual report.txt" in Persian: the name is drawn reversed, the extension after it.
+    const PERSIAN: &str = "گزارش سالانه.txt";
+    const PERSIAN_VISUAL: [usize; 16] = [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 12, 13, 14, 15];
+    /// "File name-2024.txt": the number keeps its own order inside the reversed name, left of it.
+    const MIXED: &str = "نام فایل-2024.txt";
+    const MIXED_VISUAL: [usize; 17] = [9, 10, 11, 12, 8, 7, 6, 5, 4, 3, 2, 1, 0, 13, 14, 15, 16];
+    /// "Report", right to left only.
+    const WORD: &str = "گزارش";
+    const WORD_VISUAL: [usize; 5] = [4, 3, 2, 1, 0];
+
+    /// `text` drawn with one 10 px glyph for each character listed in `visual` (by its number in
+    /// the text), left to right.
+    fn line(text: &str, visual: &[usize]) -> ShapedLine {
+        let glyphs = visual
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(10. * i as f32), px(0.)),
+                index: byte(text, n),
+                is_emoji: false,
+            })
+            .collect();
+        let mut line = ShapedLine::default();
+        line.text = SharedString::from(text.to_owned());
+        *line = Arc::new(LineLayout {
+            font_size: px(16.),
+            width: px(10. * visual.len() as f32),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            }],
+            len: text.len(),
+            ..LineLayout::default()
+        });
+        line
+    }
+
+    /// The byte offset of character `n` of `text` (its length past the last one).
+    fn byte(text: &str, n: usize) -> usize {
+        text.char_indices().nth(n).map_or(text.len(), |(at, _)| at)
+    }
+
+    /// The glyph edge nearest to `x` on a line of 10 px glyphs `width` wide.
+    fn nearest_edge(x: f32, width: f32) -> Pixels {
+        let edge = if x <= 0. {
+            0.
+        } else if x >= width {
+            width
+        } else {
+            let left = (x / 10.).floor() * 10.;
+            if x - left < 5. { left } else { left + 10. }
+        };
+        px(edge)
+    }
+
+    #[test]
+    fn every_click_puts_the_caret_where_it_is_then_drawn() {
+        for (text, visual) in [
+            (PERSIAN, &PERSIAN_VISUAL[..]),
+            (MIXED, &MIXED_VISUAL[..]),
+            (WORD, &WORD_VISUAL[..]),
+        ] {
+            let line = line(text, visual);
+            let width = line.width().as_f32();
+            for x in -5..(width as i32 + 5) {
+                let x = x as f32;
+                let (offset, side) = offset_for_x(&line, px(x));
+                assert!(text.is_char_boundary(offset), "{text:?} at {x}: {offset}");
+                assert_eq!(
+                    caret_x(&line, offset, side),
+                    nearest_edge(x, width),
+                    "{text:?}: a click at {x} put the caret at {offset} ({side:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_letter_puts_the_caret_beside_it() {
+        let persian = line(PERSIAN, &PERSIAN_VISUAL);
+        // The fifth letter is drawn 70 to 80 px: its right half is before it, its left after.
+        assert_eq!(offset_for_x(&persian, px(78.)).0, byte(PERSIAN, 4));
+        assert_eq!(offset_for_x(&persian, px(72.)).0, byte(PERSIAN, 5));
+        // The first letter is drawn last before the extension.
+        assert_eq!(offset_for_x(&persian, px(118.)).0, 0);
+        // The extension, left to right as before.
+        assert_eq!(offset_for_x(&persian, px(138.)).0, byte(PERSIAN, 14));
+
+        let mixed = line(MIXED, &MIXED_VISUAL);
+        // "2024" is drawn 0 to 40 px in its own order: right of its third digit is before "4".
+        assert_eq!(offset_for_x(&mixed, px(25.)).0, byte(MIXED, 12));
+        // The hyphen, 40 to 50 px, belongs to the name: its right half is before it.
+        assert_eq!(offset_for_x(&mixed, px(48.)).0, byte(MIXED, 8));
+        assert_eq!(offset_for_x(&mixed, px(42.)).0, byte(MIXED, 9));
+    }
+
+    #[test]
+    fn a_click_past_either_end_goes_to_the_text_drawn_there() {
+        let persian = line(PERSIAN, &PERSIAN_VISUAL);
+        // Left: after the name's last letter, before the extension; right: the end.
+        let (offset, side) = offset_for_x(&persian, px(-20.));
+        assert_eq!(offset, byte(PERSIAN, 12));
+        assert_eq!(caret_x(&persian, offset, side), px(0.));
+        assert_eq!(offset_for_x(&persian, px(500.)).0, PERSIAN.len());
+
+        let word = line(WORD, &WORD_VISUAL);
+        assert_eq!(
+            offset_for_x(&word, px(-20.)).0,
+            WORD.len(),
+            "left is its end"
+        );
+        assert_eq!(offset_for_x(&word, px(500.)).0, 0, "right is its start");
+
+        let mixed = line(MIXED, &MIXED_VISUAL);
+        assert_eq!(
+            offset_for_x(&mixed, px(-20.)).0,
+            byte(MIXED, 9),
+            "before 2024"
+        );
+        assert_eq!(offset_for_x(&mixed, px(500.)).0, MIXED.len());
+    }
+
+    #[test]
+    fn the_caret_is_drawn_where_its_text_starts_and_ends() {
+        let persian = line(PERSIAN, &PERSIAN_VISUAL);
+        let after = CaretSide::AfterPrevious;
+        // The start of the name is its rightmost letter, at 110 to 120 px.
+        assert_eq!(caret_x(&persian, 0, after), px(120.));
+        assert_eq!(caret_x(&persian, PERSIAN.len(), after), px(160.));
+        // Between two letters of the name: one place, whichever side.
+        let fifth = byte(PERSIAN, 4);
+        assert_eq!(caret_x(&persian, fifth, after), px(80.));
+        assert_eq!(caret_x(&persian, fifth, CaretSide::BeforeNext), px(80.));
+        // Between the name and ".txt": after the name's last letter (where typing leaves it), or
+        // before the dot (a click on the dot's left half).
+        let dot = byte(PERSIAN, 12);
+        assert_eq!(caret_x(&persian, dot, after), px(0.));
+        assert_eq!(caret_x(&persian, dot, CaretSide::BeforeNext), px(120.));
+
+        let word = line(WORD, &WORD_VISUAL);
+        assert_eq!(caret_x(&word, 0, after), px(50.));
+        assert_eq!(caret_x(&word, WORD.len(), after), px(0.));
+        assert_eq!(caret_x(&word, byte(WORD, 1), after), px(40.));
+    }
+
+    #[test]
+    fn a_ligature_is_shared_by_its_letters() {
+        // "Hello": lam and alef are drawn as one glyph, 10 to 20 px.
+        let text = "سلام";
+        let hello = line(text, &[3, 1, 0]);
+        let after = CaretSide::AfterPrevious;
+        assert_eq!(caret_x(&hello, byte(text, 1), after), px(20.));
+        assert_eq!(caret_x(&hello, byte(text, 2), after), px(15.));
+        assert_eq!(caret_x(&hello, byte(text, 3), after), px(10.));
+        // A click lands on the ligature's edges.
+        assert_eq!(offset_for_x(&hello, px(12.)).0, byte(text, 3));
+        assert_eq!(offset_for_x(&hello, px(18.)).0, byte(text, 1));
+    }
+
+    #[test]
+    fn the_direction_of_each_cluster_comes_from_its_neighbours() {
+        let mixed = line(MIXED, &MIXED_VISUAL);
+        let found = clusters(glyph_edges(&mixed), mixed.width(), MIXED);
+        let rtl: Vec<bool> = found.iter().map(|cluster| cluster.rtl).collect();
+        // "2024", then the hyphen and the name, then ".txt".
+        let mut expected = vec![false; 4];
+        expected.extend([true; 9]);
+        expected.extend([false; 4]);
+        assert_eq!(rtl, expected);
+
+        // A single letter goes by its script.
+        let alone = |text: &str| clusters(std::iter::once((px(0.), 0)), px(10.), text)[0].rtl;
+        assert!(alone("س"));
+        assert!(!alone("a"));
+        assert!(!alone("7"));
+    }
+
+    #[test]
+    fn left_to_right_text_maps_as_before() {
+        // Drawn in text order, a right-to-left letter among others too.
+        for text in ["report-2024.txt", "aسb", "中文.txt"] {
+            let visual: Vec<usize> = (0..text.chars().count()).collect();
+            let line = line(text, &visual);
+            for offset in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
+                for side in [CaretSide::AfterPrevious, CaretSide::BeforeNext] {
+                    assert_eq!(caret_x(&line, offset, side), line.x_for_index(offset));
+                }
+            }
+            let width = line.width().as_f32() as i32;
+            for x in -5..width + 5 {
+                let x = px(x as f32);
+                assert_eq!(
+                    offset_for_x(&line, x),
+                    (line.closest_index_for_x(x), CaretSide::AfterPrevious)
+                );
+            }
+        }
+    }
+
+    /// A box narrower than the name, scrolled: the click and the caret take the scroll the same
+    /// way. Keys that move the caret draw it after the character before it again.
+    #[gpui::test]
+    fn a_click_in_a_scrolled_box_puts_the_caret_under_the_pointer(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_text(PERSIAN, cx);
+            input
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let line = line(PERSIAN, &PERSIAN_VISUAL);
+                let bounds = Bounds::new(point(px(100.), px(50.)), size(px(80.), px(20.)));
+                let scroll = px(40.);
+                input.last_layout = Some(line.clone());
+                input.last_bounds = Some(bounds);
+                input.scroll_x = scroll;
+                for x in 0..80 {
+                    let position = point(bounds.left() + px(x as f32), bounds.center().y);
+                    let press = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    input.on_mouse_down(&press, window, cx);
+                    let release = MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::none(),
+                        click_count: 1,
+                    };
+                    input.on_mouse_up(&release, window, cx);
+                    let drawn = bounds.left()
+                        + caret_x(&line, input.cursor_offset(), input.caret_side())
+                        - scroll;
+                    assert_eq!(
+                        drawn,
+                        bounds.left() + nearest_edge(x as f32 + 40., 160.) - scroll,
+                        "click {x} px into the box"
+                    );
+                }
+
+                // The left half of the dot: before ".txt", drawn there.
+                let dot = point(bounds.left() + px(121.) - scroll, bounds.center().y);
+                let press = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: dot,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                input.on_mouse_down(&press, window, cx);
+                input.is_selecting = false;
+                assert_eq!(input.cursor_offset(), byte(PERSIAN, 12));
+                assert_eq!(input.caret_side(), CaretSide::BeforeNext);
+                // A key moving the caret away and back: after the name's last letter again.
+                input.left(&Left, window, cx);
+                input.right(&Right, window, cx);
+                assert_eq!(input.cursor_offset(), byte(PERSIAN, 12));
+                assert_eq!(input.caret_side(), CaretSide::AfterPrevious);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
 mod stale_layout_tests {
     use super::*;
 
@@ -2036,4 +2711,41 @@ pub fn next_word(text: &str, offset: usize) -> usize {
         }
     }
     text.len()
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+
+    /// An empty box shows its placeholder; an input method asking where the caret is before the
+    /// first character still gets the start of the box, or Windows puts the candidate window in a
+    /// corner of the screen (#876).
+    #[gpui::test]
+    fn an_empty_box_tells_an_input_method_where_the_caret_is(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search this PC", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_bounds.expect("drawn");
+                let caret = input
+                    .bounds_for_range(0..0, bounds, window, cx)
+                    .expect("the caret's place");
+                assert_eq!(caret.left(), bounds.left());
+                assert_eq!(caret.top(), bounds.top());
+                assert_eq!(caret.bottom(), bounds.bottom());
+                // Typed text is answered from the laid out line, as before.
+                input.set_text("中", cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let bounds = input.last_bounds.expect("drawn");
+                let caret = input
+                    .bounds_for_range(1..1, bounds, window, cx)
+                    .expect("the caret's place");
+                assert!(caret.left() > bounds.left(), "after the character");
+            });
+        });
+    }
 }

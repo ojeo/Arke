@@ -10,9 +10,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::Workspace;
-use super::settings_panel::{
-    SettingsEvent, SettingsPanel, Ui, choice_with, expander_spoken, set, switch,
-};
+use super::settings_panel::{SettingsEvent, SettingsPanel, Ui, choice_with, expander_spoken, set};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::build_info::{self, Channel};
@@ -39,7 +37,7 @@ fn summary(state: &UpdateState) -> String {
 pub(super) fn update_card(
     s: &Settings,
     open: bool,
-    route: (&gpui::Entity<crate::text_input::TextInput>, bool),
+    shell: &dyn crate::shell::Shell,
     ui: &Ui,
     cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
@@ -61,7 +59,15 @@ pub(super) fn update_card(
         (t!("update.desc_short"), Some(spoken)),
         summary,
         open,
-        body(s, &state, route, ui, cx.weak_entity()),
+        body(
+            s,
+            &state,
+            crate::update_quiet::hidden(cx),
+            crate::update_quiet::host(cx).has_source(),
+            shell,
+            ui,
+            cx.weak_entity(),
+        ),
         cx,
     )
 }
@@ -73,7 +79,9 @@ pub(super) fn update_card(
 fn body(
     s: &Settings,
     state: &UpdateState,
-    route: (&gpui::Entity<crate::text_input::TextInput>, bool),
+    quiet: bool,
+    source: bool,
+    shell: &dyn crate::shell::Shell,
     ui: &Ui,
     panel: gpui::WeakEntity<SettingsPanel>,
 ) -> AnyElement {
@@ -93,7 +101,7 @@ fn body(
             ))
             .into_any_element();
     }
-    let no_source = build_info::RELEASES_REPO.is_empty();
+    let no_source = !source;
     let current = s.update_channel();
     let channel = choice_with(
         "update-channel",
@@ -112,9 +120,14 @@ fn body(
         None,
         ui,
     );
-    let auto = switch("update-auto", s.update_auto, |st| {
-        st.update_auto = !st.update_auto;
-    });
+    // Turning it on looks for an update right away, not at the next hourly round.
+    let auto = crate::components::Switch::new("update-auto", s.update_auto)
+        .key_stop()
+        .on_toggle(|_, _, cx| {
+            set(cx, |st| st.update_auto = !st.update_auto);
+            update::auto_changed(cx);
+        })
+        .into_any_element();
     let mut out = div()
         .flex()
         .flex_col()
@@ -124,8 +137,7 @@ fn body(
             Some(t!("update.channel_desc")),
             channel,
         ))
-        .child(row(t!("update.auto"), Some(t!("update.auto_desc")), auto))
-        .child(route_row(&s.update_route, route));
+        .child(row(t!("update.auto"), Some(t!("update.auto_desc")), auto));
     if no_source {
         return out
             .child(status_line(
@@ -140,11 +152,25 @@ fn body(
     let line = match state.clone() {
         UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed(_) => {
             let (icon, color, text) = match state {
-                UpdateState::UpToDate => (
-                    Icon::Check,
-                    theme::signal(),
-                    t!("update.up_to_date").into_owned(),
-                ),
+                // A test version ahead of the stable release has nothing to update to, and no
+                // downgrade is offered: say when it moves over by itself.
+                UpdateState::UpToDate => update::ahead_of_stable(channel, build_info::VERSION)
+                    .map_or_else(
+                        || {
+                            (
+                                Icon::Check,
+                                theme::signal(),
+                                t!("update.up_to_date").into_owned(),
+                            )
+                        },
+                        |version| {
+                            (
+                                Icon::Info,
+                                theme::text_muted(),
+                                t!("update.ahead_of_stable", version = version).into_owned(),
+                            )
+                        },
+                    ),
                 UpdateState::Failed(e) => (
                     Icon::Close,
                     theme::danger(),
@@ -210,10 +236,16 @@ fn body(
                 Some(actions),
             )
         }
+        // With automatic updates on a found version goes straight to downloading: the same line
+        // that said "Checking", then the ready line (never "available" with buttons first).
         UpdateState::Downloading(release, got, total) => status_line(
             Icon::Refresh,
             theme::text_muted(),
-            downloading_text(&release.version, got, total),
+            if quiet {
+                found_downloading_text(&release.version, got, total)
+            } else {
+                downloading_text(&release.version, got, total)
+            },
             None,
         ),
         UpdateState::Ready(release, exe) => status_line(
@@ -243,12 +275,18 @@ fn body(
             )),
         ),
     };
-    out = out.child(line).children(route_used());
+    out = out
+        .child(line)
+        .children(
+            s.update_checked
+                .map(|checked| last_checked_line(checked, shell)),
+        )
+        .children(route_used());
     out.into_any_element()
 }
 
 /// The download route field (`update_route.rs`), with why it can't be used when it can't.
-fn route_row(
+pub(super) fn route_row(
     text: &str,
     (input, focused): (&gpui::Entity<crate::text_input::TextInput>, bool),
 ) -> AnyElement {
@@ -332,6 +370,59 @@ pub(super) fn downloading_text(version: &str, got: u64, total: u64) -> String {
         total = format!("{:.1}", mb(total))
     )
     .into_owned()
+}
+
+/// "Found 0.11.2, downloading in the background 43%" (no percent while the size is unknown).
+pub(super) fn found_downloading_text(version: &str, got: u64, total: u64) -> String {
+    if total == 0 {
+        return t!("update.found_downloading_start", version = version).into_owned();
+    }
+    let percent = (got.saturating_mul(100) / total).min(100);
+    t!(
+        "update.found_downloading",
+        version = version,
+        percent = percent
+    )
+    .into_owned()
+}
+
+/// "Last checked: 5 minutes ago" under the status; a week or more ago, the date.
+fn last_checked_line(checked: u64, shell: &dyn crate::shell::Shell) -> AnyElement {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    div()
+        .id("update-last-checked")
+        .debug_selector(|| "update-last-checked".to_owned())
+        .px(theme::s_12())
+        .text_size(theme::fs_12())
+        .text_color(theme::text_subtle())
+        .child(last_checked_text(checked, now, |at| {
+            shell.format_time_short(at)
+        }))
+        .into_any_element()
+}
+
+/// `checked` and `now` are Unix seconds. Reuses the Home page's relative times; a date is
+/// written by `date`, which is the shell's short date, the one the file list's Modified column
+/// uses (the UI language's own form).
+pub(super) fn last_checked_text(
+    checked: u64,
+    now: u64,
+    date: impl FnOnce(std::time::SystemTime) -> String,
+) -> String {
+    use crate::home::Ago;
+    use std::time::{Duration, UNIX_EPOCH};
+    let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+    let when = match crate::home::ago(at(now), at(checked)) {
+        Ago::JustNow => t!("home.just_now").into_owned(),
+        Ago::Minutes(n) => tn!("home.minutes_ago", n).into_owned(),
+        Ago::Hours(n) => tn!("home.hours_ago", n).into_owned(),
+        Ago::Yesterday => t!("home.yesterday").into_owned(),
+        Ago::Days(n) => tn!("home.days_ago", n).into_owned(),
+        Ago::Date => date(at(checked)),
+    };
+    t!("update.last_checked", when = when).into_owned()
 }
 
 fn release_version(state: &UpdateState) -> String {
@@ -530,8 +621,7 @@ pub(super) fn sidebar_badge(cx: &App) -> Option<AnyElement> {
 /// version comes (`update_dismissed`); the sidebar badge and Settings › About stay.
 pub(super) fn update_notice(cx: &mut Context<Workspace>) -> Option<AnyElement> {
     // A background download says nothing while it runs, and once ready only the sidebar badge.
-    if super::welcome::welcome_due(cx)
-        || update::package_manager().is_some()
+    if update::package_manager().is_some()
         || crate::update_quiet::hidden(cx)
         || crate::update_quiet::ready_quietly(cx)
     {
@@ -680,4 +770,50 @@ fn notice_card(version: &str, body: String, actions: Vec<AnyElement>) -> AnyElem
                 crate::motion::slide_in(el, t, 0., crate::motion::SLIDE)
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A found version reads as one line that fills in as it downloads; without a size there is
+    /// no percent to show.
+    #[test]
+    fn the_background_download_line_shows_a_percent() {
+        let line = |got, total| found_downloading_text("0.11.2", got, total);
+        assert_eq!(
+            line(43, 100),
+            t!("update.found_downloading", version = "0.11.2", percent = 43)
+        );
+        assert_eq!(
+            line(0, 100),
+            t!("update.found_downloading", version = "0.11.2", percent = 0)
+        );
+        assert_eq!(
+            line(120, 100),
+            t!(
+                "update.found_downloading",
+                version = "0.11.2",
+                percent = 100
+            ),
+            "never over 100"
+        );
+        assert_eq!(
+            line(5, 0),
+            t!("update.found_downloading_start", version = "0.11.2")
+        );
+        assert!(line(43, 100).contains("0.11.2") && line(43, 100).contains("43"));
+    }
+
+    #[test]
+    fn last_checked_reads_relative_then_a_date() {
+        let now = 1_796_000_000;
+        let said = |ago: u64| last_checked_text(now - ago, now, |_| "12/3".to_owned());
+        let line = |when: String| t!("update.last_checked", when = when).into_owned();
+        assert_eq!(said(10), line(t!("home.just_now").into_owned()));
+        assert_eq!(said(5 * 60), line(tn!("home.minutes_ago", 5).into_owned()));
+        assert_eq!(said(3 * 3600), line(tn!("home.hours_ago", 3).into_owned()));
+        assert_eq!(said(3 * 86_400), line(tn!("home.days_ago", 3).into_owned()));
+        assert_eq!(said(8 * 86_400), line("12/3".to_owned()));
+    }
 }

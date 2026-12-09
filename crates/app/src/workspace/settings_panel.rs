@@ -13,8 +13,9 @@
 //! The page is a view of its own, [`SettingsPanel`]: it keeps what it shows (the category, the
 //! expanded cards, the dropdown, the text boxes, the search) and watches the settings itself.
 //! What only the window can do (closing the page, showing a file in a tab, the file picker, What's
-//! New) it asks for with a [`SettingsEvent`]. Each category is a module of its own
-//! (`appearance.rs`, `files.rs`, ...) that draws its rows with `rows.rs`.
+//! New) it asks for with a [`SettingsEvent`]. Which rows each page has, in which group and order,
+//! is one table (`registry.rs`); the modules (`appearance.rs`, `files.rs`, ...) draw the rows
+//! with `rows.rs`, and `reset.rs` marks and resets the ones that differ from their defaults.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -41,16 +42,23 @@ use crate::theme;
 
 mod about;
 mod appearance;
+mod arrangement;
 mod backup;
 mod context_menu;
 mod files;
+mod general;
+mod registry;
+mod reset;
 mod rows;
 mod search;
 mod search_page;
 mod shortcuts;
 mod sorting;
 mod startup;
+mod tabs_sidebar;
 mod tiles;
+
+use registry::{PAGES, PageDef};
 
 pub(crate) use rows::flyout_switch;
 // The About page's removal card is the only user outside; it is Windows-only.
@@ -96,6 +104,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("f6", OtherArea, Some("SettingsPage")),
         KeyBinding::new("shift-f6", OtherArea, Some("SettingsPage")),
     ]);
+    reset::bind_keys(cx);
 }
 
 /// The Settings page open in a tab: which tab owns it (it closes if that tab's folder changes)
@@ -126,6 +135,9 @@ pub(super) enum SettingsEvent {
     Export,
     /// A "Report a problem" button: copying and saving use the active tab's shell and folders.
     Report(super::report_page::ReportAction),
+    /// Appearance › Layout › "Edit layout": leave the page, so a folder's panes and bars are
+    /// drawn, and open the layout editor over them.
+    EditLayout,
 }
 
 impl gpui::EventEmitter<SettingsEvent> for SettingsPanel {}
@@ -136,11 +148,13 @@ pub(crate) struct SettingsPanel {
     workspace: WeakEntity<Workspace>,
     /// The window's file system, which the background image's thumbnail is read from.
     fs: Arc<dyn arke_core::Fs>,
+    /// The window's shell, which writes dates the way the file list does (About › Last checked).
+    shell: Arc<dyn crate::shell::Shell>,
     pub(super) focus: FocusHandle,
     /// The categories, one tab stop: Up and Down pick the category (#322).
     nav_focus: FocusHandle,
-    /// The theme, accent and tint tile groups, one tab stop each (#322).
-    radios: [FocusHandle; 3],
+    /// The theme tiles and the accent swatches, one tab stop each (#322).
+    radios: [FocusHandle; 2],
     scroll: ScrollHandle,
     scrollbar_drag: ScrollbarDrag,
     /// The report text box in About › Report a problem, which scrolls inside the page.
@@ -156,15 +170,22 @@ pub(crate) struct SettingsPanel {
     fonts: Rc<Vec<SharedString>>,
     /// Selected category index.
     category: usize,
+    /// Redraws the Search page now and then while it is open, so the index status follows the
+    /// index (`search_page::index_status`). Dropped when another category is shown.
+    index_watch: Option<gpui::Task<()>>,
     /// Settings import path input; the last export/import result is in `backup`.
     import_input: Entity<TextInput>,
     /// Path input for adding an "Open with" app.
     app_input: Entity<TextInput>,
+    /// The keyboard on the rows of the pinned commands and the "Open with" programs (#836).
+    menu_rows: super::menuprefs::RowKeys,
     /// About › Updates: the download route (`update_route.rs`).
     route_input: Entity<TextInput>,
     /// The external copy and preview programs' command lines (`external.rs`).
     copy_input: Entity<TextInput>,
     preview_input: Entity<TextInput>,
+    /// The message the external preview program is sent when the selection changes.
+    switch_input: Entity<TextInput>,
     /// Keyboard shortcuts: search and the key being recorded.
     shortcuts: shortcuts::Page,
     backup: Option<backup::BackupNote>,
@@ -194,6 +215,29 @@ pub(crate) struct SettingsPanel {
         Option<crate::motion::Leaving<super::uninstall_page::UninstallAsk>>,
     /// The search box in the title bar and what it found (#400).
     search: search::Search,
+    /// Each modified row's "↺" focus, made the first time the row is modified (`reset.rs`).
+    reset_keys: RefCell<HashMap<&'static str, FocusHandle>>,
+    /// Where each modified row is in the window, for its menu to open under it.
+    row_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    /// The row whose menu is open (the dropdown `reset::ROW_MENU`).
+    row_menu: Option<&'static registry::Row>,
+    /// "Reset all" (General › Settings data), "Reset this page" and the "Undo" after either:
+    /// the keyboard goes back to them.
+    reset_all_focus: FocusHandle,
+    page_reset_focus: FocusHandle,
+    undo_focus: FocusHandle,
+    /// The reset's confirmation, when open, and one cancelled, fading out.
+    reset_ask: Option<reset::ResetAsk>,
+    reset_closing: Option<crate::motion::Leaving<reset::ResetAsk>>,
+    /// The reset just done, for its "Undo".
+    reset_note: Option<reset::ResetNote>,
+    /// Appearance › Layout: the arrangement before "Reset layout", for its "Undo".
+    layout_undo: Option<crate::layout::Snapshot>,
+    /// "Edit layout", "Reset layout" and the "Undo" after it: the keyboard goes back to them when
+    /// the control it was on goes away.
+    layout_edit_focus: FocusHandle,
+    layout_reset_focus: FocusHandle,
+    layout_undo_focus: FocusHandle,
     /// The text boxes' events, and the settings, which the page redraws for.
     _subscriptions: Vec<Subscription>,
 }
@@ -252,6 +296,17 @@ fn nav_w_compact() -> gpui::Pixels {
     crate::theme::scaled_px(56.)
 }
 
+/// The line that sets the last category, about Arke itself, apart from the settings.
+fn nav_line() -> AnyElement {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .mx(theme::s_12())
+        .my(theme::s_4())
+        .bg(theme::line())
+        .into_any_element()
+}
+
 /// A focus handle Tab stops at (#322): a tracked handle is a tab stop by its own setting, not
 /// the element's.
 fn stop_handle(cx: &mut App) -> FocusHandle {
@@ -267,60 +322,9 @@ pub(super) struct Page<'a> {
     pub(super) window: &'a Window,
 }
 
-/// A category: its name (a locale key), its icon, and what draws its rows.
-struct PageDef {
-    title: &'static str,
-    icon: Icon,
-    draw: fn(&Page<'_>, &mut Context<SettingsPanel>) -> Vec<AnyElement>,
-}
-
-/// The categories, in the order the list shows them. The search notes each page's rows under its
-/// index here (#400).
-const PAGES: [PageDef; 8] = [
-    PageDef {
-        title: "settings.appearance",
-        icon: Icon::Theme,
-        draw: appearance::draw,
-    },
-    PageDef {
-        title: "settings.files",
-        icon: Icon::FileExt,
-        draw: files::draw,
-    },
-    PageDef {
-        title: "settings.sorting",
-        icon: Icon::Sort,
-        draw: sorting::draw,
-    },
-    PageDef {
-        title: "settings.startup",
-        icon: Icon::Power,
-        draw: startup::draw,
-    },
-    PageDef {
-        title: "settings.search",
-        icon: Icon::Search,
-        draw: search_page::draw,
-    },
-    PageDef {
-        title: "settings.context_menu",
-        icon: Icon::Menu,
-        draw: context_menu::draw,
-    },
-    PageDef {
-        title: "settings.shortcuts",
-        icon: Icon::Bolt,
-        draw: shortcuts::draw,
-    },
-    PageDef {
-        title: "settings.about",
-        icon: Icon::Info,
-        draw: about::draw,
-    },
-];
-
-/// Index of the About category; the "Import Arke settings" context menu opens it directly.
-pub(super) const ABOUT: usize = 7;
+/// The General page, where the settings' backup is: the "Import Arke settings" context menu
+/// opens it.
+pub(super) const GENERAL: usize = 0;
 
 /// A category's name in the UI language.
 fn page_title(def: &PageDef) -> SharedString {
@@ -373,7 +377,11 @@ impl super::sidebar::Sidebar {
             .child(t!("settings.title").into_owned())
             // Update badge when a new version is available.
             .children(super::update_page::sidebar_badge(cx))
-            .on_click(self.on_window(move |this, _: &ClickEvent, window, cx| {
+            .on_click(self.on_window(move |this, e: &ClickEvent, window, cx| {
+                // Ctrl: a new tab behind, as for a folder (#591), and never closes it.
+                if this.ctrl_clicked_page(super::pages::PageKind::Settings, e.modifiers(), window, cx) {
+                    return;
+                }
                 if open {
                     this.close_settings(&CloseSettings, window, cx);
                 } else {
@@ -383,8 +391,8 @@ impl super::sidebar::Sidebar {
             // Middle click opens it in a new tab behind (#599).
             .on_mouse_down(
                 gpui::MouseButton::Middle,
-                self.on_window(|this, _: &gpui::MouseDownEvent, window, cx| {
-                    this.open_page_in_background(super::pages::PageKind::Settings, window, cx);
+                self.on_window(|this, e: &gpui::MouseDownEvent, window, cx| {
+                    this.open_page_in_background(super::pages::PageKind::Settings, e.modifiers.control, window, cx);
                 }),
             )
     }
@@ -412,8 +420,9 @@ impl Workspace {
     pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = cx.entity().downgrade();
         let fs = Arc::clone(&self.services.fs);
+        let shell = Arc::clone(&self.services.shell);
         let popup = Rc::clone(&self.dropdown_window);
-        let panel = cx.new(|cx| SettingsPanel::new(workspace, fs, popup, window, cx));
+        let panel = cx.new(|cx| SettingsPanel::new(workspace, (fs, shell), popup, window, cx));
         let focus = panel.read(cx).focus.clone();
         window.focus(&focus, cx);
         let owner = self.owner_here(true, cx);
@@ -442,6 +451,13 @@ impl Workspace {
             SettingsEvent::WhatsNew(mode) => self.open_whats_new(mode.clone(), window, cx),
             SettingsEvent::Export => self.export_settings(cx),
             SettingsEvent::Report(action) => self.report(*action, cx),
+            SettingsEvent::EditLayout => {
+                // Left as Esc leaves it; the editor needs the pane bar drawn to find its places.
+                if let Some(page) = self.pages.settings.take() {
+                    self.dismiss_page(&page.owner, window, cx);
+                }
+                self.open_layout_editor(window, cx);
+            }
         }
     }
 
@@ -600,7 +616,7 @@ impl SettingsPanel {
     )]
     fn new(
         workspace: WeakEntity<Workspace>,
-        fs: Arc<dyn arke_core::Fs>,
+        (fs, shell): (Arc<dyn arke_core::Fs>, Arc<dyn crate::shell::Shell>),
         dropdown_window: Rc<Cell<Option<gpui::AnyWindowHandle>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -664,11 +680,24 @@ impl SettingsPanel {
                 this.on_command_input(input, event, |s| &mut s.external_preview, window, cx);
             },
         ));
+        let switch_input = cx.new(|cx| {
+            let mut input = TextInput::new(files::SWITCH_PLACEHOLDER.to_owned(), cx).key_stop();
+            input.set_text(settings.external_preview_switch.clone(), cx);
+            input
+        });
+        subscriptions.push(cx.subscribe_in(
+            &switch_input,
+            window,
+            |this, input, event, window, cx| {
+                this.on_command_input(input, event, |s| &mut s.external_preview_switch, window, cx);
+            },
+        ));
         // The settings change from anywhere (the swatches, an image's context menu, another
         // window): the boxes follow and the page redraws.
         let store = SettingsStore::global(cx);
         subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| {
             this.sync_accent_input(window, cx);
+            this.sync_text_boxes(window, cx);
             cx.notify();
         }));
         // What the pages show of the rest of the app: the update and the problem report (About),
@@ -707,6 +736,7 @@ impl SettingsPanel {
         let mut this = Self {
             workspace,
             fs,
+            shell,
             focus: cx.focus_handle(),
             nav_focus: stop_handle(cx),
             radios: std::array::from_fn(|_| stop_handle(cx)),
@@ -715,17 +745,24 @@ impl SettingsPanel {
             report_scroll: ScrollHandle::new(),
             report_scrollbar: ScrollbarDrag::default(),
             accent_input,
-            // Theme and accent show their previews right away; the rest stay collapsed to keep
-            // the page short.
-            expanded: HashSet::from(["theme", "accent"]),
+            // Everything starts collapsed to keep the page short, but a color of the user's own
+            // shows its hue strip and code.
+            expanded: if appearance::custom_accent(settings.accent) {
+                HashSet::from([appearance::CUSTOM])
+            } else {
+                HashSet::new()
+            },
             image_input,
             fonts: Rc::default(),
             category: 0,
+            index_watch: None,
             import_input,
             app_input,
+            menu_rows: super::menuprefs::RowKeys::default(),
             route_input,
             copy_input,
             preview_input,
+            switch_input,
             shortcuts,
             backup: None,
             dropdown: None,
@@ -741,6 +778,19 @@ impl SettingsPanel {
             #[cfg(windows)]
             uninstall_closing: None,
             search,
+            reset_keys: RefCell::default(),
+            row_bounds: Rc::default(),
+            row_menu: None,
+            reset_all_focus: stop_handle(cx),
+            page_reset_focus: stop_handle(cx),
+            undo_focus: stop_handle(cx),
+            reset_ask: None,
+            reset_closing: None,
+            reset_note: None,
+            layout_undo: None,
+            layout_edit_focus: stop_handle(cx),
+            layout_reset_focus: stop_handle(cx),
+            layout_undo_focus: stop_handle(cx),
             _subscriptions: subscriptions,
         };
         this.sync_backdrop_thumb(cx);
@@ -780,10 +830,20 @@ impl SettingsPanel {
         let Some(dropdown) = self.dropdown.as_mut() else {
             return;
         };
-        let Some(button) = self.dropdown_buttons.borrow().get(dropdown.id).copied() else {
-            return;
+        // A row's menu opened by a right-click opens at the pointer; the rest under their button
+        // (a row's menu from the keyboard, under the row).
+        let anchor = if let Some(at) = dropdown.at {
+            let (x, y) = crate::popup::to_screen(window, at);
+            crate::popup::Anchor::At(x, y)
+        } else {
+            let Some(button) = self.dropdown_buttons.borrow().get(dropdown.id).copied() else {
+                return;
+            };
+            crate::popup::Anchor::Below {
+                control: crate::popup::rect_to_screen(window, button),
+                align_right: true,
+            }
         };
-        let control = crate::popup::rect_to_screen(window, button);
         let content: crate::popup::Content = {
             let panel = Rc::downgrade(&self.dropdown_panel);
             let shown = Rc::downgrade(&self.dropdown_shown);
@@ -797,10 +857,7 @@ impl SettingsPanel {
             })
         };
         dropdown.popup.ensure_handed(
-            || crate::popup::Anchor::Below {
-                control,
-                align_right: true,
-            },
+            move || anchor,
             |this: &mut Self| this.dropdown.as_mut().map(|d| &mut d.popup),
             content,
             |this, _, cx| {
@@ -886,14 +943,49 @@ impl SettingsPanel {
         if self.category != ix {
             self.category = ix;
             self.dropdown = None;
+            // "Undo" belongs to the page the reset was done on.
+            self.reset_note = None;
+            self.layout_undo = None;
             crate::components::Switch::settle();
             // Start at the top when switching category.
             self.scroll.set_offset(point(px(0.), px(0.)));
             changed = true;
+            self.watch_index(cx);
         }
         if changed {
             cx.notify();
         }
+    }
+
+    /// While the Search page is shown (and the whole-PC search is on), draws it again every
+    /// [`search_page::INDEX_STATUS_REFRESH`]: the busiest folders change without the index
+    /// announcing it. Nothing runs on any other page, and the task ends with the panel.
+    fn watch_index(&mut self, cx: &mut Context<Self>) {
+        let on_search = PAGES[self.category.min(PAGES.len() - 1)].id == registry::PageId::Search;
+        if !on_search {
+            self.index_watch = None;
+            return;
+        }
+        if self.index_watch.is_some() {
+            return;
+        }
+        self.index_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(search_page::INDEX_STATUS_REFRESH)
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if SettingsStore::global(cx).read(cx).settings.global_search
+                        && this.search.query(cx).is_empty()
+                    {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Up and Down on the categories (Home and End too): selects that category and shows its
@@ -916,11 +1008,26 @@ impl SettingsPanel {
     /// workspace draws the strip over it (`Workspace::render_settings_page`), as tall as the
     /// title row.
     fn strip_room(cx: &App) -> Option<gpui::Div> {
-        Workspace::horizontal_tabs(cx).then(|| div().h(theme::h_bar()).flex_none())
+        Workspace::strip_own_row(cx).then(|| div().h(theme::h_bar()).flex_none())
     }
 
-    /// Settings top bar: title, the search box between drag areas, caption buttons.
-    fn render_top_bar(&self, search_box: AnyElement, window: &Window) -> impl IntoElement + use<> {
+    /// Settings top bar: title, the search box between drag areas, caption buttons. With the tabs
+    /// in the title bar there is none: the search box is the paper's first row.
+    fn render_top_bar(
+        &self,
+        search_box: AnyElement,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let middle = Workspace::page_title_middle(
+            t!("settings.title").into_owned(),
+            Icon::Settings,
+            Some(search_box),
+            ["settings-drag", "settings-drag-end"],
+            &self.workspace,
+            window,
+            cx,
+        );
         div()
             .h(theme::h_bar())
             .flex_none()
@@ -928,36 +1035,11 @@ impl SettingsPanel {
             .items_center()
             .gap(theme::s_2())
             .pr(theme::s_8())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .px(theme::s_8())
-                    .child(
-                        svg()
-                            .path(Icon::Settings.path())
-                            .size(theme::icon())
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .font_weight(theme::FW_STRONG)
-                            .child(t!("settings.title").into_owned()),
-                    ),
-            )
-            .child(
-                super::drag_area_of("settings-drag", self.workspace.clone())
-                    .flex_1()
-                    .h_full(),
-            )
-            .child(search_box)
-            .child(
-                super::drag_area_of("settings-drag-end", self.workspace.clone())
-                    .flex_1()
-                    .h_full(),
-            )
+            // Without the sidebar's column, what its top row had, as on the other pages.
+            .when(theme::sidebar_gone(), |d| {
+                d.child(Workspace::window_lead_of(self.workspace.clone()))
+            })
+            .children(middle)
             .child(crate::explorer::caption_buttons(window))
     }
 
@@ -991,10 +1073,11 @@ impl SettingsPanel {
                 PAGES
                     .iter()
                     .enumerate()
-                    .map(|(ix, def)| {
+                    .flat_map(|(ix, def)| {
                         let title = page_title(def);
                         let on = ix == selected;
-                        div()
+                        let line = (ix + 1 == PAGES.len()).then(nav_line);
+                        let category = div()
                             .id(("settings-category", ix))
                             .a11y_lazy(gpui::Role::Tab, {
                                 let title = title.clone();
@@ -1044,6 +1127,8 @@ impl SettingsPanel {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.show_category(ix, cx);
                             }))
+                            .into_any_element();
+                        line.into_iter().chain(std::iter::once(category))
                     })
                     .collect::<Vec<_>>(),
             )
@@ -1078,26 +1163,41 @@ impl SettingsPanel {
         let selected = self.category.min(PAGES.len() - 1);
         let query = self.search.query(cx);
         self.search.begin(&query, selected);
+        let row_menu = self.row_menu_list(&ui);
         if query.is_empty() {
             let def = &PAGES[selected];
             search::page(selected);
-            let cards = (def.draw)(&page, cx);
+            let cards = registry::draw_page(def.id, &page, cx);
             search::finish();
             let title = page_title(def);
+            let reset = self.page_reset(def.id, s, cx);
+            let note = self.reset_note_line(cx);
             return vec![
                 div()
-                    .id("settings-page-title")
-                    .a11y(gpui::Role::Heading, title.clone())
-                    .aria_level(1)
                     .pb(theme::s_4())
-                    .map(theme::type_page_title)
-                    .child(title)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::s_16())
+                    .child(
+                        div()
+                            .id("settings-page-title")
+                            .debug_selector(|| "settings-page-title".to_owned())
+                            .a11y(gpui::Role::Heading, title.clone())
+                            .aria_level(1)
+                            .min_w_0()
+                            .map(theme::type_page_title)
+                            .child(title),
+                    )
+                    .children(reset)
                     .into_any_element(),
                 div()
                     .flex()
                     .flex_col()
                     .gap(theme::s_8())
+                    .children(note)
                     .children(cards)
+                    .children(row_menu)
                     .with_animation(
                         ("settings-category-body", selected),
                         rows::anim(),
@@ -1108,7 +1208,7 @@ impl SettingsPanel {
         }
         for (ix, def) in PAGES.iter().enumerate() {
             search::page(ix);
-            (def.draw)(&page, cx);
+            registry::draw_page(def.id, &page, cx);
         }
         let found = search::finish();
         let pages: Vec<(SharedString, Icon)> = PAGES
@@ -1121,17 +1221,46 @@ impl SettingsPanel {
 }
 
 impl Render for SettingsPanel {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the page with its search row in either place, its overlays and its keys"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::redraw::drawing(cx.entity_id());
         self.sync_dropdown_popup(window, cx);
         let s = SettingsStore::global(cx).read(cx).settings.clone();
+        let tabs_in_title = Workspace::tabs_in_title(cx);
         let search_box = search::search_box(&self.search, window, cx);
-        let top_bar = self.render_top_bar(search_box, window);
+        // Tabs in the title bar: no title row of the page's own (the window's has the tabs and
+        // the window buttons); the search box heads the settings' own column, as wide as the
+        // cards under it, and the categories run the paper's full height beside it.
+        let (top_bar, search_row) = if tabs_in_title {
+            let row = div()
+                .flex_none()
+                .w_full()
+                .px(theme::s_32())
+                .pt(theme::s_16())
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(page_max_w())
+                        .h(theme::h_ctx())
+                        .flex()
+                        .items_center()
+                        .child(search_box),
+                );
+            (None, Some(row))
+        } else {
+            (Some(self.render_top_bar(search_box, window, cx)), None)
+        };
         let strip_room = Self::strip_room(cx);
         #[cfg(windows)]
         let uninstall_dialog = self.render_uninstall_dialog(cx);
         #[cfg(not(windows))]
         let uninstall_dialog: Option<AnyElement> = None;
+        let reset_dialog = self.reset_dialog(cx);
         let compact = window.viewport_size().width < nav_compact_below();
         // The control with the focus went (a row's button that closed with what it did): the page
         // takes the focus, so the keys keep working (#322).
@@ -1190,7 +1319,7 @@ impl Render for SettingsPanel {
             .h_full()
             .flex()
             .flex_col()
-            .child(top_bar)
+            .children(top_bar)
             .children(strip_room)
             .child(
                 // Same paper surface as the file list.
@@ -1207,17 +1336,23 @@ impl Render for SettingsPanel {
                     .shadow(theme::elev_2())
                     .overflow_hidden()
                     .child(
-                        div()
-                            .size_full()
-                            .flex()
-                            .child(nav)
-                            .child(div().flex_1().min_w_0().h_full().child(body)),
+                        div().w_full().flex_1().min_h_0().flex().child(nav).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .children(search_row)
+                                .child(div().flex_1().min_h_0().child(body)),
+                        ),
                     )
                     .child(crate::scrollbar::scrollbar(
                         self.scroll.clone(),
                         Rc::clone(&self.scrollbar_drag),
                     ))
-                    .children(uninstall_dialog),
+                    .children(uninstall_dialog)
+                    .children(reset_dialog),
             )
     }
 }
@@ -1255,9 +1390,14 @@ impl SettingsPanel {
 mod tests {
     use super::*;
 
-    /// The About page's index is the one the "Import Arke settings" menu opens.
+    /// The "Import Arke settings" menu opens General, where the backup is.
     #[test]
-    fn about_is_the_page_the_import_opens() {
-        assert_eq!(PAGES[ABOUT].title, "settings.about");
+    fn the_import_opens_the_page_with_the_backup() {
+        assert_eq!(PAGES[GENERAL].id, registry::PageId::General);
+        assert!(
+            registry::ROWS
+                .iter()
+                .any(|r| r.key == "backup" && r.page == registry::PageId::General)
+        );
     }
 }

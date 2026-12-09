@@ -366,7 +366,9 @@ fn group_of(entry: &Entry, column: SortColumn, folders_apart: bool, today: Today
     match column {
         SortColumn::Name => name_group(entry),
         SortColumn::Modified => date_group(entry.modified, today),
-        SortColumn::Type => arke_core::format::type_label(entry),
+        // By Dimensions too: pixel counts arrive in the background, so sections can't be made from
+        // them without regrouping as they come; the sections are the pictures' types instead.
+        SortColumn::Type | SortColumn::Dimensions => arke_core::format::type_label(entry),
         SortColumn::Size => size_group(entry),
         SortColumn::Created => date_group(entry.created, today),
         SortColumn::Extension => match entry.extension() {

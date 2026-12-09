@@ -148,6 +148,48 @@ fn player_keys_send_commands(cx: &mut TestAppContext) {
     wait_for_command(cx, &view, &shell, (1, &Command::Close, 1));
 }
 
+/// An audio file plays in Quick Look as a video does: the same host and bar (play, time, sound),
+/// no picture and so no fullscreen, and the bar stays up. K and the arrows work as for a video.
+#[gpui::test]
+fn an_audio_file_plays_with_a_bar_and_no_picture(cx: &mut TestAppContext) {
+    let (view, shell, cx) = look_at_videos(cx, &["song.mp3", "trip.mp4"]);
+    playing(cx, &view, &shell, 1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ql-video").is_some(), "the player is drawn");
+    assert!(cx.debug_bounds("ql-video-controls").is_some());
+    assert!(cx.debug_bounds("ql-video-play").is_some());
+    assert!(cx.debug_bounds("ql-video-mute").is_some(), "it has sound");
+    assert!(
+        cx.debug_bounds("ql-video-fullscreen").is_none(),
+        "no picture to enlarge"
+    );
+    assert!(cx.debug_bounds("ql-video-note").is_none());
+    assert_eq!(commands_of(&shell, 1).first(), Some(&Command::Play));
+
+    // F has no fullscreen to switch; K and the arrows are the player's.
+    cx.simulate_keystrokes("f");
+    assert!(!fullscreen(cx));
+    cx.simulate_keystrokes("k");
+    wait_for_command(cx, &view, &shell, (1, &Command::Pause, 1));
+    assert_eq!(shown(&view, cx), Some(VideoShown::Paused));
+    cx.simulate_keystrokes("right");
+    wait_for_command(cx, &view, &shell, (1, &Command::Seek { seconds: 5. }, 1));
+    assert!(
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .video_controls_shown_for_test()),
+        "the bar stays"
+    );
+
+    // On to the video: it plays and has its fullscreen button.
+    cx.simulate_keystrokes("down");
+    wait_for_command(cx, &view, &shell, (1, &Command::Close, 1));
+    playing(cx, &view, &shell, 2);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ql-video-fullscreen").is_some());
+}
+
 /// A video the host can't play falls back to its poster frame with a note and Open; K is no
 /// player's then. One with no player at all shows the poster frame as before, with no note.
 #[gpui::test]

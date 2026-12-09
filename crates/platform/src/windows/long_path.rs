@@ -31,6 +31,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 
+use crate::windows::shell_notify::Change;
+
 /// The 8.3 short form of `path`, which must exist; `None` when it has none that differs (8.3
 /// names are off on its volume) or can't be read.
 pub fn short_form(path: &Path) -> Option<PathBuf> {
@@ -144,8 +146,10 @@ pub fn shell_item(path: &Path) -> Option<ShellItem> {
 
 /// Renames or moves `from` to `to` on one volume, both taken as `\\?\` paths so neither length
 /// nor a name the shell can't handle stops it. Fails rather than replaces, and never copies:
-/// `ERROR_ALREADY_EXISTS` when `to` is taken, `ERROR_NOT_SAME_DEVICE` across volumes.
-pub fn rename(from: &Path, to: &Path) -> windows::core::Result<()> {
+/// `ERROR_ALREADY_EXISTS` when `to` is taken, `ERROR_NOT_SAME_DEVICE` across volumes. Returns the
+/// change, for the caller to tell the shell about with the rest of its operation
+/// ([`shell_notify`](crate::windows::shell_notify)).
+pub fn rename(from: &Path, to: &Path) -> windows::core::Result<Change> {
     let (from_w, to_w) = (
         HSTRING::from(verbatim(from).as_os_str()),
         HSTRING::from(verbatim(to).as_os_str()),
@@ -154,21 +158,17 @@ pub fn rename(from: &Path, to: &Path) -> windows::core::Result<()> {
     // and no copying.
     unsafe { MoveFileExW(&from_w, &to_w, MOVE_FILE_FLAGS(0)) }?;
     let is_dir = std::fs::symlink_metadata(verbatim(to)).is_ok_and(|m| m.is_dir());
-    tell_shell(
-        if is_dir {
-            windows::Win32::UI::Shell::SHCNE_RENAMEFOLDER
-        } else {
-            windows::Win32::UI::Shell::SHCNE_RENAMEITEM
-        },
-        from,
-        Some(to),
-    );
-    Ok(())
+    Ok(Change::Moved {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        is_dir,
+    })
 }
 
 /// Makes the folder (or with `folder` false, the empty file) `path`, as a `\\?\` path. Fails if
-/// the name is taken.
-pub fn create(path: &Path, folder: bool) -> std::io::Result<()> {
+/// the name is taken. Returns the change, for the caller to tell the shell about with the rest of
+/// its operation ([`shell_notify`](crate::windows::shell_notify)).
+pub fn create(path: &Path, folder: bool) -> std::io::Result<Change> {
     let at = verbatim(path);
     if folder {
         std::fs::create_dir(&at)?;
@@ -178,35 +178,10 @@ pub fn create(path: &Path, folder: bool) -> std::io::Result<()> {
             .create_new(true)
             .open(&at)?;
     }
-    tell_shell(
-        if folder {
-            windows::Win32::UI::Shell::SHCNE_MKDIR
-        } else {
-            windows::Win32::UI::Shell::SHCNE_CREATE
-        },
-        path,
-        None,
-    );
-    Ok(())
-}
-
-/// Tells Explorer windows and the desktop about a change made without the shell, by the paths'
-/// shell forms (it takes nothing longer).
-fn tell_shell(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path, new: Option<&Path>) {
-    use arke_core::wide;
-    use windows::Win32::UI::Shell::{SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
-    // After a rename the old path is gone, so only its folder has a short form.
-    let first = wide(shell_form(path).as_os_str());
-    let second = new.map(|p| wide(shell_form(p).as_os_str()));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        SHChangeNotify(
-            event,
-            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-            Some(first.as_ptr().cast()),
-            second.as_ref().map(|p| p.as_ptr().cast()),
-        );
-    }
+    Ok(Change::Created {
+        path: path.to_path_buf(),
+        is_dir: folder,
+    })
 }
 
 #[cfg(test)]

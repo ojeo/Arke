@@ -4,7 +4,7 @@
 use rust_i18n::t;
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use gpui::{
 use super::super::told_highlight;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::shell::KnownFolder;
 use crate::text_input::TextInput;
 use crate::theme;
 
@@ -79,6 +80,29 @@ pub(in crate::explorer) fn row_wash(
         .when_some(drop_ok, |d, drop_ok| {
             told_highlight(d, group.clone(), drop_ok)
         })
+}
+
+/// Over a row or a tile just copied (Ctrl+C, Copy): the accent's wash once more, fading out, as a
+/// light sign the copy went through. File Explorer shows nothing for a copy (cut items fade
+/// instead, and stay faded). Drawn under the item's content, where a row's wash is; `serial`
+/// tells copies apart, so each one flashes anew.
+pub(in crate::explorer) fn copy_flash(serial: u64, tile: bool) -> impl IntoElement {
+    use gpui::AnimationExt as _;
+    let inset = theme::row_wash_inset();
+    div()
+        .debug_selector(|| "copy-flash".to_owned())
+        .absolute()
+        .left_0()
+        .right_0()
+        .when(tile, |d| d.top_0().bottom_0().rounded(theme::r_8()))
+        .when(!tile, |d| {
+            d.top(inset).bottom(inset).rounded(theme::r_row())
+        })
+        .with_animation(
+            ("copy-flash", usize::try_from(serial).unwrap_or(0)),
+            gpui::Animation::new(crate::motion::FLASH),
+            |el, t| el.bg(theme::blend(theme::signal_wash(), theme::clear(), t)),
+        )
 }
 
 /// The rename box's height in a Details row `row` high: 24, or the row's height in a shorter
@@ -232,10 +256,13 @@ pub(crate) fn entry_visual(
 }
 
 /// [`entry_visual`], except that a server's shares (`share`: the folder listed is `\\nas`) get the
-/// network share icon instead of a folder.
+/// network share icon instead of a folder, and a known folder (`known`, see [`KnownHere`] and
+/// [`crate::media::MediaStore::known_folder`]) its own icon (#915), unless it has an icon of its
+/// own (`image`: one the user picked in its `desktop.ini`).
 pub(crate) fn listed_visual(
     share: bool,
     entry: &Entry,
+    known: Option<KnownFolder>,
     image: Option<Arc<RenderImage>>,
     image_size: Pixels,
     icon_size: Pixels,
@@ -244,7 +271,121 @@ pub(crate) fn listed_visual(
     if share {
         return crate::assets::tinted(Icon::NetDrive, icon_size, theme::text_muted());
     }
+    if image.is_none()
+        && let Some(kind) = known
+        && let Some(icon) = known_folder_icon(kind, icon_size)
+    {
+        let name = Arc::clone(&entry.name);
+        let visual = icon
+            .debug_selector(move || format!("known-icon:{name}:{kind:?}"))
+            .into_any_element();
+        if entry.is_link() {
+            return super::super::details::with_link_badge(visual, icon_size);
+        }
+        return visual;
+    }
     entry_visual(entry, image, image_size, icon_size, scale)
+}
+
+/// The current user's known folders (Desktop, Downloads, ...) in or under a folder being listed,
+/// by path key: [`crate::shell::Shell::load_places`] finds them where they are, a moved one
+/// (`D:\Downloads`) too (#915). Made once per frame; in nearly every folder it holds none, and
+/// then asks nothing of a row.
+pub(crate) struct KnownHere {
+    dir: PathBuf,
+    places: Vec<(String, KnownFolder)>,
+}
+
+impl KnownHere {
+    /// The known folders with an icon of their own ([`known_folder_icon`]) in or under `dir`.
+    pub(crate) fn new(dir: &Path, places: &[crate::shell::Place]) -> Self {
+        let mut dir_key = None;
+        let mut found = Vec::new();
+        for place in places {
+            let crate::shell::PlaceKind::Folder(kind) = place.kind else {
+                continue;
+            };
+            if known_glyph(kind).is_none() {
+                continue;
+            }
+            let here: &str = dir_key.get_or_insert_with(|| arke_core::path::key(dir));
+            let key = arke_core::path::key(&place.path);
+            if key != here && arke_core::path::key_within(&key, here) {
+                found.push((key, kind));
+            }
+        }
+        Self {
+            dir: if found.is_empty() {
+                PathBuf::new()
+            } else {
+                dir.to_path_buf()
+            },
+            places: found,
+        }
+    }
+
+    /// Whether no known folder is in or under the folder listed.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Which known folder `entry` (an item of the folder listed) is, if any.
+    pub(crate) fn of(&self, entry: &Entry) -> Option<KnownFolder> {
+        if self.places.is_empty() || !entry.is_dir_like() {
+            return None;
+        }
+        let key = arke_core::path::key(&self.dir.join(&*entry.name));
+        self.places
+            .iter()
+            .find(|(place, _)| *place == key)
+            .map(|&(_, kind)| kind)
+    }
+}
+
+/// The place icon whose color and glyph a known folder wears in the list, or `None` for one that
+/// keeps the plain folder (the user's own folder).
+const fn known_glyph(kind: KnownFolder) -> Option<Icon> {
+    match kind {
+        KnownFolder::Profile => None,
+        KnownFolder::Desktop => Some(Icon::KfDesktop),
+        KnownFolder::Downloads => Some(Icon::KfDownload),
+        KnownFolder::Documents => Some(Icon::KfDocuments),
+        KnownFolder::Pictures => Some(Icon::KfPictures),
+        KnownFolder::Music => Some(Icon::KfMusic),
+        KnownFolder::Videos => Some(Icon::KfVideos),
+    }
+}
+
+/// A known folder's icon in the list (#915), as File Explorer draws them: Arke's own folder
+/// ([`kind_icon`]'s layers, small or large) with the folder's glyph on its front flap, in the
+/// color the sidebar gives that place. Never Windows' icon for it. `None` for a known folder that
+/// keeps the plain folder.
+pub(crate) fn known_folder_icon(kind: KnownFolder, size: Pixels) -> Option<gpui::Div> {
+    let place = known_glyph(kind)?;
+    let glyph = place.folder_glyph()?;
+    let color = theme::folder_glyph_color(place)?;
+    let layer = |icon: Icon, color: gpui::Rgba| {
+        svg()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(size)
+            .path(icon.path())
+            .text_color(color)
+    };
+    let base = div().relative().size(size).flex_none();
+    let (back, front) = theme::folder_colors();
+    let folder = if size <= small_icon() {
+        base.child(layer(Icon::FolderBack, back))
+            .child(layer(Icon::FolderFront, front))
+    } else {
+        let (deep, paper, lip) = theme::folder_depth_colors();
+        base.child(layer(Icon::FolderLgBack, deep))
+            .child(layer(Icon::FolderLgPaper, paper))
+            .child(layer(Icon::FolderLgFront, front))
+            .child(layer(Icon::FolderLgLip, lip))
+    };
+    Some(folder.child(layer(glyph, color)))
 }
 
 /// The play mark on a video's frame in the icons view (#481): a small round badge in the
@@ -336,6 +477,41 @@ fn plain_visual(
             .into_any_element();
     }
     kind_icon(file_kind(entry), icon_size)
+}
+
+/// A folder holding pictures in the icons view (#324): the large folder icon with its pictures,
+/// two small prints on a transparent square (`pictures`, made by the media cache), between the
+/// folder's back and its front flap, so they look tucked into it. They replace the sheet of paper
+/// the plain large folder shows.
+pub(crate) fn folder_with_pictures(pictures: Arc<RenderImage>, size: Pixels) -> AnyElement {
+    let layer = |icon: Icon, color: gpui::Rgba| {
+        svg()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(size)
+            .path(icon.path())
+            .text_color(color)
+    };
+    let (deep, _, lip) = theme::folder_depth_colors();
+    let (_, front) = theme::folder_colors();
+    div()
+        .debug_selector(|| "folder-pictures".to_owned())
+        .relative()
+        .size(size)
+        .flex_none()
+        .child(layer(Icon::FolderLgBack, deep))
+        .child(
+            img(pictures)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(size)
+                .object_fit(ObjectFit::Contain),
+        )
+        .child(layer(Icon::FolderLgFront, front))
+        .child(layer(Icon::FolderLgLip, lip))
+        .into_any_element()
 }
 
 /// Layered kind icon: folders are two amber layers, files are white paper, outline and a colored

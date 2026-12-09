@@ -21,6 +21,8 @@
 //! - `render.rs`: drawing the levels, each in a popup window of its own;
 //! - `commands.rs`: running what was picked;
 //! - `windows_menu.rs`: the Windows menu under "Show more options" and pinned commands;
+//! - `new_types.rs`: the file types under a folder's "New";
+//! - `open_with.rs`: a file's "Open with" submenu and the apps it lists;
 //! - `archive.rs`: compressing and extracting.
 
 use rust_i18n::t;
@@ -46,15 +48,19 @@ mod commands;
 mod drop_parts;
 mod keys;
 mod lazy;
+mod new_types;
+mod open_with;
 mod parts;
 mod render;
 mod windows_menu;
-use access::{Cues, own_access};
+use access::own_access;
+pub(crate) use access::{Cues, assign_access};
 #[cfg(test)]
 use access::{button_key, button_text_access, drawn_text};
 pub(crate) use archive::Archives;
 pub(crate) use parts::ShellMenuEvent;
 use render::footer_start;
+pub(crate) use render::{access_key_text, access_text};
 #[cfg(test)]
 use windows_menu::entry_pin;
 pub(crate) use windows_menu::pin_is_submenu;
@@ -64,6 +70,7 @@ actions!(
     explorer,
     [
         OpenContextMenu,
+        OpenExtendedContextMenu,
         MenuUp,
         MenuDown,
         MenuHome,
@@ -78,9 +85,14 @@ actions!(
 pub(crate) fn bind_keys(cx: &mut App) {
     let menu = Some("ContextMenu");
     cx.bind_keys([
+        // Shift+F10 is the menu's own key, so its Shift doesn't ask for the extended menu: as
+        // in File Explorer, which lists Windows' Shift-only commands only with Shift held (M-3).
         KeyBinding::new("shift-f10", OpenContextMenu, Some("FileList")),
         // The Menu key, which is what most keyboard and screen reader users press (#322).
         KeyBinding::new("menu", OpenContextMenu, Some("FileList")),
+        // Shift+Menu, like a right click with Shift held: the extended menu. Without it the key
+        // did nothing (#795).
+        KeyBinding::new("shift-menu", OpenExtendedContextMenu, Some("FileList")),
         KeyBinding::new("up", MenuUp, menu),
         KeyBinding::new("down", MenuDown, menu),
         KeyBinding::new("home", MenuHome, menu),
@@ -116,6 +128,8 @@ pub(crate) enum MenuCommand {
     DropCancel,
     Open,
     OpenInNewTab,
+    /// Folder: open it in the other side of a split tab, splitting the tab when it isn't.
+    OpenInSplit,
     ExtractToFolder,
     ExtractHere,
     Cut,
@@ -130,6 +144,10 @@ pub(crate) enum MenuCommand {
     CopyRelativePath,
     NewFolder,
     NewTextFile,
+    /// A folder's "New" › "Shortcut": an empty shortcut given to Windows' wizard (#735).
+    NewShortcut,
+    /// A folder's "New": the file type at this place in the menu's list (`new_types.rs`, #735).
+    NewOfType(usize),
     /// Folder item: a new folder inside it.
     NewFolderIn,
     /// Folder item: a new file inside it, its whole name ready to type.
@@ -165,6 +183,8 @@ pub(crate) enum MenuCommand {
     /// Icons view at the folder's icon size.
     ViewIcons,
     ViewColumns,
+    /// The photo wall (#289).
+    ViewPhotos,
     /// Background menu "Sort by": sort by this column, as the Sort button's flyout does.
     SortBy(arke_core::SortColumn),
     /// Background menu "Sort by": ascending (`true`) or descending.
@@ -181,6 +201,9 @@ pub(crate) enum MenuCommand {
     Properties,
     /// Open with the nth app the user added (see [`open_with_list`]).
     OpenWith(usize),
+    /// A file's "Open with" submenu: open with the nth app Windows offers for its type, as read
+    /// when the submenu opened (`explorer/menu/open_with.rs`, #821).
+    OpenWithType(usize),
     /// Windows menu item read for "Show more options".
     Shell(u32),
     /// Item of one extension's menu, read on its own for a pinned command (its own session).
@@ -197,6 +220,11 @@ pub(crate) enum MenuCommand {
     ChooseApp,
     /// Shortcut: go to its target and select it.
     OpenFileLocation,
+    /// Search result: go to the folder it is in and select it (#487, #695).
+    OpenHitLocation,
+    /// Search results: open the folder of each selected hit in a tab of its own, with the hits
+    /// selected there.
+    OpenHitLocationInNewTab,
     /// Symlink or junction: go to the folder its target is in and select the target.
     GoToLinkTarget,
     /// Column header menu: show or hide a Details column.
@@ -214,6 +242,10 @@ pub(crate) enum MenuCommand {
     ToggleSync,
     /// Split view, from the pane row's "⋯": compare the two folders, or stop.
     ToggleCompare,
+    /// The preview's text menu: copy the selected text (#273).
+    CopyText,
+    /// The preview's text menu: select all of the text.
+    SelectAllText,
 }
 
 /// An app listed under "Open with": one the user added in Settings › Context menu.
@@ -247,10 +279,11 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
     use MenuCommand as C;
     Some(match command {
         C::Open => Icon::Open,
-        C::OpenInNewTab => Icon::TabOpen,
-        C::OpenInNewWindow | C::DropShortcut => Icon::External,
+        C::OpenInNewTab | C::OpenHitLocationInNewTab => Icon::TabOpen,
+        C::OpenInSplit => Icon::Split,
+        C::OpenInNewWindow | C::DropShortcut | C::NewShortcut => Icon::External,
         C::Cut | C::DropMove | C::MoveToPeer => Icon::Cut,
-        C::Copy | C::CopyAddress | C::DropCopy | C::CopyToPeer => Icon::Copy,
+        C::Copy | C::CopyAddress | C::DropCopy | C::CopyToPeer | C::CopyText => Icon::Copy,
         C::Paste => Icon::Paste,
         C::Rename | C::EditAddress => Icon::Rename,
         C::Delete | C::DeleteForever | C::ClearHistory | C::DropRecycle | C::DropDelete => {
@@ -266,15 +299,16 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::ViewDetails => Icon::ViewList,
         C::ViewIcons => Icon::ViewGrid,
         C::ViewColumns => Icon::ViewColumns,
+        C::ViewPhotos => Icon::ViewPhotos,
         C::RevealInExplorer => Icon::Explorer,
         C::TogglePin => Icon::Pin,
         C::NewTextFile | C::NewFileIn => Icon::Plus,
         C::Properties => Icon::Info,
-        C::OpenWith(_) | C::ChooseApp => Icon::OpenWith,
+        C::OpenWith(_) | C::OpenWithType(_) | C::ChooseApp => Icon::OpenWith,
         C::ImportSettings => Icon::Settings,
         C::SetBackground => Icon::Image,
         C::KeepOnDevice => Icon::Drive,
-        C::OpenFileLocation | C::GoToLinkTarget => Icon::Folder,
+        C::OpenFileLocation | C::OpenHitLocation | C::GoToLinkTarget => Icon::Folder,
         C::ToggleSearchNetwork | C::SearchInFolder => Icon::Search,
         C::FreeUpSpace => Icon::Cloud,
         C::AddToShelf => Icon::Shelf,
@@ -389,7 +423,8 @@ impl MenuEntry {
         match self {
             Self::Item(i) => i.enabled,
             Self::Submenu { enabled, .. } => *enabled,
-            // Icon buttons are mouse-only; the keyboard has Ctrl+X, Ctrl+C, F2, Delete and "New".
+            // Not a row Home, End or a submenu starts on: Up and Down reach its buttons one by
+            // one (`move_highlight`), and Left and Right move along it.
             Self::Actions(_) | Self::Separator => false,
         }
     }
@@ -655,6 +690,8 @@ pub(crate) struct ContextMenu {
     open: Vec<usize>,
     /// Keyboard-highlighted row in the innermost level.
     highlighted: Option<usize>,
+    /// While `highlighted` is the icon row: which of its buttons.
+    action: usize,
     focus: FocusHandle,
     /// Menu targets and whether each is a folder (empty means the folder background).
     targets: Vec<(PathBuf, bool)>,
@@ -680,6 +717,23 @@ pub(crate) struct ContextMenu {
     left_filling: Vec<u32>,
     /// Top-level row index of the "Show more options" submenu.
     shell_slot: Option<usize>,
+    /// The Windows menu's items are in the main menu instead of under "More options": its rows
+    /// are kept in `source`, and `entries[shell_slot..][..inline_len]` are copies of them
+    /// (`refresh_inline`).
+    expanded: bool,
+    /// While `expanded`: the Windows menu's rows as read (what "More options" would hold).
+    source: Vec<MenuEntry>,
+    /// While `expanded`: how many rows of `entries`, from `shell_slot`, stand for the items.
+    inline_len: usize,
+    /// While `expanded` and still being read: how many empty rows hold their place.
+    loading_rows: usize,
+    /// While `expanded`: the pinned keys last synced, whose rows are drawn at the top instead.
+    pinned_keys: Vec<String>,
+    /// Expanded for the first time: a strip at the top says the items can be pinned, and the
+    /// first pin flashes.
+    pin_tip: bool,
+    /// The first pin among the items flashes, once (with `pin_tip`).
+    pin_flash: bool,
     /// "More options" ends with the one-time line about its pins; set once it has been shown.
     pin_hint: bool,
     pin_hint_shown: std::cell::Cell<bool>,
@@ -697,11 +751,22 @@ pub(crate) struct ContextMenu {
     drop_rows: Vec<(usize, usize)>,
     /// Opened with Shift held: the Windows menu includes its Shift-only commands (#272).
     pub(super) extended: bool,
+    /// A folder's menu on this PC: the file types its "New" lists, by place (`NewOfType`), kept
+    /// as they were when it opened, or taken from a read that came while it was open.
+    new_list: Option<new_types::NewList>,
+    /// Packaged apps' commands for these items read on their own (#809): their class id and
+    /// rows, put under "More options" once the whole Windows menu is in, unless it had them.
+    packaged: Vec<(String, Vec<MenuEntry>)>,
     /// Pinned commands known to show here (registry and packaged-app commands), drawn as soon
     /// as that is known, before their sources answer, so the menu doesn't move (#278).
     pub(super) coming: Vec<String>,
     /// A pinned row clicked before its source answered: run when it is in.
     pending: Option<String>,
+    /// A file's "Open with" submenu (#821): the apps Windows offers for its type, by place
+    /// (`OpenWithType`), once read; read when the submenu first opens.
+    type_apps: Vec<crate::shell::TypeApp>,
+    /// Those apps were asked for.
+    type_apps_asked: bool,
     /// Differs per menu open; used as the animation id so only a new menu replays the entrance.
     serial: u64,
     /// Last input was keyboard: when submenu items arrive late, keyboard users get the first item
@@ -745,7 +810,9 @@ impl EarlyMenu {
     /// Whether `event` is for this menu's Windows menu or its sources.
     fn wants(&self, event: &ShellMenuEvent) -> bool {
         match event {
-            ShellMenuEvent::Whole { request, .. } => self.menu.shell_request == Some(*request),
+            ShellMenuEvent::Whole { request, .. } | ShellMenuEvent::Packaged { request, .. } => {
+                self.menu.shell_request == Some(*request)
+            }
             ShellMenuEvent::Coming { request, .. } | ShellMenuEvent::Part { request, .. } => {
                 self.menu.parts_request == Some(*request)
             }
@@ -775,6 +842,7 @@ impl ContextMenu {
             entries,
             open: Vec::new(),
             highlighted: None,
+            action: 0,
             focus,
             targets,
             shell_session: None,
@@ -783,6 +851,13 @@ impl ContextMenu {
             send_to: None,
             left_filling: Vec::new(),
             shell_slot: None,
+            expanded: false,
+            source: Vec::new(),
+            inline_len: 0,
+            loading_rows: 1,
+            pinned_keys: Vec::new(),
+            pin_tip: false,
+            pin_flash: false,
             pin_hint: false,
             pin_hint_shown: std::cell::Cell::new(false),
             pinned_rows: 0,
@@ -792,8 +867,12 @@ impl ContextMenu {
             drop_rows: Vec::new(),
             whole_request: None,
             extended: false,
+            new_list: None,
+            packaged: Vec::new(),
             coming: Vec::new(),
             pending: None,
+            type_apps: Vec::new(),
+            type_apps_asked: false,
             serial: NEXT_MENU.fetch_add(1, Ordering::Relaxed),
             keyboard: false,
             cues: Cues::default(),
@@ -828,6 +907,29 @@ impl ContextMenu {
         self.keyboard = true;
         self.cues.pressed();
         self.scroll_row_into_view(self.open.len(), ix);
+    }
+
+    /// The icon row's button highlighted from the keyboard: its command, when it can run.
+    fn highlighted_action(&self) -> Option<MenuCommand> {
+        match self.level(self.open.len()).get(self.highlighted?)? {
+            MenuEntry::Actions(items) => items.get(self.action).filter(|i| i.enabled),
+            _ => None,
+        }
+        .map(|i| i.command)
+    }
+
+    /// Whether `level` draws its row of icon buttons first (#671). As in File Explorer, the top
+    /// level has it at the top when it opened down from the pointer, and at the bottom, next to
+    /// the pointer still, when it had to open upward; the other rows keep their order. Decided
+    /// when the level is first placed (`PopupState::opened_up`), so it stays put as rows come in
+    /// later; on top until then. Submenus have no icon row, and keep it last if one ever does.
+    pub(crate) fn icon_row_on_top(&self, level: usize) -> bool {
+        level == 0
+            && !self
+                .popups
+                .first()
+                .and_then(|p| p.state.opened_up())
+                .unwrap_or(false)
     }
 
     /// Entries at `level` (0 is the top level).
@@ -919,16 +1021,44 @@ impl ContextMenu {
             .collect()
     }
 
+    /// Test helper: how many sources read on their own are in (pinned and packaged commands').
+    #[cfg(test)]
+    pub(crate) const fn parts_read(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Test helper: the rows under "Show more options" (submenus with ` ›`, separators as `—`),
+    /// whether or not it is open.
+    #[cfg(test)]
+    pub(crate) fn more_options_labels(&self) -> Vec<String> {
+        let Some(children) = self.shell_children() else {
+            return Vec::new();
+        };
+        children
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item(i) => i.label.to_string(),
+                MenuEntry::Submenu { label, .. } => format!("{label} ›"),
+                MenuEntry::Actions(_) => "[…]".into(),
+                MenuEntry::Separator => "—".into(),
+            })
+            .collect()
+    }
+
+    /// Test helper: the command of the row labelled `label` under "Show more options".
+    #[cfg(test)]
+    pub(crate) fn more_options_command(&self, label: &str) -> Option<MenuCommand> {
+        self.shell_children()?.iter().find_map(|e| match e {
+            MenuEntry::Item(i) if &*i.label == label => Some(i.command),
+            _ => None,
+        })
+    }
+
     /// Test helper: the items of Windows submenu `label` under "Show more options", and whether
     /// it is still left to fill when opened.
     #[cfg(test)]
     pub(crate) fn shell_submenu_for_test(&self, label: &str) -> Option<(Vec<String>, bool)> {
-        let MenuEntry::Submenu { children, .. } =
-            self.shell_slot.and_then(|ix| self.entries.get(ix))?
-        else {
-            return None;
-        };
-        children.iter().find_map(|e| match e {
+        self.shell_children()?.iter().find_map(|e| match e {
             MenuEntry::Submenu {
                 label: l,
                 children,
@@ -946,23 +1076,6 @@ impl ContextMenu {
             )),
             _ => None,
         })
-    }
-
-    /// Test helper: the labels of the items right under "Show more options".
-    #[cfg(test)]
-    pub(crate) fn shell_items_for_test(&self) -> Vec<String> {
-        let Some(MenuEntry::Submenu { children, .. }) =
-            self.shell_slot.and_then(|ix| self.entries.get(ix))
-        else {
-            return Vec::new();
-        };
-        children
-            .iter()
-            .filter_map(|c| match c {
-                MenuEntry::Item(i) => Some(i.label.to_string()),
-                _ => None,
-            })
-            .collect()
     }
 
     /// Test helper: labels at `level`.
@@ -1062,12 +1175,6 @@ impl ContextMenu {
             .map(|(ix, _)| ix)
             .collect();
         (selectable, footer_start(entries))
-    }
-
-    /// Test helper: the highlighted row of the innermost level.
-    #[cfg(test)]
-    pub(crate) const fn highlighted_for_test(&self) -> Option<usize> {
-        self.highlighted
     }
 
     /// Test helper: where submenu row `ix` of `level` was drawn (in that level's window).

@@ -338,7 +338,7 @@ impl FileOp {
         )
     }
 
-    /// Verb locale key for notifications (`op.*` in `locales/app.yml`).
+    /// Verb locale key for notifications (`op.*` in the app's `locales/operations.yml`).
     pub const fn verb(&self) -> &'static str {
         match self {
             Self::Copy { .. } => "op.copy",
@@ -640,6 +640,18 @@ pub struct ClipboardFiles {
     pub cut: bool,
 }
 
+/// What the clipboard holds when it has no files: a picture or text, which Arke pastes as a new
+/// file (#675).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardData {
+    /// A PNG file's bytes (the `PNG` format, which keeps a picture's transparency).
+    Png(Vec<u8>),
+    /// A device-independent bitmap (`CF_DIB`): a bitmap header, its colors, then the pixels.
+    Dib(Vec<u8>),
+    /// Text.
+    Text(String),
+}
+
 /// An item in the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecycledItem {
@@ -655,6 +667,17 @@ pub struct RecycledItem {
     pub size: u64,
     /// Whether it is a folder.
     pub is_dir: bool,
+}
+
+/// The shell's own IDs of Recycle Bin items, read in the background when a drag of them starts
+/// so the drag can leave the window (see `drag_out_recycled`): plain bytes, so they can cross
+/// threads. Empty (the default) when nothing could be read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecycleIds {
+    /// The Recycle Bin folder's ID list.
+    pub folder: Vec<u8>,
+    /// Each dragged item's ID (a child of the folder), in the order of the items asked for.
+    pub children: Vec<Vec<u8>>,
 }
 
 /// File operation progress. Arke draws its own progress instead of the Windows progress window.
@@ -679,6 +702,11 @@ pub struct OpProgress {
     pub bytes_total: std::sync::atomic::AtomicU64,
     /// Waiting in the operation queue for another job on the same drive (or a paused queue).
     pub queued: std::sync::atomic::AtomicBool,
+    /// While `queued`: this job's place in the line (1 is next) and how many jobs wait in all;
+    /// both 0 until the queue has counted.
+    pub queue_place: std::sync::atomic::AtomicU32,
+    /// How many jobs wait in the operation queue in all, this one included (see `queue_place`).
+    pub queue_total: std::sync::atomic::AtomicU32,
     /// Copied; now reading the copies back to compare ("Verify after copy").
     pub verifying: std::sync::atomic::AtomicBool,
     /// Reading what is in the destination before a copy or move, to find the names taken there.
@@ -782,6 +810,32 @@ pub struct VolumeInfo {
     pub file_system: String,
     /// Bytes per cluster; 0 when unknown.
     pub cluster: u64,
+}
+
+/// An app Windows offers for a file's type under "Open with" (#821), as the menu host reads it
+/// (`windows::open_with::recommended_apps`) and sends it to Arke.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssocApp {
+    /// What Windows names it by (its program's path, or a packaged app's id).
+    pub id: String,
+    /// Its name as Windows shows it ("Notepad").
+    pub name: String,
+    /// Where its icon is: a file of icons or a program, and the icon's index in it (a negative
+    /// one is a resource id). `None` for a packaged app, whose icon is in its package.
+    pub icon: Option<(String, i32)>,
+}
+
+/// An app Windows offers for a file's type under "Open with" (#821), as File Explorer's submenu
+/// lists it, with its icon read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeApp {
+    /// What Windows names it by (its program's path, or a packaged app's id): the file is opened
+    /// with the app of this name.
+    pub id: String,
+    /// Its name as Windows shows it ("Notepad").
+    pub name: String,
+    /// Its icon, when it is in a file (a packaged app's comes from its package: none here).
+    pub icon: Option<arke_core::thumbs::Thumbnail>,
 }
 
 /// A folder a pane shows, for the app's `Shell::folder_visit`. The callbacks run on another thread.

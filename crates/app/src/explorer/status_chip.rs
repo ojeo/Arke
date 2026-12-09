@@ -10,11 +10,13 @@
 //!   the paper's rounded bottom corners stay as they are.
 //! - The size is what the selection's totals already know (`selection_totals.rs`): files, and
 //!   folders once their size has been computed; nothing is computed for it.
-//! - Settings › Files and folders hides it and the list takes the room. Screen readers still find
+//! - A click on the item count shows the folder's own size after it (`status_total.rs`, #775),
+//!   another click hides it again.
+//! - Settings › Browsing hides it and the list takes the room. Screen readers still find
 //!   the counts then, in a status line of no size.
 
 use arke_core::format::{format_count, format_size};
-use gpui::{AnyElement, App, div, prelude::*};
+use gpui::{AnyElement, App, ClickEvent, Context, div, prelude::*};
 use rust_i18n::t;
 
 use super::Explorer;
@@ -31,7 +33,10 @@ impl Explorer {
         if self.failed.is_some() || blank_disc {
             return None;
         }
-        let info = self.info_parts(cx).join(" · ");
+        // The folder's size follows the count once it was asked for (`status_total.rs`).
+        let mut parts = self.info_parts(cx);
+        parts.extend(self.status_total_parts());
+        let info = parts.join(" · ");
         let selection = self.chip_selection_text();
         (!info.is_empty() || selection.is_some()).then_some((info, selection))
     }
@@ -63,7 +68,7 @@ impl Explorer {
     /// setting is on and a list is shown, also while it has nothing to say yet, so the list
     /// doesn't change height as a folder loads. With the setting off, only a status line for
     /// screen readers.
-    pub(super) fn render_status_row(&self, cx: &App) -> Option<AnyElement> {
+    pub(super) fn render_status_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let texts = self.status_texts(cx);
         let spoken = crate::a11y::active()
             .then(|| {
@@ -87,6 +92,17 @@ impl Explorer {
             return None;
         }
         let (info, selection) = texts.unwrap_or_default();
+        // A click on the count shows or hides the folder's size; the tooltip says so.
+        let toggle = self.status_total_available().then(|| {
+            (
+                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_status_total(cx)),
+                if self.status_total_shown() {
+                    t!("info.size_hide")
+                } else {
+                    t!("info.size_show")
+                },
+            )
+        });
         Some(
             div()
                 .id("status-row")
@@ -106,9 +122,15 @@ impl Explorer {
                 .when(!info.is_empty(), |d| {
                     d.child(
                         div()
+                            .id("status-row-count")
                             .debug_selector(|| "status-row-info".to_owned())
                             .min_w_0()
                             .truncate()
+                            .when_some(toggle, |d, (on_click, hint)| {
+                                d.cursor_pointer()
+                                    .on_click(on_click)
+                                    .tooltip(crate::workspace::tooltip(hint))
+                            })
                             .child(info),
                     )
                 })
@@ -122,14 +144,11 @@ impl Explorer {
         )
     }
 
-    /// Tests: the row's text as drawn, or `None` where none is drawn.
-    #[cfg(test)]
-    pub(crate) fn status_chip_text_for_test(&self, cx: &App) -> Option<String> {
-        if !self.display.status_chip {
-            return None;
-        }
-        let (info, selection) = self.status_texts(cx)?;
-        Some(join(&info, selection.as_deref(), " · "))
+    /// The row's text as a screen reader reads it ("6 items, 1 selected · 12 B"), for the
+    /// window's status bar (`workspace/render.rs`), also while the row is hidden.
+    pub(crate) fn status_line(&self, cx: &App) -> Option<String> {
+        self.status_texts(cx)
+            .map(|(info, selection)| join(&info, selection.as_deref(), ", "))
     }
 }
 

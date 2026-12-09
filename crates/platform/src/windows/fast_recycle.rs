@@ -8,6 +8,8 @@
 //!
 //! - A local fixed NTFS drive whose bin folder for this user already exists (Windows creates it
 //!   with the right permissions on first use; until then the engine does the work).
+//! - That folder is really this user's: not a link, at its own place, and owned by the user or
+//!   Windows ([`own_bin`]), which matters on a PC several people use.
 //! - The drive's bin is not set to delete right away, and this item fits in its maximum size on
 //!   its own (Windows would otherwise ask), as does everything this delete puts there.
 //! - No Group Policy turns the bin off or caps its size (the engine applies those).
@@ -61,6 +63,7 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// `$I` layout version written and accepted.
@@ -100,10 +103,6 @@ impl Outcome {
     const MEASURED: Self = Self::Engine { measured: true };
 }
 
-/// Most items reported to Explorer one by one; past this a batch reports each folder they left
-/// once instead.
-const NOTIFY_EACH_MAX: usize = 64;
-
 /// One delete of any number of items. What doesn't change from item to item is checked once:
 /// Group Policy and the user for the batch; per drive the file system, the bin folder, its `$I`
 /// layout and its settings. What the bin holds comes from memory ([`crate::windows::bin_usage`]):
@@ -130,6 +129,8 @@ pub(crate) struct Batch {
 
 struct Drive {
     bin: PathBuf,
+    /// Keeps `bin` the folder that was checked until the batch is done ([`own_bin`]).
+    _hold: fs::File,
     /// The bin's maximum size, MB.
     max_mb: u32,
     /// Bytes in the bin: what its records held at the start, plus what this batch added, minus
@@ -293,8 +294,8 @@ impl Drive {
         if !local_ntfs(root) {
             return None;
         }
-        let bin = root.join("$Recycle.Bin").join(sid);
-        if !bin.is_dir() || !layout_is_known(&bin) {
+        let (bin, hold) = own_bin(root, sid)?;
+        if !layout_is_known(&bin) {
             return None;
         }
         let (max_mb, nuke) = bin_settings(root)?;
@@ -309,6 +310,7 @@ impl Drive {
         };
         Some(Self {
             bin,
+            _hold: hold,
             max_mb,
             used,
             unconfirmed,
@@ -355,6 +357,110 @@ impl Drive {
         self.used = self.used.saturating_sub(evicted.bytes);
         self.evicted.absorb(evicted);
     }
+}
+
+/// This user's bin folder on the drive at `root`, if it is really theirs: a folder at that very
+/// place (neither it nor `$Recycle.Bin` is a link), owned by the user or by Windows
+/// ([`trusted_owner`]). On a PC several people use, another one could otherwise make that folder
+/// first, on a drive everyone can write to, and get at or redirect what is deleted here; the
+/// engine then deals with it.
+///
+/// The folder comes with an open handle that doesn't share deleting: while it is held the folder
+/// and `$Recycle.Bin` can't be renamed or replaced, so what was checked is what is written to.
+fn own_bin(root: &Path, sid: &str) -> Option<(PathBuf, fs::File)> {
+    let bin = root.join("$Recycle.Bin").join(sid);
+    let hold = hold_folder(&bin)?;
+    let owner = owner_of(&hold);
+    if !owner.as_deref().is_some_and(|o| trusted_owner(o, sid)) {
+        log::warn!(
+            "fast recycle: {} isn't this user's own folder (owner {owner:?}); left to Windows",
+            bin.display()
+        );
+        return None;
+    }
+    Some((bin, hold))
+}
+
+/// Opens folder `path`, keeping it from being renamed, deleted or replaced while the handle is
+/// open. `None` if it isn't a folder, or if it or a folder above it is a link.
+fn hold_folder(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    // Listing is asked for because Windows looks at sharing only for handles that read, write or
+    // delete.
+    let file = fs::OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .ok()?;
+    let attributes = file.metadata().ok()?.file_attributes();
+    let plain = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    // Asked of the handle, so a link above it at the time it was opened shows.
+    let there = path_on_drive(&file)?;
+    let asked = path.to_string_lossy();
+    let asked = asked.get(2..).filter(|_| asked.get(1..2) == Some(":"))?;
+    (plain && there.to_lowercase() == asked.to_lowercase()).then_some(file)
+}
+
+/// Where the open `file` is on its drive, every link followed (`\$Recycle.Bin\S-1-5-…`).
+fn path_on_drive(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NONE};
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: the handle is open for as long as `file` is borrowed; buf is writable for the
+    // length the wrapper passes.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, VOLUME_NAME_NONE)
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// The SID, as text, of the account that owns the open `file`.
+fn owner_of(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the handle is open with READ_CONTROL for as long as `file` is borrowed; both out
+    // pointers are valid.
+    let status = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            None,
+            None,
+            None,
+            Some(&raw mut descriptor),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    // SAFETY: GetSecurityInfo allocated the descriptor for this function; LocalFree'd on drop,
+    // after the owner inside it is read below.
+    let _memory = unsafe { windows::core::Owned::new(HLOCAL(descriptor.0)) };
+    // SAFETY: on success owner points to a SID inside the descriptor, or is null.
+    (!owner.is_invalid())
+        .then(|| unsafe { sid_text(owner) })
+        .flatten()
+}
+
+/// Whether `owner` may own the bin folder of user `sid`: the user, Windows itself, or the
+/// administrators, who own what one of them makes while elevated.
+fn trusted_owner(owner: &str, sid: &str) -> bool {
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    [sid, SYSTEM, ADMINISTRATORS].contains(&owner)
 }
 
 /// An item [`place`] moved into the bin.
@@ -521,8 +627,7 @@ fn fixed_drive(root: &Path) -> bool {
 
 /// This user's SID as text, the name of their bin folder.
 pub(crate) fn user_sid() -> Option<String> {
-    use windows::Win32::Foundation::{HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::Owned;
@@ -552,9 +657,21 @@ pub(crate) fn user_sid() -> Option<String> {
     got.ok()?;
     // SAFETY: on success buf starts with a TOKEN_USER whose pointers point into buf.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: user.User.Sid is a valid SID in buf.
+    unsafe { sid_text(user.User.Sid) }
+}
+
+/// `sid` as text (`S-1-5-…`).
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_text(sid: windows::Win32::Security::PSID) -> Option<String> {
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::core::Owned;
     let mut text = windows::core::PWSTR::null();
-    // SAFETY: user.User.Sid is a valid SID; text is a valid out pointer.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &raw mut text) }.ok()?;
+    // SAFETY: sid is valid (the function contract); text is a valid out pointer.
+    unsafe { ConvertSidToStringSidW(sid, &raw mut text) }.ok()?;
     // SAFETY: ConvertSidToStringSidW allocated the string for this function; LocalFree'd on drop,
     // after it is copied below.
     let _text_memory = unsafe { Owned::new(HLOCAL(text.0.cast())) };
@@ -981,51 +1098,29 @@ fn now_filetime() -> i64 {
 }
 
 /// Lets Explorer windows and the desktop icon catch up: the items left their folders and the bins
-/// changed. Up to [`NOTIFY_EACH_MAX`] items are reported one by one; past that each folder they
-/// left is reported once, as changed.
+/// changed ([`shell_notify`](crate::windows::shell_notify): each item up to its limit, else each
+/// folder they left once).
 fn notify(moved: &[(PathBuf, bool)], bins: &[&Path]) {
-    use windows::Win32::UI::Shell::{SHCNE_DELETE, SHCNE_RMDIR, SHCNE_UPDATEDIR};
-    if moved.len() <= NOTIFY_EACH_MAX {
-        for (from, was_dir) in moved {
-            send(if *was_dir { SHCNE_RMDIR } else { SHCNE_DELETE }, from);
-        }
-    } else {
-        let mut folders: Vec<&Path> = moved.iter().filter_map(|(p, _)| p.parent()).collect();
-        folders.sort_unstable();
-        folders.dedup();
-        for folder in folders {
-            send(SHCNE_UPDATEDIR, folder);
-        }
-    }
+    use crate::windows::shell_notify::{Change, tell};
+    let changes: Vec<Change> = moved
+        .iter()
+        .map(|(path, is_dir)| Change::Removed {
+            path: path.clone(),
+            is_dir: *is_dir,
+        })
+        .collect();
+    tell(&changes);
     notify_bins(bins);
 }
 
 /// Tells Explorer windows that these bin folders (`X:\$Recycle.Bin\<SID>`) changed and has the
 /// desktop's Recycle Bin icon redrawn (full or empty).
 pub(crate) fn notify_bins(bins: &[&Path]) {
-    use windows::Win32::UI::Shell::SHCNE_UPDATEDIR;
     // shellapi.h; not in the windows crate.
     windows_core::link!("shell32.dll" "system" fn SHUpdateRecycleBinIcon());
-    for bin in bins {
-        send(SHCNE_UPDATEDIR, bin);
-    }
+    crate::windows::shell_notify::tell_folders(bins.iter().copied());
     // SAFETY: no arguments.
     unsafe { SHUpdateRecycleBinIcon() };
-}
-
-/// Tells the shell `event` happened at `path` (fast copy reports its new items with it too).
-pub(crate) fn send(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path) {
-    use windows::Win32::UI::Shell::{SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
-    let wide = arke_core::wide(path);
-    // SAFETY: a NUL-terminated path that outlives the call.
-    unsafe {
-        SHChangeNotify(
-            event,
-            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-            Some(wide.as_ptr().cast()),
-            None,
-        );
-    }
 }
 
 /// A `$I` record.
@@ -1253,8 +1348,7 @@ pub fn warm_up() {
             if !local_ntfs(&root) {
                 return;
             }
-            let bin = root.join("$Recycle.Bin").join(sid);
-            if bin.is_dir() {
+            if let Some((bin, _hold)) = own_bin(&root, &sid) {
                 tracker().track(&bin);
             }
         });
@@ -1587,6 +1681,57 @@ mod tests {
     use super::test_support::{Sandbox, purge, recycled_from};
     use super::*;
     use crate::types::{FileOp, OpOutcome, PutBack, Undo};
+
+    /// A bin folder is only used at its own place: not when it is a link, nor when the folder
+    /// above it is one. While it is held, neither can be renamed away, and files still go in.
+    #[test]
+    fn a_held_folder_is_no_link_and_stays_put() {
+        let tmp = crate::windows::long_tempdir("arke-test-hold-");
+        let root = tmp.path();
+        let bin = root.join(r"bin\me");
+        fs::create_dir_all(&bin).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "junction");
+        };
+        junction(&root.join(r"bin\linked"), &bin);
+        junction(&root.join("other"), &root.join("bin"));
+        assert!(
+            hold_folder(&root.join(r"bin\linked")).is_none(),
+            "itself a link"
+        );
+        assert!(
+            hold_folder(&root.join(r"other\me")).is_none(),
+            "below a link"
+        );
+        assert!(hold_folder(&root.join(r"bin\none")).is_none());
+
+        let hold = hold_folder(&bin).expect("a plain folder");
+        let owner = owner_of(&hold).expect("an owner");
+        assert!(trusted_owner(&owner, &user_sid().unwrap()), "{owner}");
+        assert!(fs::rename(&bin, root.join(r"bin\gone")).is_err());
+        assert!(fs::rename(root.join("bin"), root.join("away")).is_err());
+        fs::write(bin.join("a.txt"), "a").unwrap();
+        fs::remove_file(bin.join("a.txt")).unwrap();
+        drop(hold);
+        fs::rename(&bin, root.join(r"bin\gone")).unwrap();
+    }
+
+    #[test]
+    fn a_bin_belongs_to_its_user_or_to_windows() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(trusted_owner(me, me));
+        assert!(trusted_owner("S-1-5-18", me));
+        assert!(trusted_owner("S-1-5-32-544", me));
+        for other in ["S-1-5-21-1-2-3-1002", "S-1-5-32-545", "S-1-1-0", ""] {
+            assert!(!trusted_owner(other, me), "{other}");
+        }
+    }
 
     #[test]
     fn bin_names_keep_the_name_from_the_last_dot() {

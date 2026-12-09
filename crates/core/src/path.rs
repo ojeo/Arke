@@ -533,9 +533,31 @@ pub fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
     }
 }
 
+/// Splits a file name into what shows with "Show file extensions" off and the extension that
+/// stays hidden (with its dot): only the last extension is hidden, so `archive.tar.gz` is
+/// `("archive.tar", ".gz")`. A name without an extension, or a dot-name like `.gitignore`, has
+/// nothing hidden.
+pub fn split_hidden_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_extension_is_hidden() {
+        assert_eq!(split_hidden_extension("a.txt"), ("a", ".txt"));
+        assert_eq!(
+            split_hidden_extension("archive.tar.gz"),
+            ("archive.tar", ".gz")
+        );
+        assert_eq!(split_hidden_extension(".gitignore"), (".gitignore", ""));
+        assert_eq!(split_hidden_extension("README"), ("README", ""));
+    }
 
     fn down(names: &[&str]) -> PathMove {
         PathMove::Down(names.iter().map(std::ffi::OsString::from).collect())

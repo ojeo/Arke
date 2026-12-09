@@ -40,12 +40,15 @@ use crate::dirsize::Usage;
 use crate::fs::Fs;
 use crate::index::{BuildProgress, BuildRules, Index, Overlay, SKIPPED_CLUSTER};
 use crate::journal::{Cursor, Journal};
+use hot::HotFolders;
+pub use hot::RootStatus;
 use search::Narrows;
 
 mod cache;
 mod changes;
 mod checkpoint;
 mod folders;
+mod hot;
 mod journal;
 mod rebuild;
 mod search;
@@ -150,6 +153,33 @@ const PROGRESS_TICK: Duration = Duration::from_millis(400);
 const SETTLE: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const SETTLE: Duration = Duration::from_millis(10);
+
+/// A changed folder is listed again (to find what left it) at most once per this many times what
+/// listing it took last: a folder of a few files at once, one that takes a second to list (a
+/// million entries a program keeps adding to, #884) about once a minute.
+const RELIST_COST_FACTOR: u32 = 50;
+/// The longest a changed folder waits to be listed again.
+#[cfg(not(test))]
+const RELIST_WAIT_MAX: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RELIST_WAIT_MAX: Duration = Duration::from_millis(300);
+
+/// Folders whose next listing time is kept before the ones already due are dropped.
+const RELIST_KEPT: usize = 10_000;
+
+/// How long a folder's changes are counted for the index status (#884).
+const HOT_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Items under each root, with the index they were counted for (its address and length).
+type RootCounts = ((usize, usize), Vec<usize>);
+/// Slices the window is counted in (so a count is of the last 55 to 60 minutes).
+const HOT_BUCKETS: usize = 12;
+/// Folders the change counts are kept for; past that the quiet ones go.
+const HOT_FOLDERS_KEPT: usize = 4096;
+/// Changes in the last hour above which the index status lists a folder as updated often.
+pub const HOT_FOLDER_THRESHOLD: u32 = 200;
+/// Most folders the index status lists as updated often.
+pub const HOT_FOLDERS_MAX: usize = 5;
 
 /// Hook run at the start of each background thread.
 pub type ThreadInit = Arc<dyn Fn() + Send + Sync>;
@@ -311,6 +341,12 @@ struct Shared {
     merges: std::sync::atomic::AtomicU64,
     /// Removal records left after [`Shared::drop_needless_removals`] last looked them over.
     removals_looked_at: AtomicUsize,
+    /// When each folder listed to find what left it may be listed again ([`RELIST_COST_FACTOR`]).
+    relist_after: Mutex<std::collections::HashMap<PathBuf, Instant>>,
+    /// Folders waiting for that, with when they are due.
+    relist_waiting: Mutex<std::collections::HashMap<PathBuf, Instant>>,
+    /// A thread hands the waiting folders back in when due (one for all of them).
+    relist_timer: AtomicBool,
     /// Rebuilds (walks or MFT listings) started so far.
     rebuilds: std::sync::atomic::AtomicU64,
     /// Cache of which folders are Rust projects (their `target` is build output).
@@ -340,6 +376,15 @@ struct Shared {
     fresh_epoch: std::sync::atomic::AtomicU64,
     /// When the last full walk (not a refresh) of these roots ended, Unix seconds.
     last_full_walk: Mutex<Option<u64>>,
+    /// Changes per folder over the last hour ([`IndexService::hot_folders`]).
+    hot: Mutex<HotFolders>,
+    /// When the last change under each root was recorded (same order as `opts.roots`; short
+    /// until the first change).
+    root_changed: Mutex<Vec<Option<std::time::SystemTime>>>,
+    /// Items under each root of the index it was counted for (address and length of the index).
+    root_counts: Mutex<Option<RootCounts>>,
+    /// A thread is counting items per root.
+    root_counting: AtomicBool,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -434,6 +479,9 @@ impl IndexService {
             merging: AtomicBool::new(false),
             merges: std::sync::atomic::AtomicU64::new(0),
             removals_looked_at: AtomicUsize::new(0),
+            relist_after: Mutex::new(std::collections::HashMap::new()),
+            relist_waiting: Mutex::new(std::collections::HashMap::new()),
+            relist_timer: AtomicBool::new(false),
             rebuilds: std::sync::atomic::AtomicU64::new(0),
             cargo_targets: Mutex::new(std::collections::HashMap::new()),
             pending: Mutex::new(Vec::new()),
@@ -449,6 +497,10 @@ impl IndexService {
             watch_epoch: std::sync::atomic::AtomicU64::new(0),
             fresh_epoch: std::sync::atomic::AtomicU64::new(0),
             last_full_walk: Mutex::new(None),
+            hot: Mutex::new(HotFolders::new(HOT_WINDOW, Instant::now())),
+            root_changed: Mutex::new(Vec::new()),
+            root_counts: Mutex::new(None),
+            root_counting: AtomicBool::new(false),
             on_change: Box::new(on_change),
         });
         let weak = Arc::downgrade(&shared);

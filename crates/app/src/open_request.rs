@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arke_core::takeover::Target;
+use arke_core::takeover::{REPEAT_LIMIT, REPEAT_WINDOW, Repeat, Repeats, Target, target_key};
 use gpui::App;
 
 use crate::app_windows::{
@@ -31,6 +31,63 @@ fn instant_from_unix_ms(launched_unix_ms: u64) -> Instant {
     now.checked_sub(ago).unwrap_or(now)
 }
 
+/// What the resident Arke was asked to show from outside lately, by any way ("Open folders in
+/// Arke", the folder verb, a second `arke.exe`): to stop a loop with the shell (#913).
+#[derive(Default)]
+struct RecentRequests(Repeats);
+
+impl gpui::Global for RecentRequests {}
+
+/// Whether to act on a request from outside for `target`. One that came more than a few times
+/// within a few seconds is left alone, and logged once: Arke and the shell would otherwise hand
+/// it to each other for ever, opening a window each time (the email's `.7z`, #913).
+fn act_on(cx: &mut App, target: &Target) -> bool {
+    let key = target_key(target);
+    let now = unix_ms_now();
+    let verdict = cx.default_global::<RecentRequests>().0.note(&key, now);
+    match verdict {
+        Repeat::Go => true,
+        Repeat::Stop { first } => {
+            if first {
+                log::warn!("open request: {}", stopped_text(&key));
+            }
+            false
+        }
+    }
+}
+
+/// The log line for a target [`act_on`] or [`hand_back`] stopped.
+pub(crate) fn stopped_text(target: &str) -> String {
+    format!(
+        "{target} came back more than {REPEAT_LIMIT} times within {} s: left alone from now on, \
+         as Arke and the shell would only hand it back and forth",
+        REPEAT_WINDOW.as_secs()
+    )
+}
+
+/// The file in `%LOCALAPPDATA%\Arke` that counts what the folder verb hands to File Explorer: the
+/// `arke.exe` the verb starts each time lives too briefly to count it itself.
+const HAND_BACKS_FILE: &str = "hand-backs.txt";
+
+/// Whether to hand `target`, which Arke doesn't show (a phone, Control Panel, ...), to File
+/// Explorer (#913). Not when it came back more than a few times within a few seconds: File
+/// Explorer handing it straight back through the folder verb would go round for ever.
+/// `Stop { first: true }` is the refusal to log. Shared by the folder verb's short-lived processes
+/// and the resident Arke through a small file; without one, each counts alone. Reads and writes
+/// that file: not for the UI thread.
+pub(crate) fn hand_back(target: &str) -> Repeat {
+    let Some(dir) = crate::paths::local_dir() else {
+        return Repeat::Go;
+    };
+    let file = dir.join(HAND_BACKS_FILE);
+    let mut repeats = std::fs::read_to_string(&file)
+        .map_or_else(|_| Repeats::default(), |text| Repeats::from_text(&text));
+    let verdict = repeats.note(target, unix_ms_now());
+    // Ignored: without the file each process counts alone, and nothing else changes.
+    let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, repeats.to_text()));
+    verdict
+}
+
 /// Answers one request of "Open folders in Arke" ([`open_taken_over`]). A network folder the early
 /// path took without looking ([`platform::takeover::OpenRequest::unchecked`]) is looked at off the
 /// UI thread first ([`open_unchecked`]) and answered once that is done; requests after it don't
@@ -40,6 +97,12 @@ pub(crate) fn answer_taken_over(
     services: &Services,
     request: platform::takeover::OpenRequest,
 ) {
+    // Answered as not opened: File Explorer keeps its window (or, from the early path, gets it
+    // back once, marked so that it isn't taken again).
+    if !act_on(cx, &request.target) {
+        let _ = request.reply.send(false);
+        return;
+    }
     if !request.unchecked {
         let opened = open_taken_over(cx, services, &request);
         let _ = request.reply.send(opened);
@@ -300,19 +363,16 @@ pub(crate) fn handle_open(
     // The sender was just started by the user or the shell and passed on its foreground right
     // (instance.rs), which `bring_to_front` makes use of.
     if let Some(page) = open.page {
-        open_target(cx, services, page.target(), &[], None)
+        // A request that keeps coming back opens nothing more; it counts as handled, or the
+        // sender would open a window itself.
+        !act_on(cx, &page.target()) || open_target(cx, services, page.target(), &[], None)
     } else if bench.is_some() || open.new_window {
         open_in_front(cx, services, open.path, bench, started_at, received)
     } else if let Some(path) = open.path {
-        // A folder handed over by the shell or another program (#11).
-        open_target_timed(
-            cx,
-            services,
-            Target::Folder(path),
-            &[],
-            None,
-            Some(received),
-        )
+        // A folder handed over by the shell or another program (#11), or a file it was asked to
+        // open with Arke: that shows in its folder (`Explorer::arrived_at_file`).
+        let target = Target::Folder(path);
+        !act_on(cx, &target) || open_target_timed(cx, services, target, &[], None, Some(received))
     } else {
         open_fresh(cx, services, received)
     }
@@ -386,7 +446,7 @@ pub(crate) fn shell_window(args: &Args) -> Option<platform::takeover::ShowInFold
     );
     platform::takeover::catch_show_in_folder(folder.clone(), |folder, items| {
         let count = items.len();
-        let outcome = instance::send(&Request::Select { folder, items }, instance::CLIENT_TIMEOUT);
+        let outcome = instance::send(&Request::Select { folder, items }, instance::OPEN_TIMEOUT);
         log::info!("shell window: {count} selected items forwarded: {outcome:?}");
     })
 }

@@ -24,8 +24,9 @@ use crate::build_info;
 use crate::settings::{Settings, SettingsStore};
 use crate::theme;
 
-/// Number of recent log lines to include.
-const LOG_LINES: usize = 120;
+/// Most bytes of recent log to include (a few minutes of a busy session; the issue URL keeps
+/// fewer, see `issue_url`). The log files hold 512 KB each.
+const LOG_BYTES: usize = 128 * 1024;
 
 /// Where a report can also be sent, for people without a GitHub account.
 const SUPPORT_EMAIL: &str = "service@koimsurai.com";
@@ -163,16 +164,36 @@ fn shell_integration(s: &Settings, with_registry: bool) -> String {
     out
 }
 
-/// Last lines of the log file. Runs on a background thread.
+/// The end of the log: whole lines from the previous log (what the log held before it last
+/// restarted) and the current one, the newest `max_bytes` at most. Everything is scrubbed
+/// afterwards like the rest of the report.
+fn log_tail(previous: &str, current: &str, max_bytes: usize) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0;
+    for line in current.lines().rev().chain(previous.lines().rev()) {
+        bytes += line.len() + 1;
+        if bytes > max_bytes {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// The latest log lines, from the previous log file too. Runs on a background thread.
 fn recent_log() -> String {
     let Some(path) = crate::crashlog::log_path() else {
         return t!("report.no_log").into_owned();
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(current) = std::fs::read_to_string(path) else {
         return t!("report.no_log").into_owned();
     };
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(LOG_LINES)..].join("\n")
+    // Missing (the log hasn't rotated yet) or unreadable: the current log alone.
+    let previous = crate::crashlog::previous_log_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    log_tail(&previous, &current, LOG_BYTES)
 }
 
 /// Full report text. Runs on a background thread, except for the issue URL, which leaves out what
@@ -243,7 +264,18 @@ pub(super) fn issue_url(repo: &str, report: &str) -> String {
         .iter()
         .position(|l| *l == heading)
         .map_or(lines.len(), |i| i + 3);
-    let mut skip = 0;
+    // A long log (it can hold 128 KB) starts past the lines that can't fit even unencoded, so
+    // the loop below doesn't encode the whole report again for every five lines.
+    let mut budget = MAX_URL;
+    let mut fit = 0;
+    for line in lines.iter().skip(log_start).rev() {
+        if line.len() + 1 > budget {
+            break;
+        }
+        budget -= line.len() + 1;
+        fit += 1;
+    }
+    let mut skip = lines.len().saturating_sub(log_start).saturating_sub(fit);
     loop {
         let kept = if skip == 0 {
             report.to_owned()
@@ -281,13 +313,11 @@ fn refresh_draft(cx: &mut App) {
                     d.text = Some(text);
                     d.loading = false;
                     cx.set_global(d);
-                    cx.refresh_windows();
                 }
             });
         }
     })
     .detach();
-    cx.refresh_windows();
 }
 
 /// What to copy or save: the text the card shows when it is ready, plus the options to prepare
@@ -342,7 +372,6 @@ impl Workspace {
                     if ok && let Some(url) = &url {
                         open_url(url, cx);
                     }
-                    cx.refresh_windows();
                 });
             }
         })
@@ -364,7 +393,6 @@ impl Workspace {
             if let Ok(result) = rx.recv_async().await {
                 cx.update(|cx| {
                     cx.set_global(ReportNote(Some(result.map_err(|e| e.to_string()))));
-                    cx.refresh_windows();
                 });
             }
         })
@@ -426,7 +454,6 @@ impl Workspace {
                         })
                         .map_err(|e| e.to_string());
                     cx.set_global(ReportNote(Some(note)));
-                    cx.refresh_windows();
                 });
             }
         })
@@ -622,7 +649,6 @@ impl Workspace {
         d.text = Some(text);
         d.loading = false;
         cx.set_global(d);
-        cx.refresh_windows();
     }
 }
 
@@ -642,7 +668,7 @@ pub(super) fn check_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_URL, compose, encode, issue_url};
+    use super::{MAX_URL, compose, encode, issue_url, log_tail};
     use rust_i18n::t;
 
     #[test]
@@ -669,6 +695,35 @@ mod tests {
             "the report goes in Log"
         );
         assert!(!url.contains(' '));
+    }
+
+    /// A log that just restarted still has its earlier lines in the report: the previous log's
+    /// newest lines come before the current log's, and only whole lines are kept.
+    #[test]
+    fn the_log_tail_continues_into_the_previous_log() {
+        let previous = "p1\np2\np3\n";
+        let current = "c1\nc2\n";
+        assert_eq!(log_tail(previous, current, 1000), "p1\np2\np3\nc1\nc2");
+        // Room for three lines of three bytes: the newest ones, none cut in half.
+        assert_eq!(log_tail(previous, current, 11), "p3\nc1\nc2");
+        assert_eq!(log_tail("", current, 1000), "c1\nc2");
+        assert_eq!(log_tail(previous, "", 1000), "p1\np2\np3");
+    }
+
+    /// A log tail far longer than a URL still comes out with its newest lines and fast.
+    #[test]
+    fn a_very_long_log_still_fits_the_url() {
+        let lines: Vec<String> = (0..3000)
+            .map(|i| format!("[2026-11-16T00:00:00Z INFO  arke] line number {i} with some words"))
+            .collect();
+        let report = format!(
+            "## Environment\n\n- Arke: x\n\n## {}\n\n```\n{}\n```\n",
+            t!("report.log"),
+            lines.join("\n")
+        );
+        let url = issue_url("me/arke", &report);
+        assert!(url.len() <= MAX_URL, "{}", url.len());
+        assert!(url.contains(&encode("line number 2999 ")));
     }
 
     /// A long log is cut from the oldest lines: the report's sections and the newest lines stay.

@@ -10,8 +10,9 @@ use rust_i18n::t;
 use super::archive::is_archive;
 use super::{MenuCommand, open_with_list};
 use crate::explorer::ops::{
-    CopyFiles, CutFiles, DeleteFiles, DeletePermanently, NewFolder, PasteFiles, RenameFile,
+    CutFiles, DeleteFiles, DeletePermanently, NewFolder, PasteFiles, RenameFile,
 };
+use crate::explorer::preview::PreviewPane;
 use crate::explorer::{AppEvent, Explorer, ExplorerEvent, Refresh, ViewDetails, spawn_thread};
 use crate::settings::SettingsStore;
 
@@ -88,6 +89,11 @@ impl Explorer {
                     });
                 }
             }
+            C::OpenInSplit => {
+                if let Some((path, true)) = targets.first().cloned() {
+                    cx.emit(ExplorerEvent::OpenInSplit { path });
+                }
+            }
             C::ExtractToFolder | C::ExtractHere => {
                 // Several selected: each in turn, in the order of the selection (#407).
                 for (path, dir) in &targets {
@@ -97,13 +103,20 @@ impl Explorer {
                 }
             }
             C::Cut => self.cut_files(&CutFiles, window, cx),
-            C::Copy => self.copy_files(&CopyFiles, window, cx),
+            // The files' menu copies files, whatever text the preview has selected.
+            C::Copy => self.put_on_clipboard(false, cx),
+            C::CopyText => {
+                self.preview.read(cx).copy_text();
+            }
+            C::SelectAllText => self.preview.update(cx, PreviewPane::select_all_text),
             C::Paste => self.paste_files(&PasteFiles, window, cx),
             C::Rename => self.rename_file(&RenameFile, window, cx),
             C::Delete => self.delete_files(&DeleteFiles, window, cx),
             C::DeleteForever => self.delete_permanently(&DeletePermanently, window, cx),
             C::NewFolder => self.new_folder(&NewFolder, window, cx),
             C::NewTextFile => self.new_text_file(cx),
+            C::NewShortcut => self.new_shortcut(menu.new_list.as_ref(), cx),
+            C::NewOfType(ix) => self.new_of_type(menu.new_list.as_ref(), ix, cx),
             C::NewFolderIn | C::NewFileIn => {
                 if let Some((path, true)) = targets.first() {
                     let kind = if command == C::NewFolderIn {
@@ -125,6 +138,7 @@ impl Explorer {
             C::ViewDetails => self.view_details(&ViewDetails, window, cx),
             C::ViewIcons => self.show_icons(cx),
             C::ViewColumns => self.view_columns(&crate::explorer::ViewColumns, window, cx),
+            C::ViewPhotos => self.view_photos(&crate::explorer::ViewPhotos, window, cx),
             C::SortBy(column) => self.pick_sort_column(column, cx),
             C::SortDirection(ascending) => self.pick_sort_direction(ascending, cx),
             C::CopyPath => self.copy_paths(&targets),
@@ -181,6 +195,14 @@ impl Explorer {
                     });
                 }
             }
+            // An app Windows offers for the file's type, from its "Open with" submenu (#821).
+            C::OpenWithType(ix) => {
+                if let (Some((path, false)), Some(app)) =
+                    (targets.first().cloned(), menu.type_apps.get(ix))
+                {
+                    self.open_with_type_app(path, app.id.clone(), Self::owner_from(window));
+                }
+            }
             C::Properties => {
                 let mut targets = targets;
                 // The background menu: the folder shown.
@@ -222,6 +244,8 @@ impl Explorer {
                     });
                 }
             }
+            C::OpenHitLocation => self.open_selected_hit_location(cx),
+            C::OpenHitLocationInNewTab => self.open_selected_hit_locations_in_tabs(cx),
             C::GoToLinkTarget => {
                 if let Some((path, _)) = targets.first().cloned() {
                     let fs = Arc::clone(&self.services.fs);

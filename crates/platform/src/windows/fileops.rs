@@ -43,11 +43,16 @@ mod tests;
 mod undo;
 
 pub use clipboard::{
-    Global, clear_clipboard_if, clipboard_files, clipboard_has_files, clipboard_seq,
-    render_clipboard_on_quit, set_clipboard_files, set_clipboard_text,
+    Global, clear_clipboard_if, clipboard_data, clipboard_files, clipboard_has_data,
+    clipboard_has_files, clipboard_seq, render_clipboard_on_quit, set_clipboard_files,
+    set_clipboard_text,
 };
-pub use drag::{DragOutcome, drag_object_out, drag_out, other_window_at_cursor, window_at_cursor};
-use engine::{long_form, recycled_key};
+pub use drag::{
+    DragOutcome, drag_object_out, drag_out, drag_out_recycled, escape_pressed,
+    other_window_at_cursor, recycle_ids, window_at_cursor,
+};
+pub(crate) use engine::long_form;
+use engine::recycled_key;
 pub use perform::{perform, perform_elevated, perform_settled, perform_tracked, perform_undoable};
 pub(crate) use recycle_bin::in_recycle_bin;
 pub use recycle_bin::purge_recycled;

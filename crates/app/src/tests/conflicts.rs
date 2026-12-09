@@ -466,3 +466,223 @@ fn a_question_from_a_tab_in_the_background_brings_it_forward(cx: &mut TestAppCon
     });
     assert!(settled(&shell).is_empty());
 }
+
+/// What a screen reader reads as focused, as (role, label).
+fn reads(cx: &mut VisualTestContext) -> (String, String) {
+    let screen = super::screen::Screen::read(cx);
+    let on = screen.focused().expect("something has the focus");
+    (on.role().to_owned(), on.label().to_owned())
+}
+
+/// Presses Tab until the keyboard is on the `role` named `name` (the first one Tab reaches).
+fn tab_to(cx: &mut VisualTestContext, role: &str, name: &str) {
+    for _ in 0..20 {
+        if reads(cx) == (role.to_owned(), name.to_owned()) {
+            return;
+        }
+        cx.simulate_keystrokes("tab");
+    }
+    panic!("Tab never reached the {role} {name:?}");
+}
+
+/// Every choice in the dialog is read out, the same one again too (a new line each time, which a
+/// screen reader always reads), and after one for all also what starts it. The keyboard stays on
+/// the button pressed. Opened, Ctrl+2 and Enter replace everything that can be.
+#[gpui::test]
+fn a_screen_reader_hears_every_choice(cx: &mut TestAppContext) {
+    // The status line in the dialog: its text and which node it is.
+    fn said(cx: &mut VisualTestContext) -> Option<(String, accesskit::NodeId)> {
+        let screen = super::screen::Screen::read(cx);
+        screen
+            .with_role("Dialog")
+            .flat_map(|dialog| dialog.descendants())
+            .find(|n| n.role() == "Status")
+            .map(|n| (n.label().to_owned(), n.id()))
+    }
+    let fs = two_folders();
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\src");
+    wait_until(cx, &view, "load", loaded(r"C:\src"));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    super::screen::connect(cx);
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks", |v| v.conflict_rows().is_some());
+    assert_eq!(said(cx), None, "nothing chosen yet");
+    let all = |count: &str, choice: &str| {
+        t!(
+            "conflict.said_all",
+            count = count,
+            choice = choice,
+            go = t!("conflict.go")
+        )
+        .into_owned()
+    };
+    let replaced = all("2 / 3", &t!("conflict.replace"));
+
+    tab_to(cx, "Button", &t!("conflict.all_replace"));
+    cx.simulate_keystrokes("enter");
+    let first = said(cx).expect("a choice is read out");
+    assert_eq!(first.0, replaced, "a file against a folder isn't counted");
+    space(cx);
+    let second = said(cx).unwrap();
+    assert_eq!(second.0, replaced);
+    assert_ne!(first.1, second.1, "the same choice again is a new line");
+    assert_eq!(
+        reads(cx),
+        ("Button".to_owned(), t!("conflict.all_replace").into_owned()),
+        "the keyboard stays on the button"
+    );
+    cx.simulate_keystrokes("ctrl-3");
+    assert_eq!(said(cx).unwrap().0, all("3", &t!("conflict.skip")));
+
+    // One row: the keys' row, then one that can't be replaced, which says what it keeps.
+    cx.simulate_keystrokes("home 1");
+    let name = rows(&view, cx)[0].0.clone();
+    let one = |name: &str, choice: &str| crate::a11y::item_label(name, &[choice]);
+    assert_eq!(said(cx).unwrap().0, one(&name, &t!("conflict.keep_both")));
+    cx.simulate_keystrokes("right");
+    assert_eq!(said(cx).unwrap().0, one(&name, &t!("conflict.replace")));
+    cx.simulate_keystrokes("end 2");
+    let last = rows(&view, cx)[2].0.clone();
+    assert_eq!(said(cx).unwrap().0, one(&last, &t!("conflict.skip")));
+
+    cx.simulate_keystrokes("escape");
+    wait_until(cx, &view, "cancelled", |v| v.running.count() == 0);
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks again", |v| v.conflict_rows().is_some());
+    cx.simulate_keystrokes("ctrl-2");
+    assert_eq!(said(cx).unwrap().0, replaced);
+    assert!(asking(&view, cx), "only Enter starts it");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "runs", |v| v.running.count() == 0);
+    let ran = settled(&shell);
+    assert_eq!(ran.len(), 1);
+    let written_over = ran[0]
+        .items
+        .iter()
+        .filter(|item| item.landing == Landing::Replaces);
+    assert_eq!(written_over.count(), 2);
+}
+
+/// Space down and up.
+fn space(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("space");
+    super::dialog_keys::release(cx, "space");
+}
+
+/// The dialog from the keyboard, as a screen reader user has it (#795): it opens with the
+/// keyboard on Continue; Tab and Shift+Tab go round every button, each row's choices included
+/// (only the ones the row allows), and stay in the dialog; Enter and Space press the button with
+/// the keyboard as a click does. Up and Down take the keyboard back to the list's rows.
+#[gpui::test]
+fn every_button_of_the_conflict_dialog_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let fs = two_folders();
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\src");
+    wait_until(cx, &view, "load", loaded(r"C:\src"));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    super::screen::connect(cx);
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks", |v| v.conflict_rows().is_some());
+    let button = |name: &str| ("Button".to_owned(), name.to_owned());
+    let radio = |name: &str| ("RadioButton".to_owned(), name.to_owned());
+    let go = button(&t!("conflict.go"));
+    let cancel = button(&t!("confirm.cancel"));
+    assert_eq!(reads(cx), go, "the keyboard starts on Continue");
+
+    // Round once: every button, then back on Continue.
+    let mut stops = Vec::new();
+    for _ in 0..20 {
+        cx.simulate_keystrokes("tab");
+        let on = reads(cx);
+        if on == go {
+            break;
+        }
+        stops.push(on);
+    }
+    let (keep, replace, skip) = (
+        t!("conflict.keep_both").into_owned(),
+        t!("conflict.replace").into_owned(),
+        t!("conflict.skip").into_owned(),
+    );
+    assert_eq!(
+        stops,
+        [
+            button(&t!("conflict.all_keep_both")),
+            button(&t!("conflict.all_replace")),
+            button(&t!("conflict.all_skip")),
+            radio(&keep),
+            radio(&replace),
+            radio(&skip),
+            radio(&keep),
+            radio(&replace),
+            radio(&skip),
+            // Report, a file against a folder: no Replace.
+            radio(&keep),
+            radio(&skip),
+            cancel.clone(),
+        ]
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(reads(cx), cancel, "Shift+Tab goes back");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(reads(cx), go);
+
+    let choices = |cx: &mut VisualTestContext| -> Vec<Choice> {
+        rows(&view, cx).into_iter().map(|(_, _, c)| c).collect()
+    };
+    // Enter and Space on the buttons above the list.
+    tab_to(cx, "Button", &t!("conflict.all_replace"));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        choices(cx),
+        [Choice::Replace, Choice::Replace, Choice::KeepBoth]
+    );
+    assert!(asking(&view, cx), "Enter on a button doesn't run Continue");
+    tab_to(cx, "Button", &t!("conflict.all_skip"));
+    space(cx);
+    assert_eq!(choices(cx), [Choice::Skip; 3]);
+
+    // A row's choices: the first row's Keep both, then its Replace.
+    tab_to(cx, "RadioButton", &keep);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(choices(cx)[0], Choice::KeepBoth);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(reads(cx), radio(&replace));
+    space(cx);
+    assert_eq!(
+        choices(cx),
+        [Choice::Replace, Choice::Skip, Choice::Skip],
+        "Space presses the row's choice, and only that row's"
+    );
+
+    // Down takes the keyboard to the list: the row it reaches is read.
+    cx.simulate_keystrokes("down");
+    let (role, name) = reads(cx);
+    assert_eq!(role, "ListBoxOption");
+    assert!(name.starts_with(r"Docs\sub\deep.txt"), "{name}");
+
+    // Space on Cancel cancels; nothing runs.
+    tab_to(cx, "Button", &t!("confirm.cancel"));
+    space(cx);
+    wait_until(cx, &view, "cancelled", |v| v.running.count() == 0);
+    assert!(!asking(&view, cx));
+    assert!(settled(&shell).is_empty());
+
+    // Asked again: Space on Continue (where the keyboard starts) goes on.
+    view.update(cx, |v, cx| {
+        v.run_transfer(everything(), PathBuf::from(r"C:\dst"), false, cx);
+    });
+    wait_until(cx, &view, "asks again", |v| v.conflict_rows().is_some());
+    assert_eq!(reads(cx), go);
+    space(cx);
+    wait_until(cx, &view, "runs", |v| v.running.count() == 0);
+    assert!(!asking(&view, cx));
+    assert_eq!(settled(&shell).len(), 1);
+}

@@ -82,7 +82,7 @@ fn enabled(rows: &[(EditCommand, bool)]) -> Vec<EditCommand> {
 }
 
 /// Right-click in the rename box opens the edit menu (not the file's menu), keeps the selection
-/// when it lands on it, and every command acts on the text without ending the rename.
+/// wherever it lands, and every command acts on the text without ending the rename.
 #[gpui::test]
 fn rename_box_edit_menu(cx: &mut TestAppContext) {
     use EditCommand as E;
@@ -115,7 +115,24 @@ fn rename_box_edit_menu(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.renaming.is_some()));
     assert_eq!(text(&input, cx), "report.docx");
 
-    // Outside the selection: the caret goes there, so nothing is selected.
+    // Outside the selection: it stays too, as in Notepad and File Explorer's boxes (#693), and
+    // Cut acts on it.
+    right_click_at(&input, 9, cx);
+    assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..6);
+    let open = rows(&input, cx).expect("edit menu open");
+    assert_eq!(
+        enabled(&open),
+        [E::Cut, E::Copy, E::Paste, E::Delete, E::SelectAll]
+    );
+    click_item(E::Cut, cx);
+    assert_eq!(clipboard(cx).as_deref(), Some("report"));
+    assert_eq!(text(&input, cx), ".docx");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&input, cx), "report.docx");
+
+    // Without a selection, the caret goes where the right-click lands.
+    input.update(cx, |input, cx| input.select_range(0..0, cx));
+    cx.run_until_parked();
     right_click_at(&input, 9, cx);
     assert_eq!(input.read_with(cx, |i, _| i.selection()), 9..9);
     let open = rows(&input, cx).expect("edit menu open");
@@ -319,7 +336,7 @@ fn right_click_on_the_empty_search_box_gives_a_working_edit_menu(cx: &mut TestAp
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     cx.run_until_parked();
-    assert!(cx.update(|window, cx| view.read(cx).filter_focused_for_test(window, cx)));
+    assert!(super::search::in_search_box(cx));
     let open = rows(&input, cx).expect("edit menu open");
     assert_eq!(enabled(&open), [E::Paste]);
     // The menu is in a window of its own, over the panel and everything else in the window.
@@ -343,6 +360,9 @@ fn settings_field_edit_menu_from_the_keyboard(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
+    // Appearance, where the accent's hex field is.
+    settings_category(cx, &rust_i18n::t!("settings.appearance"));
+    expand_card(cx, &rust_i18n::t!("settings.custom"));
     let input = read_settings(&ws, cx, |p, _| p.accent_input_for_test()).expect("hex field");
     let hex = text(&input, cx);
     cx.update(|window, cx| {
@@ -441,6 +461,14 @@ fn the_edit_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("shift-f10 enter");
     assert_eq!(text(&input, cx), "", "Enter ran Undo");
     assert!(rows(&input, cx).is_none());
+}
+
+/// Shift with the menu key opens it too, as Shift+F10 does (#795).
+#[gpui::test]
+fn shift_and_the_menu_key_open_the_edit_menu(cx: &mut TestAppContext) {
+    let (input, cx) = lone_input(cx, "abc");
+    cx.simulate_keystrokes("shift-menu");
+    assert!(rows(&input, cx).is_some());
 }
 
 /// Going to another window closes the edit menu, as Windows' menus do.
@@ -559,9 +587,7 @@ fn the_search_box_holding_a_query_takes_clicks_like_a_text_box(cx: &mut TestAppC
     // Down goes to the list: the box shows its query.
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
-    let focused = |cx: &mut VisualTestContext| {
-        cx.update(|window, cx| view.read(cx).filter_focused_for_test(window, cx))
-    };
+    let focused = super::search::in_search_box;
     assert!(!focused(cx));
     let summary = view.update(cx, |v, _| v.search_summary_for_test());
     assert!(summary.size.width > gpui::px(0.), "query shown as text");

@@ -280,7 +280,18 @@ impl Job {
             }
             // Extractions and compressions wait in a queue of their own, which doesn't pause.
             JobState::Running if self.queued() => {
-                if crate::op_queue::paused() && !matches!(self.verb, "op.extract" | "op.compress") {
+                let paused =
+                    crate::op_queue::paused() && !matches!(self.verb, "op.extract" | "op.compress");
+                let place = self.progress.queue_place.load(Ordering::Relaxed);
+                let total = self.progress.queue_total.load(Ordering::Relaxed);
+                // Alone in the line there is no place worth telling.
+                if place > 0 && total > 1 {
+                    if paused {
+                        t!("ops.state_queued_paused_at", place = place, total = total)
+                    } else {
+                        t!("ops.state_queued_at", place = place, total = total)
+                    }
+                } else if paused {
                     t!("ops.state_queued_paused")
                 } else {
                     t!("ops.state_queued")
@@ -910,7 +921,9 @@ mod tests {
     #[test]
     fn the_title_keeps_the_count_apart_from_the_name() {
         let name = "ClassifiedArchive-2026-final.zip";
-        for locale in ["en", "zh-TW", "zh-CN", "ja", "de", "es", "pt-BR"] {
+        for locale in [
+            "en", "zh-TW", "zh-CN", "ja", "de", "es", "pt-BR", "ru", "fr", "ko",
+        ] {
             for verb in ["op.copy", "op.move", "op.recycle"] {
                 let parts = title_parts(verb, Some((name, 1234)), locale);
                 assert_eq!(parts.name, name, "{locale} {verb}: {parts:?}");
@@ -1126,6 +1139,38 @@ mod tests {
         );
         center.tick();
         assert_eq!(center.jobs[0].samples.len(), 1, "now measured");
+    }
+
+    /// A job waiting behind others says where it stands in the line.
+    #[test]
+    fn a_queued_job_shows_its_place_in_line() {
+        let progress = Arc::new(OpProgress::default());
+        progress.queued.store(true, Ordering::Relaxed);
+        let job = Job {
+            id: 1,
+            verb: "op.move",
+            subject: None,
+            progress: Arc::clone(&progress),
+            started: Instant::now(),
+            state: JobState::Running,
+            undo: None,
+            redo: None,
+            retry: None,
+            admin: None,
+            failures: None,
+            answers: Vec::new(),
+            was_queued: false,
+            samples: VecDeque::new(),
+        };
+        assert_eq!(job.detail(), t!("ops.state_queued"), "no count yet");
+        progress.queue_place.store(2, Ordering::Relaxed);
+        progress.queue_total.store(1, Ordering::Relaxed);
+        assert_eq!(job.detail(), t!("ops.state_queued"), "alone in the line");
+        progress.queue_total.store(5, Ordering::Relaxed);
+        assert_eq!(
+            job.detail(),
+            t!("ops.state_queued_at", place = 2, total = 5)
+        );
     }
 
     /// The starting tab closed and the background work finished: nobody reports, so the next poll

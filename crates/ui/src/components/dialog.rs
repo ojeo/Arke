@@ -273,10 +273,15 @@ impl RenderOnce for Dialog {
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .when_some(on_dismiss, |d, dismiss| {
                             d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                                dismiss(event, window, cx);
+                                // The strip that moves the window, below.
+                                let strip = viewport.is_some() && event.position.y < theme::h_bar();
+                                (!strip).then(|| dismiss(event, window, cx));
                             })
                         })
-                        .child(panel)
+                        // Over the whole window, its top still moves the window, so a dialog
+                        // partly off the screen can be brought back (#996).
+                        .when(viewport.is_some(), |d| d.child(window_drag_strip()))
+                        .child(panel.occlude())
                 }
             });
         if !motion::enabled() {
@@ -294,6 +299,18 @@ impl RenderOnce for Dialog {
             None => veil.into_any_element(),
         }
     }
+}
+
+/// The title bar's height across the top of a veil over the whole window, moving the window. Its
+/// presses must go unhandled, or the system doesn't start the move: the veil leaves them alone.
+fn window_drag_strip() -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(theme::h_bar())
+        .window_control_area(gpui::WindowControlArea::Drag)
 }
 
 /// A line saying what went wrong (a wrong password, a connection that failed): 12 px in the

@@ -463,7 +463,7 @@ fn exact_first(hits: Vec<Arc<SearchHit>>, text: &str) -> (Vec<Arc<SearchHit>>, u
     let path = is_path_query(text);
     let pattern = nucleo::pattern::Pattern::parse(
         &exact_text(text),
-        CaseMatching::Smart,
+        CaseMatching::Ignore,
         Normalization::Smart,
     );
     let mut matcher = nucleo::Matcher::new(Config::DEFAULT.match_paths());
@@ -493,14 +493,14 @@ fn reparse(nucleo: &mut Nucleo<Arc<SearchHit>>, query: &str, append: bool) {
     pattern.reparse(
         active,
         query,
-        CaseMatching::Smart,
+        CaseMatching::Ignore,
         Normalization::Smart,
         append,
     );
     pattern.reparse(
         inactive,
         "",
-        CaseMatching::Smart,
+        CaseMatching::Ignore,
         Normalization::Smart,
         false,
     );
@@ -669,7 +669,7 @@ fn walk_tree(
         .then(|| {
             nucleo::pattern::Pattern::parse(
                 &spec.query.text,
-                CaseMatching::Smart,
+                CaseMatching::Ignore,
                 Normalization::Smart,
             )
         });

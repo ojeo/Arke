@@ -21,8 +21,12 @@
 //! user-facing text for the crate's errors and failures is in `shell.rs`.
 //!
 //! Only Windows is implemented. Modules that exist only there (the uninstaller, the legacy tools)
-//! are declared on Windows alone and call `crate::platform::windows` directly.
+//! are declared on Windows alone and call `crate::platform::windows` directly. On other systems
+//! the facades take stand-ins by the same names from `unported.rs`, which find nothing, do
+//! nothing or fail as unsupported, so the app builds there.
 
+// Read in the menu host (`shell_host.rs`), which only Windows has.
+#[cfg(windows)]
 pub(crate) mod context_menu;
 pub(crate) mod hotkey;
 pub(crate) mod http;
@@ -30,19 +34,32 @@ pub(crate) mod sys;
 pub(crate) mod takeover;
 pub(crate) mod tray;
 // The neutral parts, from the arke-platform crate.
-pub(crate) use arke_platform::{disc, error, menu_handler, paths, types};
+pub(crate) use arke_platform::{disc, error, menu_handler, paths, shell_new, types};
+#[cfg(not(windows))]
+mod unported;
 #[cfg(windows)]
 pub(crate) mod windows;
 
 /// The operating system's [`crate::shell::Shell`].
+#[cfg(not(windows))]
+pub(crate) use unported::SystemShell;
 #[cfg(windows)]
 pub(crate) use windows::WinShell as SystemShell;
 
 /// Files a drop or the clipboard stands for that aren't on disk yet (an Outlook attachment, a
 /// browser image, files in a zip folder, #206), read from their source while the drop is handled
 /// and written out on a background thread (`platform/src/windows/virtual_drop.rs`).
+#[cfg(not(windows))]
+pub(crate) use unported::VirtualDrop;
 #[cfg(windows)]
 pub(crate) use windows::virtual_drop::VirtualDrop;
+
+#[cfg(windows)]
+pub(crate) use gpui::SharedTexture;
+/// A ring of textures a video host draws frames into and shares with Arke, which GPUI draws as a
+/// surface (Windows: Direct3D 11 textures, `gpui::SharedTexture`).
+#[cfg(not(windows))]
+pub(crate) use unported::SharedTexture;
 
 /// The system's handle to dropped or copied data, which a [`VirtualDrop`] is taken from
 /// (Windows: an `IDataObject`). Only the fake shell of the tests holds one.

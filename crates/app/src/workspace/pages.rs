@@ -29,7 +29,8 @@ impl Owner {
 }
 
 /// The pages open in the window's tabs, each with the tab that owns it: every tab may have its
-/// own Home, and Settings, the Recycle Bin and What's new are open in one tab at most. Each page's
+/// own Home, and Settings, the Recycle Bin, What's new and the welcome page are open in one tab
+/// at most. Each page's
 /// module opens, draws and closes its own page; which page a tab shows, and the tab a page tab
 /// was opened from, are this module's.
 #[derive(Default)]
@@ -42,6 +43,12 @@ pub(super) struct Pages {
     pub(super) homes: Vec<super::home_page::HomeView>,
     /// Open What's new page.
     pub(super) whats_new: Option<super::whats_new_page::WhatsNewView>,
+    /// Open welcome page (`welcome.rs`).
+    pub(super) welcome: Option<super::welcome::WelcomeView>,
+    /// The note after a first run's Get started, saying where the welcome page is found again.
+    pub(super) welcome_tip: bool,
+    /// The notice in the corner after an update that didn't open What's new by itself.
+    pub(super) updated_notice: Option<super::whats_new_page::UpdatedNotice>,
     /// The tab a page tab is being opened from, until the page takes it as its opener.
     opener: Option<EntityId>,
 }
@@ -53,6 +60,7 @@ pub(super) enum PageKind {
     Recycle,
     Home,
     WhatsNew,
+    Welcome,
 }
 
 impl PageKind {
@@ -62,6 +70,7 @@ impl PageKind {
             Self::Recycle => rust_i18n::t!("recycle.title"),
             Self::Home => rust_i18n::t!("home.title"),
             Self::WhatsNew => rust_i18n::t!("whats_new.title"),
+            Self::Welcome => rust_i18n::t!("onboarding.welcome"),
         };
         title.into_owned()
     }
@@ -72,6 +81,7 @@ impl PageKind {
             Self::Recycle => Icon::Trash,
             Self::Home => Icon::KfHome,
             Self::WhatsNew => Icon::Bolt,
+            Self::Welcome => Icon::Explorer,
         }
     }
 }
@@ -91,6 +101,9 @@ impl Pages {
         }
         if self.whats_new.as_ref().is_some_and(|p| owns(&p.owner)) {
             return Some(PageKind::WhatsNew);
+        }
+        if self.welcome.as_ref().is_some_and(|p| owns(&p.owner)) {
+            return Some(PageKind::Welcome);
         }
         None
     }
@@ -116,6 +129,9 @@ impl Pages {
         {
             self.whats_new = None;
         }
+        if self.welcome.as_ref().is_some_and(|p| p.owner.view == view) {
+            self.welcome = None;
+        }
     }
 
     /// The pages `view` owns stay open over `path`, the folder it was moved to. Returns whether
@@ -126,6 +142,7 @@ impl Pages {
             self.settings.as_mut().map(|p| &mut p.owner),
             self.recycle.as_mut().map(|p| &mut p.owner),
             self.whats_new.as_mut().map(|p| &mut p.owner),
+            self.welcome.as_mut().map(|p| &mut p.owner),
         ];
         let mut covered = false;
         for owner in homes.chain(owners.into_iter().flatten()) {
@@ -310,6 +327,8 @@ impl Workspace {
             self.pages.recycle.take().map(|p| p.owner)
         } else if self.whats_new_open() {
             self.pages.whats_new.take().map(|p| p.owner)
+        } else if self.welcome_open() {
+            self.pages.welcome.take().map(|p| p.owner)
         } else {
             None
         }
@@ -317,7 +336,11 @@ impl Workspace {
 
     /// Whether a page covers the active tab.
     pub(super) fn page_shown(&self) -> bool {
-        self.home_open() || self.settings_open() || self.recycle_open() || self.whats_new_open()
+        self.home_open()
+            || self.settings_open()
+            || self.recycle_open()
+            || self.whats_new_open()
+            || self.welcome_open()
     }
 
     /// Whether the page is visible, i.e. the active tab owns it.
@@ -362,6 +385,9 @@ impl Workspace {
         if self.whats_new_open() {
             return self.whats_new_focus(cx);
         }
+        if self.welcome_open() {
+            return self.welcome_focus(cx);
+        }
         None
     }
 
@@ -400,17 +426,29 @@ impl Workspace {
 
     /// A middle click on a page's entry (Home, Settings, the Recycle Bin): the page opens in a
     /// new tab behind the active one, which stays shown. A page that exists once and is open
-    /// already isn't opened again: its tab flashes instead, as a folder's does (#599).
+    /// already isn't opened again: its tab flashes instead, as a folder's does (#599). With
+    /// `activate` (Ctrl+middle click, as for a folder, #591) the new tab, or the one already
+    /// showing the page, comes to the front instead.
     pub(super) fn open_page_in_background(
         &mut self,
         kind: PageKind,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if activate {
+            match kind {
+                PageKind::Home => self.open_home_fresh(true, true, window, cx),
+                PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
+                PageKind::Recycle => self.open_recycle(true, window, cx),
+                PageKind::WhatsNew | PageKind::Welcome => {}
+            }
+            return;
+        }
         let existing = match kind {
             PageKind::Settings => self.pages.settings.as_ref().map(|p| &p.owner),
             PageKind::Recycle => self.pages.recycle.as_ref().map(|p| &p.owner),
-            PageKind::Home | PageKind::WhatsNew => None,
+            PageKind::Home | PageKind::WhatsNew | PageKind::Welcome => None,
         };
         if let Some(ix) = existing.and_then(|owner| self.tab_of(owner)) {
             self.flash_tab(ix, cx);
@@ -423,12 +461,28 @@ impl Workspace {
             PageKind::Home => self.open_home_fresh(true, true, window, cx),
             PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
             PageKind::Recycle => self.open_recycle(true, window, cx),
-            PageKind::WhatsNew => return,
+            PageKind::WhatsNew | PageKind::Welcome => return,
         }
         // The page took the tab it opened as the active one: the tab that was shown comes back.
         if let Some(ix) = self.tabs.iter().position(|t| t.id == back) {
             self.activate(ix, window, cx);
         }
+    }
+
+    /// A click with Ctrl on a page's entry: a new tab behind, in front with Shift too, as for a
+    /// folder (#291, #591). Returns false without Ctrl, for the caller's own click.
+    pub(super) fn ctrl_clicked_page(
+        &mut self,
+        kind: PageKind,
+        modifiers: gpui::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !modifiers.control {
+            return false;
+        }
+        self.open_page_in_background(kind, modifiers.shift, window, cx);
+        true
     }
 
     /// Opens a tab for a page, at the current folder, at the end of the tabs.
@@ -478,6 +532,7 @@ impl Workspace {
                     || self.settings_open()
                     || self.recycle_open()
                     || self.whats_new_open()
+                    || self.welcome_open()
             })
             .map(|(title, _)| title);
         if let Some(page) = page {
@@ -496,12 +551,5 @@ impl Workspace {
             window.set_window_title(&title);
             self.window_title = title;
         }
-    }
-}
-
-#[cfg(test)]
-impl Workspace {
-    pub(crate) fn close_home_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_home(window, cx);
     }
 }

@@ -121,6 +121,79 @@ fn per_file_icon_types_are_asked_per_file() {
     assert!(MediaKey::type_icon(&file("plan.dwg", 10)).is_some());
 }
 
+/// A PNG that is only a header claiming `w`×`h` RGBA pixels: valid, but far too big to decode.
+fn png_claiming(w: u32, h: u32) -> Vec<u8> {
+    fn crc(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut ihdr = b"IHDR".to_vec();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc(&ihdr).to_be_bytes());
+    // The decoder reads the header up to the first image data, so there must be some.
+    for chunk in [&b"IDAT"[..], &b"IEND"[..]] {
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(&crc(chunk).to_be_bytes());
+    }
+    out
+}
+
+/// An image whose header claims more pixels than Arke decodes (#824), or whose file is over its
+/// size limit, gets Windows' thumbnail instead of nothing; a damaged one still gets none.
+#[gpui::test]
+fn images_too_big_to_decode_ask_windows(cx: &mut TestAppContext) {
+    let big = arke_core::filetype::MAX_THUMBNAIL_SOURCE + 1;
+    let key = MediaKey::sized(Path::new(r"C:\pics824"), &file("scan.png", big), Some(192))
+        .expect("a key for an oversized image");
+    assert_eq!(key.kind, MediaKind::Video);
+
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\pics824",
+        vec![file("damaged.png", 100), file("huge.png", 100)],
+    );
+    fs.set_content(r"C:\pics824\huge.png", png_claiming(40_000, 40_000));
+    fs.set_content(r"C:\pics824\damaged.png", b"not an image".to_vec());
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\pics824");
+    wait_until(cx, &view, "load", loaded(r"C:\pics824"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![(PathBuf::from(r"C:\pics824\huge.png"), MediaKind::Thumbnail)];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "fallback not loaded: {:?}",
+            loaded_media(&view, cx)
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        *shell.video_thumbs.lock(),
+        [PathBuf::from(r"C:\pics824\huge.png")],
+        "only the too-large image is handed to Windows"
+    );
+}
+
 /// Grid view: thumbnails for local images, system icons only for .exe. One hung image doesn't
 /// block other thumbnails or input.
 #[gpui::test]
@@ -282,6 +355,70 @@ fn grid_view_shows_office_thumbnails(cx: &mut TestAppContext) {
         ],
         "documents only"
     );
+}
+
+/// A type the theme has no icon for but Windows has a thumbnail provider for (found out in the
+/// background, once per extension) gets Windows' thumbnail in the grid; one the provider made none
+/// for goes back to the type's icon. Types without a provider are never sent to Windows.
+#[gpui::test]
+fn types_with_a_thumbnail_handler_ask_windows(cx: &mut TestAppContext) {
+    let caller = std::thread::current().id();
+    crate::media::start_handler_probe(
+        move |ext| {
+            assert_ne!(
+                std::thread::current().id(),
+                caller,
+                "registry read on the asking thread"
+            );
+            ext == "tmbx"
+        },
+        || {},
+    );
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\handlers",
+        vec![
+            file("broken.tmbx", 100),
+            file("drawing.tmbx", 100),
+            file("notes.qqq", 100),
+        ],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\handlers");
+    wait_until(cx, &view, "load", loaded(r"C:\handlers"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![(PathBuf::from(r"C:\handlers\drawing.tmbx"), MediaKind::Video)];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected || shell.video_thumbs.lock().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "handler thumbnails not loaded: {:?}",
+            loaded_media(&view, cx)
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut asked = shell.video_thumbs.lock().clone();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(
+        asked,
+        [
+            PathBuf::from(r"C:\handlers\broken.tmbx"),
+            PathBuf::from(r"C:\handlers\drawing.tmbx"),
+        ],
+        "only the type with a handler"
+    );
+    // The file Windows made nothing for shows the type's icon from now on.
+    let broken = MediaKey::sized(
+        Path::new(r"C:\handlers"),
+        &file("broken.tmbx", 100),
+        Some(192),
+    )
+    .expect("a key");
+    assert_eq!(broken.kind, MediaKind::SystemIcon);
 }
 
 /// Grid view: videos get a frame from the shell (asked off the UI thread), shown like a photo. A
@@ -723,4 +860,288 @@ fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Draws `count` frames, giving background work time to deliver.
+fn draw_frames(cx: &mut VisualTestContext, count: usize) {
+    for _ in 0..count {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Folders whose listing was read for the pictures on their icon, under `prefix`, sorted.
+fn picture_reads(prefix: &str) -> Vec<PathBuf> {
+    let mut reads: Vec<PathBuf> = crate::media::FOLDER_PICTURE_READS
+        .lock()
+        .iter()
+        .filter(|path| path.starts_with(prefix))
+        .cloned()
+        .collect();
+    reads.sort();
+    reads
+}
+
+/// Draws frames until `done` (which may read through the context) holds.
+fn draw_until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(cx) {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        draw_frames(cx, 1);
+    }
+}
+
+fn picture_folder(name: &str, secs: u64) -> Entry {
+    let modified = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    Entry::new(name, EntryKind::Dir, 0, Some(modified), 0x10)
+}
+
+/// A folder that holds pictures shows the first of them on its icon in the icons view (#324),
+/// tucked into the folder: a `folder.*` or `cover.*` first, then the pictures by name, two at
+/// most. Each folder's listing is read once; a folder with none keeps its plain icon; a folder
+/// with an icon of its own and an online-only cloud folder aren't read at all.
+#[gpui::test]
+fn folders_show_the_pictures_they_hold(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let plain = |name: &str, attributes: u32| Entry::new(name, EntryKind::Dir, 0, None, attributes);
+    fs.insert_dir(
+        r"C:\album324",
+        vec![
+            plain("Cloud", 0x40_0010),
+            plain("Custom", 0x11),
+            plain("Empty", 0x10),
+            plain("Trip", 0x10),
+            plain("Tune", 0x10),
+        ],
+    );
+    let hidden_cover = Entry::new("Folder.png", EntryKind::File, 100, None, 0x2);
+    fs.insert_dir(
+        r"C:\album324\Trip",
+        vec![
+            file("a.png", 100),
+            file("m.png", 100),
+            file("z.png", 100),
+            file("notes.txt", 10),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\album324\Tune",
+        vec![file("a.png", 100), file("b.png", 100), hidden_cover],
+    );
+    fs.insert_dir(r"C:\album324\Empty", vec![file("x.txt", 10)]);
+    fs.insert_dir(r"C:\album324\Cloud", vec![file("a.png", 100)]);
+    fs.insert_dir(r"C:\album324\Custom", vec![file("a.png", 100)]);
+    for pic in [
+        r"C:\album324\Trip\a.png",
+        r"C:\album324\Trip\m.png",
+        r"C:\album324\Trip\z.png",
+        r"C:\album324\Tune\a.png",
+        r"C:\album324\Tune\b.png",
+        r"C:\album324\Tune\Folder.png",
+    ] {
+        fs.set_content(pic, png_bytes(60, 40));
+    }
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), shell, r"C:\album324");
+    wait_until(cx, &view, "load", loaded(r"C:\album324"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![
+        (
+            PathBuf::from(r"C:\album324\Trip"),
+            MediaKind::FolderPictures,
+        ),
+        (
+            PathBuf::from(r"C:\album324\Tune"),
+            MediaKind::FolderPictures,
+        ),
+    ];
+    draw_until(cx, "the folders' pictures", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded()) == expected
+    });
+    draw_frames(cx, 20);
+    assert_eq!(
+        picture_reads("C:\\album324"),
+        [
+            PathBuf::from(r"C:\album324\Empty"),
+            PathBuf::from(r"C:\album324\Trip"),
+            PathBuf::from(r"C:\album324\Tune"),
+        ],
+        "each plain folder once; never the cloud folder or the one with its own icon"
+    );
+    assert!(
+        cx.debug_bounds("folder-pictures").is_some(),
+        "drawn on the folder's icon"
+    );
+
+    // Which pictures: the first two by name, and a hidden `Folder.png` before them.
+    let px = view.update(cx, |v, _| v.thumbnail_px());
+    let cached = |path: &str| {
+        let key = arke_core::thumb_cache::ThumbKey {
+            path: PathBuf::from(path),
+            modified: None,
+            size: 100,
+            px,
+        };
+        crate::media::thumb_cache().in_memory(&key).is_some()
+    };
+    assert!(cached(r"C:\album324\Trip\a.png") && cached(r"C:\album324\Trip\m.png"));
+    assert!(!cached(r"C:\album324\Trip\z.png"), "only two are made");
+    assert!(cached(r"C:\album324\Tune\Folder.png") && cached(r"C:\album324\Tune\a.png"));
+    assert!(!cached(r"C:\album324\Tune\b.png"));
+}
+
+/// Nothing is read for a folder's icon with "Show thumbnails" off, nor below medium icons.
+#[gpui::test]
+fn folder_pictures_follow_the_thumbnail_setting_and_the_icon_size(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\gate324", vec![picture_folder("Trip", 1)]);
+    fs.insert_dir(r"C:\gate324\Trip", vec![file("a.png", 100)]);
+    fs.set_content(r"C:\gate324\Trip\a.png", png_bytes(30, 30));
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, shell, r"C:\gate324");
+    wait_until(cx, &view, "load", loaded(r"C:\gate324"));
+    let thumbnails = |cx: &mut VisualTestContext, on: bool| {
+        cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx)
+                .update(cx, |s, cx| s.update(|st| st.show_thumbnails = on, cx));
+        });
+    };
+
+    thumbnails(cx, false);
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_frames(cx, 30);
+    assert!(
+        picture_reads("C:\\gate324").is_empty(),
+        "thumbnails are off"
+    );
+
+    // Small icons first, then thumbnails on: a frame drawn at large icons with them on would read.
+    cx.simulate_keystrokes("ctrl-shift-4");
+    draw_frames(cx, 5);
+    thumbnails(cx, true);
+    draw_frames(cx, 30);
+    assert!(picture_reads("C:\\gate324").is_empty(), "small icons");
+
+    cx.simulate_keystrokes("ctrl-shift-3");
+    draw_until(cx, "medium icons read the folder", |_| {
+        !picture_reads("C:\\gate324").is_empty()
+    });
+}
+
+/// A network drive keeps its plain folder icons even with thumbnails on network locations
+/// turned on: listing every subfolder there is not what that setting asks for.
+#[gpui::test]
+fn network_folders_are_not_read_for_pictures(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"D:\net324",
+        vec![picture_folder("Trip", 1), file("p.png", 100)],
+    );
+    fs.insert_dir(r"D:\net324\Trip", vec![file("a.png", 100)]);
+    fs.set_content(r"D:\net324\p.png", png_bytes(30, 30));
+    fs.set_content(r"D:\net324\Trip\a.png", png_bytes(30, 30));
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, shell, r"D:\net324");
+    wait_until(cx, &view, "load", loaded(r"D:\net324"));
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.network_thumbnails = true, cx));
+    });
+    cx.simulate_keystrokes("ctrl-shift-2");
+    // The picture next to the folder is thumbnailed (so the setting works here) ...
+    draw_until(cx, "the network thumbnail", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .contains(&(PathBuf::from(r"D:\net324\p.png"), MediaKind::Thumbnail))
+    });
+    draw_frames(cx, 30);
+    // ... and the folder is never read.
+    assert!(picture_reads("D:\\net324").is_empty());
+    assert!(
+        cx.debug_bounds("folder-pictures").is_none(),
+        "the plain folder icon"
+    );
+}
+
+/// Only the folders on screen (and a page around) are read, a few at a time: a folder of hundreds
+/// of subfolders isn't read all at once, and scrolling on drops the ones not started.
+#[gpui::test]
+fn only_visible_folders_are_read_and_scrolling_cancels_the_rest(cx: &mut TestAppContext) {
+    const COUNT: usize = 600;
+    let fs = FakeFs::new();
+    let folders: Vec<Entry> = (0..COUNT)
+        .map(|i| picture_folder(&format!("f{i:03}"), 1))
+        .collect();
+    fs.insert_dir(r"C:\many324", folders);
+    for i in 0..COUNT {
+        let dir = format!(r"C:\many324\f{i:03}");
+        fs.insert_dir(&dir, vec![file("a.png", 100)]);
+        fs.set_content(format!(r"{dir}\a.png"), png_bytes(8, 8));
+        // Slow enough that the queue is still full when the view scrolls on.
+        fs.set_delay(&dir, Duration::from_millis(20));
+    }
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, shell, r"C:\many324");
+    wait_until(cx, &view, "load", loaded(r"C:\many324"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_until(cx, "the first read", |_| {
+        !picture_reads("C:\\many324").is_empty()
+    });
+    cx.simulate_keystrokes("end");
+    let last = PathBuf::from(format!(r"C:\many324\f{:03}", COUNT - 1));
+    draw_until(cx, "the last folder", |_| {
+        picture_reads("C:\\many324").contains(&last)
+    });
+    draw_frames(cx, 20);
+    let reads = picture_reads("C:\\many324");
+    assert!(
+        reads.len() < COUNT / 2,
+        "{} of {COUNT} folders read",
+        reads.len()
+    );
+    assert!(
+        !reads.contains(&PathBuf::from(r"C:\many324\f300")),
+        "a folder never on screen"
+    );
+}
+
+/// A folder that changes (its modified time is part of what the picture is made for) is read
+/// again, so a picture added to an empty folder shows on its icon.
+#[gpui::test]
+fn a_changed_folder_gets_its_picture(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\change324", vec![picture_folder("Trip", 1)]);
+    fs.insert_dir(r"C:\change324\Trip", vec![file("notes.txt", 10)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), shell, r"C:\change324");
+    wait_until(cx, &view, "load", loaded(r"C:\change324"));
+    cx.simulate_keystrokes("ctrl-shift-2");
+    draw_until(cx, "the first read", |_| {
+        picture_reads("C:\\change324").len() == 1
+    });
+    draw_frames(cx, 20);
+    assert!(
+        view.update(cx, |v, cx| v.media.read(cx).loaded())
+            .is_empty(),
+        "no picture yet"
+    );
+
+    fs.insert_dir(r"C:\change324\Trip", vec![file("a.png", 100)]);
+    fs.set_content(r"C:\change324\Trip\a.png", png_bytes(30, 20));
+    fs.add_entry(Path::new(r"C:\change324"), picture_folder("Trip", 2));
+    fs.emit_changed(Path::new(r"C:\change324"), &["Trip"]);
+    let expected = vec![(
+        PathBuf::from(r"C:\change324\Trip"),
+        MediaKind::FolderPictures,
+    )];
+    draw_until(cx, "the picture", |cx| {
+        view.update(cx, |v, cx| v.media.read(cx).loaded()) == expected
+    });
+    assert_eq!(picture_reads("C:\\change324").len(), 2, "read again once");
 }

@@ -4,6 +4,11 @@
 //! Input is raw TIFF-structured data (from `image`'s `exif_metadata()`; a JPEG
 //! `Exif\0\0` prefix is stripped). GPS is skipped on purpose so the preview never shows
 //! where a photo was taken. Corrupt fields are skipped, never a panic.
+//!
+//! The same reader finds what the photo wall needs (#289: [`summary`], the shape and the day a
+//! picture was taken) and where a camera's raw file keeps its JPEG previews (#333,
+//! [`jpeg_candidates`]). Camera raw files are TIFF files with their own signatures (Olympus `IIRO`,
+//! Panasonic `IIU`), which are read the same way.
 
 /// Formatted capture info for the preview.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +43,77 @@ const DATE_TAKEN: u16 = 0x9003;
 const FOCAL_LENGTH: u16 = 0x920A;
 const FOCAL_35MM: u16 = 0xA405;
 const LENS_MODEL: u16 = 0xA434;
+const IMAGE_WIDTH: u16 = 0x0100;
+const IMAGE_LENGTH: u16 = 0x0101;
+const COMPRESSION: u16 = 0x0103;
+const STRIP_OFFSETS: u16 = 0x0111;
+const ORIENTATION: u16 = 0x0112;
+const STRIP_BYTE_COUNTS: u16 = 0x0117;
+const SUB_IFDS: u16 = 0x014A;
+const JPEG_OFFSET: u16 = 0x0201;
+const JPEG_LENGTH: u16 = 0x0202;
+const PIXEL_X: u16 = 0xA002;
+const PIXEL_Y: u16 = 0xA003;
+/// Panasonic's full-size preview in IFD0 of an `.rw2` file: a whole JPEG as the field's value.
+const JPG_FROM_RAW: u16 = 0x002E;
+/// How many directories a file's chain and sub-directories are followed through at most.
+const MAX_IFDS: usize = 16;
+
+/// The day a photo was taken, from EXIF's `DateTimeOriginal` (#289).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CaptureDate {
+    /// Year, as written (1800 to 9999).
+    pub year: u16,
+    /// Month, 1 to 12.
+    pub month: u8,
+    /// Day of the month, 1 to 31.
+    pub day: u8,
+}
+
+impl CaptureDate {
+    /// EXIF's `2026:05:01 13:22:10` (or with dashes); `None` for a blank date (`0000:00:00`, as
+    /// cameras without a clock write) or one that can't be.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 10 || !matches!(bytes[4], b':' | b'-') || !matches!(bytes[7], b':' | b'-')
+        {
+            return None;
+        }
+        let year: u16 = raw.get(0..4)?.parse().ok()?;
+        let month: u8 = raw.get(5..7)?.parse().ok()?;
+        let day: u8 = raw.get(8..10)?.parse().ok()?;
+        ((1800..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day))
+            .then_some(Self { year, month, day })
+    }
+}
+
+/// What a TIFF or EXIF block says about a picture's shape and day (#289): enough to lay it out
+/// before it is decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// EXIF orientation, 1 to 8 (5 to 8 turn the picture sideways).
+    pub orientation: Option<u16>,
+    /// The day it was taken.
+    pub taken: Option<CaptureDate>,
+    /// Width and height as stored, before the orientation turns them: EXIF's pixel size, else
+    /// the largest picture the directories describe.
+    pub size: Option<(u32, u32)>,
+}
+
+impl Summary {
+    /// The orientation swaps width and height.
+    pub const fn turns_sideways(&self) -> bool {
+        matches!(self.orientation, Some(5..=8))
+    }
+
+    /// The size as the picture is shown, the orientation applied.
+    pub const fn upright_size(&self) -> Option<(u32, u32)> {
+        match self.size {
+            Some((w, h)) if self.turns_sideways() => Some((h, w)),
+            other => other,
+        }
+    }
+}
 
 struct Tiff<'a> {
     data: &'a [u8],
@@ -52,7 +128,51 @@ struct Field {
     value_at: usize,
 }
 
-impl Tiff<'_> {
+impl<'a> Tiff<'a> {
+    /// The TIFF structure in `raw` (a JPEG's `Exif\0\0` prefix skipped), with the signatures
+    /// camera raw files use too: Olympus' `IIRO`/`IIRS`/`MMOR` and Panasonic's `IIU`.
+    fn open(raw: &'a [u8]) -> Option<Self> {
+        let data = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
+        let little = match data.get(..4)? {
+            [b'I', b'I', 42 | 0x55, 0] | [b'I', b'I', b'R', b'O' | b'S'] => true,
+            [b'M', b'M', 0, 42] | [b'M', b'M', b'O', b'R'] => false,
+            _ => return None,
+        };
+        Some(Self { data, little })
+    }
+
+    /// Where IFD0 starts.
+    fn first_ifd(&self) -> Option<usize> {
+        usize::try_from(self.u32(4)?).ok()
+    }
+
+    /// Where the directory after the one at `at` starts (`None` at the end of the chain).
+    fn next_ifd(&self, at: usize) -> Option<usize> {
+        let count = usize::from(self.u16(at)?);
+        let next = self.u32(at + 2 + count * 12)?;
+        (next != 0).then(|| usize::try_from(next).ok()).flatten()
+    }
+
+    /// The directory a pointer field (`EXIF_IFD`) of `fields` names, or none.
+    fn sub_ifd(&self, fields: &[(u16, Field)], tag: u16) -> Vec<(u16, Field)> {
+        find(fields, tag)
+            .and_then(|f| self.u32(f.value_at))
+            .and_then(|at| usize::try_from(at).ok())
+            .map_or_default(|at| self.ifd(at))
+    }
+
+    /// Where the SubIFDs of `fields` start (a raw file's full-size picture and previews).
+    fn sub_ifds(&self, fields: &[(u16, Field)]) -> Vec<usize> {
+        let Some(f) = find(fields, SUB_IFDS).filter(|f| matches!(f.kind, 4 | 13)) else {
+            return Vec::new();
+        };
+        let count = usize::try_from(f.count).unwrap_or(0).min(MAX_IFDS);
+        (0..count)
+            .filter_map(|i| self.u32(f.value_at + i * 4))
+            .filter_map(|at| usize::try_from(at).ok())
+            .collect()
+    }
+
     fn u16(&self, at: usize) -> Option<u16> {
         let b: [u8; 2] = self.data.get(at..at + 2)?.try_into().ok()?;
         Some(if self.little {
@@ -85,7 +205,8 @@ impl Tiff<'_> {
                 let unit = match kind {
                     1 | 2 | 7 => 1,
                     3 => 2,
-                    4 | 9 => 4,
+                    // 13: a pointer to a directory, as SubIFDs are written by some cameras.
+                    4 | 9 | 13 => 4,
                     5 | 10 => 8,
                     _ => return None,
                 };
@@ -142,18 +263,15 @@ fn find(fields: &[(u16, Field)], tag: u16) -> Option<Field> {
 
 /// Parses EXIF; `None` if there is nothing to show.
 pub fn parse(raw: &[u8]) -> Option<PhotoInfo> {
-    let data = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
-    let little = match data.get(..4)? {
-        [b'I', b'I', 42, 0] => true,
-        [b'M', b'M', 0, 42] => false,
-        _ => return None,
+    let tiff = Tiff::open(raw)?;
+    let ifd0 = tiff.ifd(tiff.first_ifd()?);
+    // A block holding the Exif fields themselves in its first directory (a Canon CR3's `CMT2`)
+    // has no pointer to them.
+    let exif = if find(&ifd0, EXIF_IFD).is_some() {
+        tiff.sub_ifd(&ifd0, EXIF_IFD)
+    } else {
+        ifd0.clone()
     };
-    let tiff = Tiff { data, little };
-    let ifd0 = tiff.ifd(usize::try_from(tiff.u32(4)?).ok()?);
-    let exif = find(&ifd0, EXIF_IFD)
-        .and_then(|f| tiff.u32(f.value_at))
-        .and_then(|at| usize::try_from(at).ok())
-        .map_or_default(|at| tiff.ifd(at));
 
     let make = find(&ifd0, MAKE).and_then(|f| tiff.ascii(f));
     let model = find(&ifd0, MODEL).and_then(|f| tiff.ascii(f));
@@ -196,6 +314,89 @@ pub fn parse(raw: &[u8]) -> Option<PhotoInfo> {
         exposure: (!parts.is_empty()).then(|| parts.join(" · ")),
     };
     (!info.is_empty()).then_some(info)
+}
+
+/// The picture's orientation, day taken and stored size from a TIFF or EXIF block (#289);
+/// `None` when it isn't one. Fields that can't be read are left out.
+pub fn summary(raw: &[u8]) -> Option<Summary> {
+    let tiff = Tiff::open(raw)?;
+    let ifd0 = tiff.ifd(tiff.first_ifd()?);
+    let exif = tiff.sub_ifd(&ifd0, EXIF_IFD);
+    let orientation = find(&ifd0, ORIENTATION)
+        .and_then(|f| tiff.short(f))
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|v| (1..=8).contains(v));
+    let taken = find(&exif, DATE_TAKEN)
+        .or_else(|| find(&ifd0, DATE_TAKEN))
+        .and_then(|f| tiff.ascii(f))
+        .and_then(|text| CaptureDate::parse(&text));
+    let pair = |fields: &[(u16, Field)], w: u16, h: u16| {
+        let w = find(fields, w).and_then(|f| tiff.short(f))?;
+        let h = find(fields, h).and_then(|f| tiff.short(f))?;
+        (w > 0 && h > 0).then_some((w, h))
+    };
+    // The largest picture the directories describe: a raw file's IFD0 may be a small preview,
+    // its full size in a SubIFD.
+    let largest = || {
+        std::iter::once(pair(&ifd0, IMAGE_WIDTH, IMAGE_LENGTH))
+            .chain(
+                tiff.sub_ifds(&ifd0)
+                    .into_iter()
+                    .map(|at| pair(&tiff.ifd(at), IMAGE_WIDTH, IMAGE_LENGTH)),
+            )
+            .flatten()
+            .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h))
+    };
+    let size = pair(&exif, PIXEL_X, PIXEL_Y)
+        .or_else(|| pair(&ifd0, PIXEL_X, PIXEL_Y))
+        .or_else(largest);
+    Some(Summary {
+        orientation,
+        taken,
+        size,
+    })
+}
+
+/// Where a TIFF-structured file (a camera's raw file) keeps JPEG pictures, as (offset, length)
+/// in the file (#333): the JPEG fields and single JPEG strips of IFD0, the directories chained
+/// after it and their SubIFDs, and Panasonic's full-size preview. `head` is the file's start;
+/// directories past it are not seen. Which of them is a viewable preview (not the raw data in a
+/// lossless JPEG) is for the caller to check.
+pub fn jpeg_candidates(head: &[u8]) -> Vec<(u64, u64)> {
+    let Some(tiff) = Tiff::open(head) else {
+        return Vec::new();
+    };
+    let mut queue: Vec<usize> = tiff.first_ifd().into_iter().collect();
+    let mut seen: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    while let Some(at) = queue.pop() {
+        if seen.contains(&at) || seen.len() >= MAX_IFDS {
+            continue;
+        }
+        seen.push(at);
+        let fields = tiff.ifd(at);
+        let value = |tag: u16| {
+            find(&fields, tag)
+                .and_then(|f| tiff.short(f))
+                .map(u64::from)
+        };
+        if let (Some(offset), Some(len)) = (value(JPEG_OFFSET), value(JPEG_LENGTH)) {
+            out.push((offset, len));
+        }
+        let one_strip = find(&fields, STRIP_OFFSETS).is_some_and(|f| f.count == 1);
+        if one_strip
+            && matches!(value(COMPRESSION), Some(6 | 7))
+            && let (Some(offset), Some(len)) = (value(STRIP_OFFSETS), value(STRIP_BYTE_COUNTS))
+        {
+            out.push((offset, len));
+        }
+        if let Some(f) = find(&fields, JPG_FROM_RAW).filter(|f| f.kind == 7 && f.count > 4) {
+            out.push((f.value_at as u64, u64::from(f.count)));
+        }
+        queue.extend(tiff.sub_ifds(&fields));
+        queue.extend(tiff.next_ifd(at));
+    }
+    out
 }
 
 /// "2026:05:01 13:22:10" -> "2026-05-01 13:22"
@@ -327,6 +528,31 @@ mod tests {
             info.exposure.as_deref(),
             Some("1/125 s · f/2.8 · ISO 400 · 50 mm")
         );
+    }
+
+    #[test]
+    fn capture_dates_are_read_and_blank_ones_left_out() {
+        let day = |year, month, day| Some(CaptureDate { year, month, day });
+        assert_eq!(CaptureDate::parse("2026:05:01 13:22:10"), day(2026, 5, 1));
+        assert_eq!(CaptureDate::parse("2026-12-31"), day(2026, 12, 31));
+        assert_eq!(CaptureDate::parse("0000:00:00 00:00:00"), None);
+        assert_eq!(CaptureDate::parse("2026:13:01 00:00:00"), None);
+        assert_eq!(CaptureDate::parse("garbage"), None);
+        assert_eq!(CaptureDate::parse(""), None);
+    }
+
+    /// The photo wall's summary: the day from the Exif IFD; no orientation or size in the sample.
+    #[test]
+    fn the_summary_has_the_day_taken() {
+        let s = summary(&sample()).unwrap();
+        assert_eq!(s.taken, CaptureDate::parse("2026:05:01"));
+        assert_eq!((s.orientation, s.size), (None, None));
+        assert!(!s.turns_sideways());
+        assert_eq!(summary(b"not a tiff"), None);
+        // Olympus' and Panasonic's signatures read as TIFF too.
+        assert!(Tiff::open(b"IIRO\x08\0\0\0").is_some());
+        assert!(Tiff::open(b"IIU\0\x08\0\0\0").is_some());
+        assert!(jpeg_candidates(b"nothing").is_empty());
     }
 
     #[test]

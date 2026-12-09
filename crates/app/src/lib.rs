@@ -25,6 +25,9 @@
 //!   arke -Embedding             (internal) COM starts Arke for the folder verbs, see
 //!                               `platform/windows/folder_com.rs`
 //!   arke --com-check            (internal) whether COM reaches that class
+//!   arke --register-elevated "<exe>" / --unregister-elevated "<exe>"
+//!                               (internal, run as administrator) that class for programs running
+//!                               as administrator, see `platform/windows/machine_class.rs`
 //!
 //! By default the first Arke stays in the background after its last window closes, so later
 //! launches only open a window without reinitializing the GPU. See `instance.rs`.
@@ -76,6 +79,8 @@ mod global_hotkey;
 mod global_search;
 mod home;
 mod instance;
+mod key_reorder;
+mod layout;
 #[cfg(windows)]
 mod legacy_tools;
 mod localized;
@@ -109,8 +114,10 @@ mod session;
 mod settings;
 mod shelf;
 mod shell;
+#[cfg(windows)]
 mod shell_host;
 mod spring;
+#[cfg(windows)]
 mod thumb_host;
 mod touch_hold;
 mod tray;
@@ -213,14 +220,14 @@ pub fn run() -> std::process::ExitCode {
     if let Some(target) = args.path.as_deref().and_then(Path::to_str) {
         match arke_core::takeover::route_argument(target) {
             arke_core::takeover::Route::Explorer(target) => {
-                platform::sys::open_in_explorer(&target);
+                hand_to_explorer(&target);
                 return std::process::ExitCode::SUCCESS;
             }
             // Home, This PC and Quick access are where File Explorer starts from Start or the
             // taskbar: File Explorer started on purpose stays File Explorer unless Win+E is meant to
             // open Arke too.
             arke_core::takeover::Route::Arke(Target::Home) if !settings::home_opens_arke() => {
-                platform::sys::open_in_explorer(target);
+                hand_to_explorer(target);
                 return std::process::ExitCode::SUCCESS;
             }
             // Win+E, Start or the taskbar meant "open the file explorer": start like Arke itself
@@ -252,6 +259,24 @@ pub fn run() -> std::process::ExitCode {
     }
     app_main(args);
     std::process::ExitCode::SUCCESS
+}
+
+/// The folder handler's `arke.exe` hands what Arke doesn't show to File Explorer, unless it keeps
+/// coming back ([`open_request::hand_back`], #913): then nothing more is started, and that is
+/// logged once.
+fn hand_to_explorer(target: &str) {
+    match open_request::hand_back(target) {
+        arke_core::takeover::Repeat::Go => {
+            platform::sys::open_in_explorer(target);
+        }
+        arke_core::takeover::Repeat::Stop { first } => {
+            if first {
+                crashlog::init();
+                log::warn!("folder handler: {}", open_request::stopped_text(target));
+                crashlog::flush(Duration::from_millis(200));
+            }
+        }
+    }
 }
 
 #[expect(

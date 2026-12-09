@@ -103,6 +103,24 @@ fn shows(cx: &mut VisualTestContext, label: &str) -> bool {
     cx.debug_bounds(id).is_some()
 }
 
+/// The rows the sidebar marks as the current folder ("selected" for a screen reader).
+fn marked(cx: &mut VisualTestContext) -> Vec<String> {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .with_role("TreeItem")
+        .filter(|n| n.selected() == Some(true))
+        .map(|n| n.label().to_owned())
+        .collect()
+}
+
+/// A click on the chevron drawn as `selector` (`chev-<depth>-<path>`, `fchev-` under the
+/// favorites list), once the row is drawn.
+fn click_chevron(cx: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = selector.to_owned().leak();
+    settle(cx, selector, |cx| cx.debug_bounds(selector).is_some());
+    click_drawn(cx, selector);
+}
+
 fn expanded(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str) -> bool {
     ws.update(cx, |ws, cx| {
         ws.sidebar().read(cx).tree().is_open(Path::new(path), false)
@@ -207,7 +225,10 @@ fn double_clicking_a_tree_row_expands_it(cx: &mut TestAppContext) {
 /// closes again once the folder is elsewhere, while folders the user opened stay open.
 #[gpui::test]
 fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    // `music` has a subfolder, so its row has a chevron to open it with.
+    let fs = fs();
+    fs.insert_dir(r"C:\music\jazz", Vec::new());
+    let (ws, cx) = window_at(cx, fs, r"C:\work");
     settle(cx, "the drive opens to work", |cx| {
         expanded(&ws, cx, r"C:\") && shows(cx, "work")
     });
@@ -215,11 +236,7 @@ fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
         !expanded(&ws, cx, r"C:\work"),
         "the current folder itself stays closed"
     );
-    assert_eq!(
-        ws.update(cx, |ws, cx| ws.sidebar_here_for_test(cx)),
-        Some(PathBuf::from(r"C:\work")),
-        "and is the one marked"
-    );
+    assert_eq!(marked(cx), ["work"], "and is the one marked");
 
     open(&ws, cx, r"C:\work\reports\2026");
     settle(cx, "the tree opens down to 2026", |cx| {
@@ -227,9 +244,7 @@ fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
     });
 
     // A folder the user opens is theirs.
-    ws.update(cx, |ws, cx| {
-        ws.toggle_expand_for_test(PathBuf::from(r"C:\music"), cx);
-    });
+    click_chevron(cx, r"chev-1-C:\music");
     assert!(expanded(&ws, cx, r"C:\music"));
 
     // Back on a folder right under the drive: what the tree opened for 2026 closes.
@@ -253,9 +268,7 @@ fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
 fn closing_a_followed_branch_is_left_alone(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
     settle(cx, "the drive opens", |cx| expanded(&ws, cx, r"C:\"));
-    ws.update(cx, |ws, cx| {
-        ws.toggle_expand_for_test(PathBuf::from(r"C:\"), cx);
-    });
+    click_chevron(cx, r"chev-0-C:\");
     for _ in 0..5 {
         refresh(cx);
     }
@@ -607,18 +620,149 @@ fn a_favorite_and_its_twin_under_this_pc_open_on_their_own(cx: &mut TestAppConte
     let (ws, cx) = window_following(cx, fs(), r"C:\music", false);
     change(cx, |st| st.pinned = vec![PathBuf::from(r"C:\work")]);
     refresh(cx);
-    let work = || PathBuf::from(r"C:\work");
-    ws.update(cx, |ws, cx| ws.toggle_favorite_expand_for_test(work(), cx));
+    // The drive open, so This PC draws a row for `work` too.
+    if !expanded(&ws, cx, r"C:\") {
+        click_chevron(cx, r"chev-0-C:\");
+    }
+    click_chevron(cx, r"fchev-0-C:\work");
     assert!(favorite_expanded(&ws, cx, r"C:\work"));
     assert!(!expanded(&ws, cx, r"C:\work"), "This PC's row stays closed");
 
-    ws.update(cx, |ws, cx| ws.toggle_expand_for_test(work(), cx));
+    click_chevron(cx, r"chev-1-C:\work");
     assert!(favorite_expanded(&ws, cx, r"C:\work") && expanded(&ws, cx, r"C:\work"));
 
-    ws.update(cx, |ws, cx| ws.toggle_favorite_expand_for_test(work(), cx));
+    click_chevron(cx, r"fchev-0-C:\work");
     assert!(!favorite_expanded(&ws, cx, r"C:\work"));
     assert!(
         expanded(&ws, cx, r"C:\work"),
         "closing one leaves the other"
     );
+}
+
+/// #673: a drive's usage bar stays inside its row at every density. A compact row was shorter
+/// than the line, the gap and the bar, so the bar hung below the row and the last drive's was cut
+/// off where the places end.
+#[gpui::test]
+fn a_drives_usage_bar_stays_inside_its_row(cx: &mut TestAppContext) {
+    use crate::settings::Density;
+    let shell = Arc::new(FakeShell::default());
+    shell.extra_places.lock().push(Place {
+        label: "Local Disk (C:)".into(),
+        path: PathBuf::from(r"C:\"),
+        kind: PlaceKind::Drive {
+            remote: false,
+            space: Some((40, 100)),
+        },
+    });
+    let (ws, cx) = setup_workspace_with(cx, fs(), shell, r"C:\work");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", |v| {
+        loaded(r"C:\work")(v) && v.places.len() > 1
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    for density in [Density::Compact, Density::Standard, Density::Comfortable] {
+        cx.update(|_, cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.density = density, cx));
+        });
+        refresh(cx);
+        let row = cx
+            .debug_bounds("sidebar Local Disk (C:)")
+            .expect("the drive's row is drawn");
+        let bar = cx
+            .debug_bounds("drive usage bar")
+            .expect("the drive's usage bar is drawn");
+        assert!(
+            bar.top() > row.top() && bar.bottom() <= row.bottom(),
+            "{density:?}: the bar {bar:?} is inside its row {row:?}"
+        );
+    }
+}
+
+/// Opens `work` and, under it, `reports` in the tree (`reports` has `2026` in it).
+fn open_work_and_reports(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    settle(cx, "the drive opens to work", |cx| {
+        expanded(ws, cx, r"C:\") && shows(cx, "work")
+    });
+    click_chevron(cx, r"chev-1-C:\work");
+    settle(cx, "work lists reports", |cx| shows(cx, "reports"));
+    click_chevron(cx, r"chev-2-C:\work\reports");
+    settle(cx, "reports lists 2026", |cx| shows(cx, "2026"));
+}
+
+/// The subfolders the tree has listed for `dir`.
+fn listed(ws: &Entity<Workspace>, cx: &mut VisualTestContext, dir: &str) -> Option<Vec<PathBuf>> {
+    ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .read(cx)
+            .tree()
+            .children(Path::new(dir))
+            .cloned()
+            .flatten()
+            .map(|list| list.to_vec())
+    })
+}
+
+/// #914: a folder deleted with Arke, with things in it, leaves the tree at once, with what the
+/// tree had open under it.
+#[gpui::test]
+fn a_folder_deleted_in_arke_leaves_the_tree(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    open_work_and_reports(&ws, cx);
+    assert!(expanded(&ws, cx, r"C:\work\reports"));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.delete_dropped(vec![PathBuf::from(r"C:\work\reports")], true, window, cx);
+        });
+    });
+    settle(cx, "reports leaves the tree", |cx| !shows(cx, "reports"));
+    assert!(!shows(cx, "2026"), "nor does what was under it");
+    assert!(!expanded(&ws, cx, r"C:\work\reports"));
+    assert_eq!(listed(&ws, cx, r"C:\work\reports"), None);
+    assert_eq!(listed(&ws, cx, r"C:\work"), Some(Vec::new()));
+    assert!(expanded(&ws, cx, r"C:\work"), "its parent stays open");
+}
+
+/// #914: a folder another program deletes or makes leaves or joins the tree as the watcher
+/// reports it, the new one in its place in the order.
+#[gpui::test]
+fn folders_made_and_deleted_outside_arke_follow_in_the_tree(cx: &mut TestAppContext) {
+    let fs = fs();
+    let (ws, cx) = window_at(cx, Arc::clone(&fs), r"C:\work");
+    open_work_and_reports(&ws, cx);
+
+    fs.add_entry(Path::new(r"C:\work"), dir("alpha"));
+    fs.emit_changed(Path::new(r"C:\work"), &["alpha"]);
+    settle(cx, "alpha joins the tree", |cx| shows(cx, "alpha"));
+    assert_eq!(
+        listed(&ws, cx, r"C:\work"),
+        Some(vec![
+            PathBuf::from(r"C:\work\alpha"),
+            PathBuf::from(r"C:\work\reports")
+        ])
+    );
+
+    fs.remove_dir(Path::new(r"C:\work\reports"));
+    fs.emit_changed(Path::new(r"C:\work"), &["reports"]);
+    settle(cx, "reports leaves the tree", |cx| !shows(cx, "reports"));
+    assert!(!shows(cx, "2026"));
+    assert!(!expanded(&ws, cx, r"C:\work\reports"));
+    assert_eq!(
+        listed(&ws, cx, r"C:\work"),
+        Some(vec![PathBuf::from(r"C:\work\alpha")])
+    );
+}
+
+/// #914: the watcher lost changes (the list reads the folder again): so does the tree.
+#[gpui::test]
+fn a_rescan_reads_the_folder_in_the_tree_again(cx: &mut TestAppContext) {
+    let fs = fs();
+    let (ws, cx) = window_at(cx, Arc::clone(&fs), r"C:\work");
+    open_work_and_reports(&ws, cx);
+
+    fs.remove_dir(Path::new(r"C:\work\reports"));
+    fs.emit(Path::new(r"C:\work"), &arke_core::fs::WatchEvent::Rescan);
+    settle(cx, "reports leaves the tree", |cx| !shows(cx, "reports"));
+    assert_eq!(listed(&ws, cx, r"C:\work"), Some(Vec::new()));
 }

@@ -67,9 +67,9 @@ pub fn file_kind(entry: &Entry) -> FileKind {
 pub fn kind_for_extension(ext: &str) -> FileKind {
     match ext {
         "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico"
-        | "svg" | "heic" | "heif" | "avif" | "raw" | "cr2" | "nef" | "arw" | "dng" | "psd" => {
-            FileKind::Image
-        }
+        | "svg" | "heic" | "heif" | "avif" | "psd" => FileKind::Image,
+        // Camera raw files (#333), shown by the preview they carry.
+        ext if crate::raw::is_raw_extension(ext) => FileKind::Image,
         "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg" => {
             FileKind::Video
         }
@@ -165,6 +165,18 @@ pub fn can_office_thumbnail(entry: &Entry) -> bool {
         )
 }
 
+/// A file of a type the theme has no icon for may still have a thumbnail: Windows (or a program
+/// installed on it) registers a thumbnail provider for many types, such as macro-enabled Office
+/// documents and Visio drawings. Fonts too, though the theme has an icon for them: File Explorer
+/// shows a font's own letters (#777). Whether one is registered for the extension is looked up
+/// in the background (`media::has_thumbnail_handler`); this is the part that needs no lookup. Not
+/// cloud placeholders: making a thumbnail reads the file.
+pub fn can_handler_thumbnail(entry: &Entry) -> bool {
+    let font =
+        entry.kind == EntryKind::File && kind_for_extension(entry.extension()) == FileKind::Font;
+    (wants_type_icon(entry) || font) && !entry.is_cloud_placeholder() && entry.size > 0
+}
+
 /// MPEG transport stream packets are this long; each starts with [`TS_SYNC`].
 const TS_PACKET: usize = 188;
 /// The sync byte that starts every transport stream packet.
@@ -255,6 +267,8 @@ pub enum DesignFile {
     Photoshop,
     /// Illustrator (`.ai`): the thumbnail in its XMP metadata.
     Illustrator,
+    /// EPUB book (`.epub`): its cover image, named in the package file (#748).
+    Epub,
 }
 
 /// Which design file a lowercase extension is, if it is one that carries a thumbnail.
@@ -262,6 +276,7 @@ pub fn design_file(ext: &str) -> Option<DesignFile> {
     match ext {
         "psd" | "psb" => Some(DesignFile::Photoshop),
         "ai" => Some(DesignFile::Illustrator),
+        "epub" => Some(DesignFile::Epub),
         _ => None,
     }
 }
@@ -289,6 +304,49 @@ pub fn can_pdf_thumbnail(entry: &Entry) -> bool {
         && entry.extension() == "pdf"
 }
 
+/// Largest image file Windows is asked to make a thumbnail of when it is over
+/// [`MAX_THUMBNAIL_SOURCE`] (#824); beyond this the file keeps its icon.
+pub const MAX_OVERSIZED_IMAGE_SOURCE: u64 = 1024 * 1024 * 1024;
+
+/// An image file too big for Arke's own decoder ([`MAX_THUMBNAIL_SOURCE`]) gets Windows' thumbnail,
+/// as File Explorer shows it, made in the thumbnail host like a video's. Not cloud placeholders:
+/// making one reads the file.
+pub fn can_oversized_image_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > MAX_THUMBNAIL_SOURCE
+        && entry.size <= MAX_OVERSIZED_IMAGE_SOURCE
+        && is_decodable_image_extension(entry.extension())
+}
+
+fn is_decodable_image_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff"
+    )
+}
+
+/// A camera's raw file (#333): its thumbnail and preview are the JPEG it carries
+/// ([`crate::raw`]), read without a raw decoder. Only the parts holding it are read, so there is
+/// no size limit; never a cloud placeholder, which reading would download.
+pub fn can_raw_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && crate::raw::is_raw_extension(entry.extension())
+}
+
+/// Pictures whose size and day the photo wall reads from their header (#289): the formats Arke
+/// decodes and camera raw files. Only a few small reads at the start, whatever the size; never a
+/// cloud placeholder.
+pub fn can_read_photo_header(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && (is_decodable_image_extension(entry.extension())
+            || crate::raw::is_raw_extension(entry.extension()))
+}
+
 /// Formats we can decode in Rust for thumbnails (`.ico` uses the system icon).
 pub fn can_thumbnail(entry: &Entry) -> bool {
     entry.kind == EntryKind::File
@@ -296,10 +354,7 @@ pub fn can_thumbnail(entry: &Entry) -> bool {
         && !entry.is_cloud_placeholder()
         && entry.size > 0
         && entry.size <= MAX_THUMBNAIL_SOURCE
-        && matches!(
-            entry.extension(),
-            "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff"
-        )
+        && is_decodable_image_extension(entry.extension())
 }
 
 #[cfg(test)]
@@ -339,6 +394,32 @@ mod tests {
         Entry::new(name, EntryKind::File, size, None, 0)
     }
 
+    /// Camera raw files are pictures, thumbnailed from the preview they carry (#333); the photo
+    /// wall reads the header of raw files and of the formats Arke decodes (#289).
+    #[test]
+    fn raw_files_are_pictures_with_their_own_preview() {
+        for name in [
+            "a.CR3", "b.nef", "c.arw", "d.dng", "e.raf", "f.rw2", "g.orf",
+        ] {
+            let entry = file(name, 1000);
+            assert_eq!(file_kind(&entry), FileKind::Image, "{name}");
+            assert!(can_raw_thumbnail(&entry), "{name}");
+            assert!(can_read_photo_header(&entry), "{name}");
+            assert!(!can_thumbnail(&entry), "{name}: not decoded whole");
+        }
+        assert!(!can_raw_thumbnail(&file("empty.cr2", 0)));
+        assert!(!can_raw_thumbnail(&file("photo.jpg", 1000)));
+        assert!(can_read_photo_header(&file("photo.jpg", 1000)));
+        assert!(!can_read_photo_header(&file("notes.txt", 1000)));
+        assert!(!can_read_photo_header(&Entry::new(
+            "a.jpg",
+            EntryKind::File,
+            1000,
+            None,
+            0x40_0000
+        )));
+    }
+
     /// Office documents ask Windows for a thumbnail; not empty ones, cloud placeholders or PDFs
     /// (which Arke renders itself).
     #[test]
@@ -352,6 +433,28 @@ mod tests {
         assert!(!can_office_thumbnail(&file("notes.txt", 1000)));
         assert!(!can_office_thumbnail(&Entry::new(
             "a.docx",
+            EntryKind::File,
+            1000,
+            None,
+            0x40_0000
+        )));
+    }
+
+    /// Types the theme has no icon for may have a thumbnail provider, and so may fonts (#777);
+    /// other types with their own icon, empty files, cloud placeholders and folders never ask.
+    #[test]
+    fn unknown_types_may_have_a_thumbnail_handler() {
+        assert!(can_handler_thumbnail(&file("macro.docm", 1000)));
+        assert!(can_handler_thumbnail(&file("plan.VSDX", 1000)));
+        assert!(can_handler_thumbnail(&file("arial.ttf", 1000)));
+        assert!(can_handler_thumbnail(&file("Inter.OTF", 1000)));
+        assert!(!can_handler_thumbnail(&file("empty.ttf", 0)));
+        assert!(!can_handler_thumbnail(&file("empty.docm", 0)));
+        assert!(!can_handler_thumbnail(&file("report.docx", 1000)));
+        assert!(!can_handler_thumbnail(&file("app.exe", 1000)));
+        assert!(!can_handler_thumbnail(&file("README", 1000)));
+        assert!(!can_handler_thumbnail(&Entry::new(
+            "a.docm",
             EntryKind::File,
             1000,
             None,
@@ -435,6 +538,7 @@ mod tests {
         assert!(!can_design_thumbnail(&file("logo.eps", 1000)));
         assert_eq!(design_file("psb"), Some(DesignFile::Photoshop));
         assert_eq!(design_file("ai"), Some(DesignFile::Illustrator));
+        assert_eq!(design_file("epub"), Some(DesignFile::Epub));
         assert_eq!(design_file("png"), None);
         for name in ["song.mp3", "logo.ai"] {
             let online_only = Entry::new(name, EntryKind::File, 1000, None, 0x40_0000);
@@ -481,6 +585,31 @@ mod tests {
         assert!(!wants_system_icon(&file("a.png", 1)));
         let dir = Entry::new("x.exe", EntryKind::Dir, 0, None, 0);
         assert!(!wants_system_icon(&dir));
+    }
+
+    /// Images over Arke's own size limit go to Windows instead, up to a ceiling.
+    #[test]
+    fn oversized_images_ask_windows() {
+        assert!(can_oversized_image_thumbnail(&file(
+            "big.png",
+            MAX_THUMBNAIL_SOURCE + 1
+        )));
+        assert!(!can_oversized_image_thumbnail(&file("small.png", 10)));
+        assert!(!can_oversized_image_thumbnail(&file(
+            "huge.png",
+            MAX_OVERSIZED_IMAGE_SOURCE + 1
+        )));
+        assert!(!can_oversized_image_thumbnail(&file(
+            "big.svg",
+            MAX_THUMBNAIL_SOURCE + 1
+        )));
+        assert!(!can_oversized_image_thumbnail(&Entry::new(
+            "big.png",
+            EntryKind::File,
+            MAX_THUMBNAIL_SOURCE + 1,
+            None,
+            0x40_0000
+        )));
     }
 
     #[test]

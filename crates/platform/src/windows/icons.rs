@@ -74,7 +74,25 @@ pub fn file_icon(path: &Path, size: u32) -> Option<Thumbnail> {
     let bitmap = unsafe { factory.GetImage(SIZE { cx: edge, cy: edge }, SIIGBF_ICONONLY) }.ok()?;
     // SAFETY: GetImage hands us ownership of the HBITMAP; deleted on drop, after it is read.
     let bitmap = unsafe { Owned::new(bitmap) };
-    bitmap_pixels(*bitmap)
+    let mut icon = bitmap_pixels(*bitmap)?;
+    if path.extension().is_some_and(is_link_extension) {
+        add_link_arrow(&mut icon);
+    }
+    Some(icon)
+}
+
+/// Whether files with this extension are shortcuts (`.lnk`, `.url`), which File Explorer draws
+/// with the small arrow in the corner.
+pub(crate) fn is_link_extension(ext: &std::ffi::OsStr) -> bool {
+    ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
+}
+
+/// Draws the shell's shortcut arrow (its own overlay icon, at the size nearest the icon's) in the
+/// icon's bottom-left corner. An icon is left as it is when the shell has no such overlay.
+pub(crate) fn add_link_arrow(icon: &mut Thumbnail) {
+    if let Some(arrow) = crate::windows::dragimage::link_overlay(icon.width.max(icon.height)) {
+        icon.draw_overlay(&arrow);
+    }
 }
 
 /// Largest icon frame Windows keeps (the `.ico` format's largest).
@@ -311,6 +329,38 @@ mod tests {
             icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
             "icon is not fully transparent"
         );
+    }
+
+    /// The shell's shortcut overlay is the arrow in the bottom-left corner, and drawing it over
+    /// an icon changes the corner and nothing in the opposite one.
+    #[test]
+    fn the_shortcut_arrow_sits_in_the_bottom_left_corner() {
+        let arrow = crate::windows::dragimage::link_overlay(64).expect("the shell's link overlay");
+        let (w, h) = (arrow.width as usize, arrow.height as usize);
+        let alpha = |x: usize, y: usize| arrow.rgba[(y * w + x) * 4 + 3];
+        assert!((0..h / 2).all(|y| (w / 2..w).all(|x| alpha(x, y) == 0)));
+        assert!((h / 2..h).any(|y| (0..w / 2).any(|x| alpha(x, y) > 0)));
+
+        let mut icon = Thumbnail {
+            width: 64,
+            height: 64,
+            rgba: [200, 30, 30, 255].repeat(64 * 64),
+        };
+        let before = icon.clone();
+        add_link_arrow(&mut icon);
+        assert_ne!(icon, before, "the arrow is drawn");
+        let corner = |t: &Thumbnail| t.rgba[(5 * 64 + 60) * 4..(5 * 64 + 60) * 4 + 4].to_vec();
+        assert_eq!(corner(&icon), corner(&before), "the top right is untouched");
+    }
+
+    #[test]
+    fn only_links_are_told_to_have_an_arrow() {
+        for ext in ["lnk", "LNK", "url", "Url"] {
+            assert!(is_link_extension(std::ffi::OsStr::new(ext)), "{ext}");
+        }
+        for ext in ["exe", "ico", "txt", "lnkx", ""] {
+            assert!(!is_link_extension(std::ffi::OsStr::new(ext)), "{ext}");
+        }
     }
 
     fn picture() -> Thumbnail {

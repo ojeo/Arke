@@ -575,44 +575,56 @@ impl Explorer {
             let Some(entry) = view.get(ix) else {
                 break;
             };
-            widths.push(match col {
-                Col::Name => {
-                    let depth = tree.then(|| self.tree_row(ix).depth);
-                    let name = self.shown_name_of(entry);
-                    // Room for a compare badge ("Only here", "Newer"…) after the name.
-                    let badge = self
-                        .compare_mark(&entry.name)
-                        .map_or(px(0.), |_| theme::s_12() + crate::theme::scaled_px(64.));
-                    self.name_lead(depth) + text_w(&name, theme::fs_14()) + badge
-                }
-                Col::Modified | Col::Created => {
-                    let time = if col == Col::Modified {
-                        entry.modified
-                    } else {
-                        entry.created
-                    };
-                    text_w(
-                        &self.date_text(time, crate::prefs::full_dates()),
-                        theme::fs_12(),
-                    )
-                }
-                Col::Size => {
-                    let text =
-                        super::view::cells::size_text(entry, self.folder_size(&entry.name)).0;
-                    text_w(&text, theme::fs_14())
-                }
-                Col::Type => text_w(&arke_core::format::type_label(entry), theme::fs_12()),
-                Col::Extension => text_w(&shown_extension(entry), theme::fs_12()),
-                Col::Attributes => text_w(entry.attribute_letters(), theme::fs_12()),
-                Col::LinkTarget => match self.details.link_targets.targets.get(&entry.name) {
-                    Some(LinkState::Known(target)) => text_w(target, theme::fs_12()),
-                    _ => px(0.),
-                },
-                // Only search results have it.
-                Col::Location => px(0.),
+            widths.push(if col == Col::Name {
+                let depth = tree.then(|| self.tree_row(ix).depth);
+                // Room for a compare badge ("Only here", "Newer"…) after the name.
+                let badge = self
+                    .compare_mark(&entry.name)
+                    .map_or(px(0.), |_| theme::s_12() + crate::theme::scaled_px(64.));
+                self.name_lead(depth) + self.cell_text_width(col, entry, text_w) + badge
+            } else {
+                self.cell_text_width(col, entry, text_w)
             });
         }
         Some(widths)
+    }
+
+    /// Width of the text `entry`'s Details cell in `col` shows, measured with `text_w` in the
+    /// cell's font size (the Name column's text alone, without what comes before it).
+    pub(super) fn cell_text_width(
+        &self,
+        col: Col,
+        entry: &Entry,
+        text_w: &dyn Fn(&str, Pixels) -> Pixels,
+    ) -> Pixels {
+        match col {
+            Col::Name => text_w(&self.shown_name_of(entry), theme::fs_14()),
+            Col::Modified | Col::Created => {
+                let time = if col == Col::Modified {
+                    entry.modified
+                } else {
+                    entry.created
+                };
+                text_w(
+                    &self.date_text(time, crate::prefs::full_dates()),
+                    theme::fs_12(),
+                )
+            }
+            Col::Size => {
+                let text = super::view::cells::size_text(entry, self.folder_size(&entry.name)).0;
+                text_w(&text, theme::fs_14())
+            }
+            Col::Type => text_w(&arke_core::format::type_label(entry), theme::fs_12()),
+            Col::Extension => text_w(&shown_extension(entry), theme::fs_12()),
+            Col::Attributes => text_w(entry.attribute_letters(), theme::fs_12()),
+            Col::LinkTarget => match self.details.link_targets.targets.get(&entry.name) {
+                Some(LinkState::Known(target)) => text_w(target, theme::fs_12()),
+                _ => px(0.),
+            },
+            Col::Dimensions => text_w(&self.dimensions_text(entry), theme::fs_12()),
+            // Only search results have it.
+            Col::Location => px(0.),
+        }
     }
 
     /// Widths of `col`'s cells in the search results on screen, measured with `text_w`.
@@ -652,7 +664,10 @@ impl Explorer {
 
     /// Indexes of the list rows (group headers included) that are on screen in the list
     /// scrolled by `handle`.
-    fn rows_on_screen(&self, handle: &gpui::UniformListScrollHandle) -> std::ops::Range<usize> {
+    pub(super) fn rows_on_screen(
+        &self,
+        handle: &gpui::UniformListScrollHandle,
+    ) -> std::ops::Range<usize> {
         let row = self.row_height();
         let top = -handle.0.borrow().base_handle.offset().y;
         let height = self.list_bounds.get().size.height;
@@ -684,6 +699,7 @@ impl Explorer {
                 Col::Extension => text_cell(col, shown_extension(entry)),
                 Col::Attributes => text_cell(col, entry.attribute_letters()),
                 Col::LinkTarget => self.link_target_cell(entry),
+                Col::Dimensions => text_cell(col, self.dimensions_text(entry)),
                 // Never listed after Name (Location only exists in search results).
                 Col::Name | Col::Location => div().into_any_element(),
             })
@@ -777,11 +793,18 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Tests: the Link target column's text for `name` (`None` while reading or unknown).
-    #[cfg(test)]
-    pub(crate) fn link_target_for_test(&self, name: &str) -> Option<String> {
-        match self.details.link_targets.targets.get(name) {
-            Some(LinkState::Known(t)) => Some(t.to_string()),
+    /// The Link target column's text for `entry`, which a screen reader reads with its row as it
+    /// reads the other columns: the target once read, while the column is shown.
+    pub(super) fn link_target_text(&self, entry: &Entry) -> Option<SharedString> {
+        if !Col::LinkTarget.shown()
+            || self.view_mode != ViewMode::Details
+            || self.search.mode
+            || !entry.is_link()
+        {
+            return None;
+        }
+        match self.details.link_targets.targets.get(&entry.name) {
+            Some(LinkState::Known(target)) => Some(target.clone()),
             _ => None,
         }
     }
@@ -808,15 +831,6 @@ impl Explorer {
     #[cfg(test)]
     pub(crate) fn row_width_for_test(&self) -> Option<Pixels> {
         self.measured.cols.map(|c| c.row)
-    }
-
-    /// Tests: header labels left to right, with each sort key's place and direction.
-    #[cfg(test)]
-    pub(crate) fn header_for_test(&self) -> Vec<(Col, Option<(usize, bool)>)> {
-        std::iter::once(Col::Name)
-            .chain(self.detail_columns())
-            .map(|col| (col, col.sort_column().and_then(|c| self.sort.key_of(c))))
-            .collect()
     }
 }
 

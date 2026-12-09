@@ -13,7 +13,7 @@ use super::{
     ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_NOT_HERE, ATTR_SYSTEM, BuildProgress, BuildRules, FLAG_CLOUD,
     FLAG_DIR, FLAG_HIDDEN, FLAG_LINK, FLAG_PRUNED, IN_SKIPPED, Index, Lister, NO_PARENT, Node,
     RULE_SKIPPED, SKIPPED_CLUSTER, SKIPPED_UNKNOWN, SKIPPED_WORDS, attr_byte, cloud_file,
-    descends_into, is_build_dir, is_skipped_dir, path_key, roots_label, unix_secs,
+    descends_into, is_build_dir, is_skipped_dir, lists_into, path_key, roots_label, unix_secs,
 };
 use crate::entry::{Entry, EntryKind};
 use crate::fs::Fs;
@@ -437,23 +437,30 @@ impl Index {
                 let before = reuse.as_mut().map(|r| r.children_by_name(parent));
                 let mut unchanged: Vec<(u32, u32)> = Vec::new();
                 let mut listed: Vec<(u32, u32)> = Vec::new();
-                index.add_entries(parent, Some(&parent_path), &entries, rules, |id, entry| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    if let (Some(reuse), Some(before)) = (reuse.as_ref(), before.as_ref())
-                        && let Some(&was) = before.get(&*entry.name)
-                    {
-                        if reuse.unchanged_leaf(was, entry, &parent_path.join(&*entry.name)) {
-                            unchanged.push((id, was));
-                            return true;
+                index.add_entries(
+                    parent,
+                    Some(&parent_path),
+                    &entries,
+                    rules,
+                    descends_into,
+                    |id, entry| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return false;
                         }
-                        listed.push((id, was));
-                    }
-                    pending += 1;
-                    let _ = work_tx.send((id, parent_path.join(&*entry.name)));
-                    true
-                });
+                        if let (Some(reuse), Some(before)) = (reuse.as_ref(), before.as_ref())
+                            && let Some(&was) = before.get(&*entry.name)
+                        {
+                            if reuse.unchanged_leaf(was, entry, &parent_path.join(&*entry.name)) {
+                                unchanged.push((id, was));
+                                return true;
+                            }
+                            listed.push((id, was));
+                        }
+                        pending += 1;
+                        let _ = work_tx.send((id, parent_path.join(&*entry.name)));
+                        true
+                    },
+                );
                 if let Some(reuse) = reuse.as_mut() {
                     reuse.listing(&listed);
                     for (id, was) in unchanged {
@@ -560,13 +567,15 @@ impl Index {
     /// Returns each entry's id; ones not entered (files, links, skipped folders, failures) get
     /// [`NO_PARENT`], except folders the rules skip that a walk would go into (build folders,
     /// exclusions): their id with [`RULE_SKIPPED`]. `parent_path` is only needed when there are
-    /// excluded folders.
+    /// excluded folders. `enters` says which folders are gone into at all: [`descends_into`] for
+    /// a walk, [`lists_into`] for a whole-volume listing.
     fn add_entries(
         &mut self,
         parent: u32,
         parent_path: Option<&Path>,
         entries: &[Entry],
         rules: &BuildRules,
+        enters: fn(&Entry) -> bool,
         mut descend: impl FnMut(u32, &Entry) -> bool,
     ) -> Vec<u32> {
         let skip_build_dirs = rules.skip_build_dirs;
@@ -600,12 +609,12 @@ impl Index {
                 .map_or(0, |t| u32::try_from(unix_secs(t)).unwrap_or(u32::MAX));
             let attrs = attr_byte(entry.attributes);
             let id = match self.push_item(parent, &entry.name, flags, size, mtime, attrs) {
-                Some(id) if descends_into(entry) && !build_dir && descend(id, entry) => id,
+                Some(id) if enters(entry) && !build_dir && descend(id, entry) => id,
                 Some(id) => {
                     if entry.kind == EntryKind::Dir {
                         self.nodes.owned()[id as usize].add_flags(FLAG_PRUNED);
                     }
-                    if build_dir && descends_into(entry) {
+                    if build_dir && enters(entry) {
                         id | RULE_SKIPPED
                     } else {
                         NO_PARENT
@@ -637,7 +646,15 @@ impl Index {
         // Collect a folder's children (contiguous in the listing) before adding: build folder
         // detection needs siblings.
         let mut group: Vec<Listed> = Vec::new();
-        let flush = |index: &mut Self, group: &mut Vec<Listed>, ids: &mut Vec<u32>| {
+        // Cloud placeholder folders gone into ([`lists_into`]) that nothing has been listed in
+        // yet. Those still empty at the end are marked pruned, so what needs their contents walks
+        // them as before: an older service doesn't list inside them, and a folder the cloud
+        // hasn't filled in yet has nothing in the MFT.
+        let mut childless: HashSet<u32> = HashSet::new();
+        let flush = |index: &mut Self,
+                     group: &mut Vec<Listed>,
+                     ids: &mut Vec<u32>,
+                     childless: &mut HashSet<u32>| {
             let Some(first) = group.first() else {
                 return;
             };
@@ -645,6 +662,9 @@ impl Index {
                 LISTED_ROOT => root_id,
                 p => ids.get(p as usize).copied().unwrap_or(NO_PARENT),
             };
+            if !childless.is_empty() {
+                childless.remove(&parent);
+            }
             if parent == NO_PARENT {
                 ids.extend(std::iter::repeat_n(NO_PARENT, group.len()));
             } else if parent >= IN_SKIPPED {
@@ -662,8 +682,19 @@ impl Index {
                 let entries: Vec<Entry> = group.iter().map(Listed::to_entry).collect();
                 // The parent path is only needed with exclusions (computed once per folder).
                 let parent_path = (!rules.excluded.is_empty()).then(|| index.path_of(parent));
-                let added =
-                    index.add_entries(parent, parent_path.as_deref(), &entries, rules, |_, _| true);
+                let added = index.add_entries(
+                    parent,
+                    parent_path.as_deref(),
+                    &entries,
+                    rules,
+                    lists_into,
+                    |_, _| true,
+                );
+                for (entry, &id) in entries.iter().zip(&added) {
+                    if id != NO_PARENT && id & RULE_SKIPPED == 0 && entry.is_cloud_placeholder() {
+                        childless.insert(id);
+                    }
+                }
                 for id in added {
                     let id = if id != NO_PARENT && id & RULE_SKIPPED != 0 {
                         index.start_skipped(id & !RULE_SKIPPED)
@@ -682,16 +713,19 @@ impl Index {
             progress.scanned.fetch_add(batch.len(), Ordering::Relaxed);
             for item in batch {
                 if group.last().is_some_and(|g| g.parent != item.parent) {
-                    flush(self, &mut group, &mut ids);
+                    flush(self, &mut group, &mut ids, &mut childless);
                 }
                 group.push(item);
             }
             true
         });
-        flush(self, &mut group, &mut ids);
+        flush(self, &mut group, &mut ids, &mut childless);
         if let Err(err) = result {
             self.truncate(nodes_before, names_before);
             return Err(err);
+        }
+        for id in childless {
+            self.nodes.owned()[id as usize].add_flags(FLAG_PRUNED);
         }
         Ok(self.nodes.len() - nodes_before)
     }
@@ -800,8 +834,9 @@ impl Index {
     }
 }
 
-/// [`descends_into`] for a listed folder (the listing goes into the same ones), without making an
-/// [`Entry`] of it: an item inside a skipped folder is only counted.
+/// [`descends_into`] for a listed folder, without making an [`Entry`] of it: an item inside a
+/// skipped folder is only counted. Cloud placeholder folders stay out as in a walk, though the
+/// listing has what is in them ([`lists_into`]).
 fn listed_descends(item: &Listed) -> bool {
     let hidden_system = ATTR_HIDDEN | ATTR_SYSTEM;
     !item.link

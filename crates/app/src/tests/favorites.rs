@@ -1085,20 +1085,29 @@ const FOLDER_TAIL: [&str; 5] = [
 /// favorite has the same rows without it, and Ctrl+click shows on "Open in new tab".
 #[gpui::test]
 fn folder_menus_match_wherever_the_folder_is(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     change(cx, |st| {
         st.favorites = Some(vec![p("a"), p("b")]);
-        st.pinned = vec![p("c")];
+        st.pinned = vec![p("c"), PathBuf::from(r"C:\w")];
     });
     refresh(cx);
-    let menu = |ws: &Entity<Workspace>,
-                cx: &mut VisualTestContext,
-                path: PathBuf,
-                depth: Option<usize>,
-                home: bool| {
-        ws.update(cx, |ws, cx| {
-            ws.folder_menu_drawn_for_test(&path, depth, home, cx)
-        })
+    // `C:\w` opened in the list, so its folder `d` has a row in the tree. Before any menu is
+    // open, which would take the click.
+    click_drawn(cx, r"fchev-0-C:\w");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !drawn(cx, "sidebar d") {
+        assert!(std::time::Instant::now() < deadline, "w never listed d");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        refresh(cx);
+    }
+    // The menu a right click on what is drawn as `selector` opens, as drawn.
+    let menu = |cx: &mut VisualTestContext, selector: &str| {
+        side_menus::right_click(cx, selector);
+        // A menu still open from before may take the press to close.
+        if side_menus::labels(cx).is_none() {
+            side_menus::right_click(cx, selector);
+        }
+        side_menus::drawn(cx).expect("a menu opens")
     };
     let open = ["sidebar.open_in_new_tab|menu.ctrl_click", "-"];
     let with = |rows: &[&str]| {
@@ -1115,9 +1124,9 @@ fn folder_menus_match_wherever_the_folder_is(cx: &mut TestAppContext) {
         "sidebar.move_to_list",
         "menu.rename",
     ]);
-    assert_eq!(menu(&ws, cx, p("a"), None, false), tile, "a tile");
+    assert_eq!(menu(cx, "tile-slot-0"), tile, "a tile");
     assert_eq!(
-        menu(&ws, cx, p("c"), None, false),
+        menu(cx, "pin-row-0"),
         with(&[
             "sidebar.remove_favorite",
             "sidebar.move_to_tiles",
@@ -1125,8 +1134,16 @@ fn folder_menus_match_wherever_the_folder_is(cx: &mut TestAppContext) {
         ]),
         "a list row"
     );
+    // A folder in the tree: under the favorite `C:\w` (see above).
     assert_eq!(
-        menu(&ws, cx, p("a"), None, true),
+        menu(cx, "sidebar d"),
+        with(&["sidebar.add_favorite"]),
+        "a folder in the tree"
+    );
+    open_home(cx, false);
+    refresh(cx);
+    assert_eq!(
+        menu(cx, "home-favorite a"),
         with(&[
             "sidebar.remove_favorite",
             "home.move_to_sidebar_list",
@@ -1134,13 +1151,11 @@ fn folder_menus_match_wherever_the_folder_is(cx: &mut TestAppContext) {
         ]),
         "a card on Home, which has no list below"
     );
-    assert_eq!(
-        menu(&ws, cx, p("d"), Some(1), false),
-        with(&["sidebar.add_favorite"]),
-        "a folder in the tree"
-    );
 
     // A right click on the tile opens that menu (built then, not when the tile is drawn).
+    // The last menu closes first, as a click elsewhere closes it.
+    click(cx, over_the_content());
+    assert_eq!(side_menus::labels(cx), None);
     let at = bounds(cx, "tile-slot-0").center();
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
@@ -1204,4 +1219,60 @@ fn the_dragged_places_height_is_only_an_upper_limit(cx: &mut TestAppContext) {
     let back = bounds(cx, "sidebar-places-frame").size.height;
     assert!(near(back, dragged), "{dragged:?} -> {back:?}");
     assert_eq!(current(cx).sidebar_split, saved);
+}
+
+/// #761: a favorite's custom icon is asked for at the window's scale whatever page is shown. The
+/// active view only learns the scale while it draws a list, so on a page of a view that never
+/// drew one (Home or Settings in a new tab) it was 1 and the icon came small and stretched.
+#[gpui::test]
+fn favorite_icons_are_asked_for_at_the_window_scale_on_a_page(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let scale = cx.update(|window, _| window.scale_factor());
+    assert!(scale > 1., "the test window is scaled");
+    let size = px(32.);
+    let wanted = crate::media::icon_source_px(32., scale);
+    assert!(wanted > crate::media::icon_source_px(32., 1.));
+    let asked = |cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).favorite_icon_px(size))
+    };
+    assert_eq!(asked(cx), wanted, "on a folder");
+    for selector in ["open-home", "open-settings"] {
+        // Ctrl+middle click: the page opens in a new tab, which is shown.
+        cx.run_until_parked();
+        let at = bounds(cx, selector).center();
+        cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::control());
+        cx.simulate_mouse_up(at, MouseButton::Middle, Modifiers::control());
+        cx.run_until_parked();
+        assert_eq!(asked(cx), wanted, "on the page of {selector}");
+    }
+}
+
+/// #807: a space typed in a favorite's rename box is part of the name; it doesn't open the row,
+/// as Space does in the sidebar otherwise.
+#[gpui::test]
+fn a_favorite_name_can_have_a_space(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    change(cx, |st| {
+        st.favorites = Some(vec![p("a"), p("b")]);
+        st.pinned = vec![p("c")];
+    });
+    refresh(cx);
+    for (path, drawn_as) in [(p("a"), "tile-slot-0"), (p("c"), "pin-row-0")] {
+        rename_from_menu(cx, drawn_as);
+        ws.update(cx, |ws, cx| {
+            ws.sidebar().read(cx).favorite_rename_box(&path)
+        })
+        .expect("the box is open");
+        cx.simulate_keystrokes("ctrl-a x space y enter");
+        cx.run_until_parked();
+        refresh(cx);
+        let names = current(cx).favorite_names;
+        assert_eq!(
+            names
+                .get(&crate::place_names::key(&path))
+                .map(String::as_str),
+            Some("x y"),
+            "{path:?}: {names:?}"
+        );
+    }
 }

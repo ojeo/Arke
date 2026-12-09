@@ -179,4 +179,8 @@ fn closing_the_last_window_frees_thumbnails(cx: &mut TestAppContext) {
 
     crate::resident::leave();
     assert!(!crate::resident::is_resident());
+    // A window was asked for and none opened (#933).
+    cx.cx.update(crate::resident::enter_without_window);
+    assert!(crate::resident::is_resident());
+    crate::resident::leave();
 }

@@ -92,8 +92,69 @@ fn key(cx: &mut VisualTestContext, keys: &str) {
     refresh(cx);
 }
 
-fn region(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> &'static str {
-    cx.update(|window, cx| ws.read(cx).region_for_test(window, cx))
+fn region(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> &'static str {
+    keyboard_region(cx)
+}
+
+/// Where the keyboard is, as a screen reader finds it from the element that has the focus (the
+/// stops of `workspace/sidebar_keys.rs`): "list<pane>" (a pane's file list, or the Home or
+/// Recycle Bin page as pane 0), "sidebar", "path", "toolbar:<the button it is on>" ("?" for
+/// none), "search" (the search box, its panel, or a page's search box) or "none" (a menu, a
+/// rename box, a page that isn't a stop).
+pub(super) fn keyboard_stop(cx: &mut VisualTestContext) -> String {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let Some(holder) = screen.focus_holder() else {
+        return "none".to_owned();
+    };
+    if holder.made_as("sidebar") {
+        return "sidebar".to_owned();
+    }
+    if holder.made_as("pane-row") {
+        let on = screen
+            .focused()
+            .filter(|n| n.id() != holder.id())
+            .map_or("?", |n| n.label());
+        return format!("toolbar:{on}");
+    }
+    if holder.made_as("search-panel") {
+        return "search".to_owned();
+    }
+    if holder.made_as("home-scroll") || holder.made_as("recycle-bin") {
+        return "list0".to_owned();
+    }
+    if holder.made_as("file-list") {
+        let pane = screen
+            .in_order()
+            .into_iter()
+            .filter(|n| n.made_as("file-list"))
+            .position(|n| n.id() == holder.id());
+        return pane.map_or_else(|| "none".to_owned(), |pane| format!("list{pane}"));
+    }
+    if holder.role() == "TextInput" {
+        let above = holder.ancestors();
+        if above.iter().any(|n| n.made_as("path-bar")) {
+            return "path".to_owned();
+        }
+        // A box in the list is a rename box; the others are the search boxes.
+        if !above.iter().any(|n| n.made_as("file-list")) {
+            return "search".to_owned();
+        }
+    }
+    "none".to_owned()
+}
+
+/// The part of the window the keyboard is in, as F6 goes round them: "list", "sidebar", "path",
+/// "toolbar" or "search" (see [`keyboard_stop`]).
+pub(super) fn keyboard_region(cx: &mut VisualTestContext) -> &'static str {
+    let stop = keyboard_stop(cx);
+    match stop.as_str() {
+        "sidebar" => "sidebar",
+        "path" => "path",
+        "search" => "search",
+        at if at.starts_with("toolbar:") => "toolbar",
+        _ => "list",
+    }
 }
 
 fn cursor(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
@@ -423,8 +484,8 @@ fn the_path_bar_folders_have_the_sidebar_menu(cx: &mut TestAppContext) {
 
 /// Where Tab sees the keyboard (`workspace/sidebar_keys.rs`): "list0", "sidebar", "path",
 /// "toolbar:<button>", "search" or "none".
-fn stop(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
-    cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx))
+fn stop(_ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    keyboard_stop(cx)
 }
 
 /// Presses `keys` until the keyboard is back where it started; the stops visited on the way,
@@ -532,9 +593,10 @@ fn tab_goes_on_from_the_search_box_the_path_bar_and_the_tree(cx: &mut TestAppCon
     assert!(last.starts_with("toolbar:"), "{last}");
     key(cx, "tab");
     assert_eq!(stop(&ws, cx), "search", "and forward again");
-    // Into the panel (scope, filters and contents are one stop), and past it to the list.
-    let after = round_to(&ws, cx, "tab", "list0");
-    assert_eq!(after, ["search"], "the box, the panel, then the list");
+    // Past the search panel straight to the list, as in File Explorer (#795): Alt+Down is
+    // the way into the panel.
+    key(cx, "tab");
+    assert_eq!(stop(&ws, cx), "list0", "the box, then the list");
 
     key(cx, "ctrl-l");
     assert_eq!(stop(&ws, cx), "path");
@@ -736,6 +798,89 @@ fn tab_in_the_path_bar_completes_typed_text_then_moves_on(cx: &mut TestAppContex
     assert!(stop(&ws, cx).starts_with("toolbar:"), "{}", stop(&ws, cx));
 }
 
+/// Whether a screen reader was told `text` (a status line read as it changes).
+fn told(cx: &mut VisualTestContext, text: &str) -> bool {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .with_role("Status")
+        .any(|n| n.label() == text)
+}
+
+/// #836: Shift+Alt with the arrows moves the favorite under the cursor, as a drag does: a tile
+/// among the tiles, a folder of the list in the list, Home and End to the first or last place.
+/// The order is saved, the cursor stays on the favorite, and a screen reader is told where it
+/// went. A row that isn't a favorite doesn't move.
+#[gpui::test]
+fn shift_alt_arrows_move_a_favorite_in_the_sidebar(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let p = |s: &str| PathBuf::from(s);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.favorites = Some(vec![p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+                    st.pinned = vec![p(r"C:\work\reports"), p(r"D:\")];
+                },
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    let tiles = |cx: &mut VisualTestContext| settings(cx).favorites.unwrap_or_default();
+    let walk_to = |cx: &mut VisualTestContext, row: &str| {
+        key(cx, "home");
+        for _ in 0..40 {
+            if cursor(&ws, cx).as_deref() == Some(row) {
+                return;
+            }
+            key(cx, "down");
+        }
+        panic!("{row} isn't walked to: on {:?}", cursor(&ws, cx));
+    };
+    key(cx, "f6");
+    let music = r"tile-C:\music";
+    walk_to(cx, music);
+
+    key(cx, "alt-shift-down");
+    assert_eq!(tiles(cx), [p(r"C:\work"), p(r"C:\music"), p(r"D:\games")]);
+    assert_eq!(
+        cursor(&ws, cx).as_deref(),
+        Some(music),
+        "the cursor stays on it"
+    );
+    assert!(told(cx, &t!("a11y.position", position = "2", count = "3")));
+    key(cx, "alt-shift-end");
+    assert_eq!(tiles(cx), [p(r"C:\work"), p(r"D:\games"), p(r"C:\music")]);
+    assert!(told(cx, &t!("a11y.position", position = "3", count = "3")));
+    key(cx, "alt-shift-down");
+    assert_eq!(
+        tiles(cx),
+        [p(r"C:\work"), p(r"D:\games"), p(r"C:\music")],
+        "already last"
+    );
+    key(cx, "alt-shift-home");
+    assert_eq!(tiles(cx), [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(music));
+    assert!(told(cx, &t!("a11y.position", position = "1", count = "3")));
+
+    // A folder of the list moves in the list.
+    let reports = r"ftree-0-C:\work\reports";
+    walk_to(cx, reports);
+    key(cx, "alt-shift-down");
+    assert_eq!(settings(cx).pinned, [p(r"D:\"), p(r"C:\work\reports")]);
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(reports));
+    assert!(told(cx, &t!("a11y.position", position = "2", count = "2")));
+    key(cx, "alt-shift-up");
+    assert_eq!(settings(cx).pinned, [p(r"C:\work\reports"), p(r"D:\")]);
+
+    // A folder under This PC isn't a favorite: nothing moves.
+    walk_to(cx, r"tree-1-C:\work");
+    key(cx, "alt-shift-up");
+    assert_eq!(tiles(cx), [p(r"C:\music"), p(r"C:\work"), p(r"D:\games")]);
+    assert_eq!(settings(cx).pinned, [p(r"C:\work\reports"), p(r"D:\")]);
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(r"tree-1-C:\work"));
+}
+
 /// The sidebar's rows follow the density like the file list (#438): compact rows in compact
 /// density, the standard height otherwise (comfortable keeps it, as before).
 #[gpui::test]
@@ -769,4 +914,41 @@ fn sidebar_rows_follow_the_density(cx: &mut TestAppContext) {
     // Icons: compact rows of tiles sit 4 px closer; the others keep the tile's height.
     assert_eq!(tiles[0], tiles[1] - gpui::px(4.));
     assert_eq!(tiles[1], tiles[2]);
+}
+
+/// #795: F2 on a favorite in the sidebar renames it, as its menu's Rename does; the keyboard goes
+/// back to the row after.
+#[gpui::test]
+fn f2_renames_a_favorite_in_the_sidebar(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let p = |s: &str| PathBuf::from(s);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.favorites = Some(vec![p(r"C:\music"), p(r"C:\work")]),
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    key(cx, "f6");
+    key(cx, "home");
+    let music = r"tile-C:\music";
+    for _ in 0..40 {
+        if cursor(&ws, cx).as_deref() == Some(music) {
+            break;
+        }
+        key(cx, "down");
+    }
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(music));
+    key(cx, "f2");
+    cx.simulate_input("Tunes");
+    key(cx, "enter");
+    assert_eq!(
+        settings(cx).favorite_name(&p(r"C:\music")),
+        Some("Tunes"),
+        "renamed"
+    );
+    assert_eq!(stop(&ws, cx), "sidebar", "the keyboard is back on the row");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(music));
 }

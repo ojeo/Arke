@@ -47,9 +47,15 @@ When the platform needs something of the app (a setting, translated words, the v
 passes it in. The text users see for a platform error is the app's: `PlatformError` converts to
 `ShellError`, whose messages are in the app's locales.
 
-Code that only exists on Windows by nature (the uninstaller, the legacy tools) is declared under
+Code that only exists on Windows by nature (the uninstaller, the legacy tools, the menu and
+thumbnail host processes that keep shell extensions and decoders out of Arke) is declared under
 `#[cfg(windows)]` and may call `arke_platform::windows` directly. Everything else goes through the
 facades, so a port adds modules instead of editing shared code.
+
+On systems Arke isn't ported to, the facades take stand-ins by the same names from
+`crates/app/src/platform/unported.rs`: they find nothing, do nothing, or fail as unsupported, so
+the app builds there and shared code can't come to depend on Windows unnoticed. A port replaces
+them with a module of its own.
 
 ## Shared helpers
 
@@ -102,4 +108,7 @@ it can't be used; the others take `wash` under the pointer and `wash_strong` whi
   is on the list of those that stay local, with its reason); no source names one particular
   third-party program.
 - **CI:** the portable crates (`arke-core`, `arke-formats`, `arke-notes`, `arke-remote`,
-  `arke-platform`) are also checked on Linux, so Windows-only code can't slip into them unnoticed.
+  `arke-platform`, and `arke-ui` with GPUI's Linux platform) and the app are also checked on
+  Linux, so Windows-only code can't slip into shared code unnoticed. The app builds there on the
+  platform layer's stand-ins (`platform/unported.rs`), which answer "unsupported"; its build
+  script stops on other systems unless `ARKE_UNPORTED=1` is set.

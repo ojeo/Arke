@@ -47,6 +47,150 @@ pub fn drag_out(
     drag_object_out(&data, image, after_lost_press, effects)
 }
 
+/// Reads the shell's own IDs of Recycle Bin `items`, so they can be dragged out to other programs
+/// as the shell's items (see [`drag_out_recycled`]): a program that takes them moves them out of
+/// the bin by the shell's own way, which is what File Explorer's bin does. Walks the bin's
+/// listing, so it runs in the background (COM is set up here), when the drag starts. Fails when
+/// an item isn't found (it was restored or deleted meanwhile).
+pub fn recycle_ids(
+    items: &[crate::types::RecycledItem],
+) -> Result<crate::types::RecycleIds, PlatformError> {
+    use std::collections::HashMap;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_RecycleBinFolder, IEnumIDList, ILGetSize, IShellFolder, SHCONTF_FOLDERS,
+        SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGetDesktopFolder,
+        SHGetKnownFolderIDList, StrRetToStrW,
+    };
+    use windows::core::PWSTR;
+
+    /// The bytes of an ID list, terminator included.
+    ///
+    /// # Safety
+    /// `pidl` is a valid, zero-terminated ID list.
+    unsafe fn bytes(pidl: *const ITEMIDLIST) -> Vec<u8> {
+        // SAFETY: guaranteed by the caller.
+        let size = unsafe { ILGetSize(Some(pidl)) } as usize;
+        // SAFETY: ILGetSize says how many bytes the list takes.
+        unsafe { std::slice::from_raw_parts(pidl.cast::<u8>(), size) }.to_vec()
+    }
+
+    let _com = super::Com::init()?;
+    // `$R` items are found by their names in the bin: unique enough among one user's bins.
+    let wanted: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, item)| {
+            let name = Path::new(&item.now).file_name()?.to_str()?.to_lowercase();
+            Some((name, ix))
+        })
+        .collect();
+    let mut children: Vec<Vec<u8>> = vec![Vec::new(); items.len()];
+    // SAFETY: plain call; the ID list it returns is freed below.
+    let folder_id = unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) }?;
+    let walked = (|| -> Result<(), PlatformError> {
+        // SAFETY: plain COM calls on this thread, where COM is initialized; folder_id is valid.
+        let desktop = unsafe { SHGetDesktopFolder() }?;
+        // SAFETY: as above.
+        let folder: IShellFolder = unsafe { desktop.BindToObject(folder_id, None) }?;
+        let mut list: Option<IEnumIDList> = None;
+        let flags =
+            (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0).cast_unsigned();
+        // SAFETY: list is a valid out pointer.
+        if unsafe { folder.EnumObjects(HWND::default(), flags, &raw mut list) }.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list else {
+            return Ok(());
+        };
+        let mut found = 0usize;
+        while found < children.len() {
+            let mut child = [std::ptr::null_mut::<ITEMIDLIST>()];
+            let mut got = 0u32;
+            // SAFETY: one slot to fill and a count, both ours; the child ID is freed below.
+            if unsafe { list.Next(&mut child, Some(&raw mut got)) }.is_err() || got == 0 {
+                break;
+            }
+            let mut name = STRRET::default();
+            let mut text = PWSTR::null();
+            // SAFETY: child[0] is a valid child ID of folder; the out pointers are ours.
+            let named = unsafe { folder.GetDisplayNameOf(child[0], SHGDN_FORPARSING, &raw mut name) }
+                .is_ok()
+                // SAFETY: as above; StrRetToStrW frees the STRRET's own string.
+                && unsafe { StrRetToStrW(&raw mut name, Some(child[0].cast_const()), &raw mut text) }
+                    .is_ok();
+            let parsed = named
+                // SAFETY: a NUL-terminated string the call allocated.
+                .then(|| unsafe { text.to_string() }.ok())
+                .flatten();
+            if named {
+                // SAFETY: allocated with CoTaskMemAlloc for this caller; not used after this.
+                unsafe { CoTaskMemFree(Some(text.0.cast_const().cast())) };
+            }
+            let hit = parsed
+                .and_then(|full| {
+                    let file_name = full.rsplit('\\').next()?.to_lowercase();
+                    wanted.get(&file_name).copied()
+                })
+                .filter(|&ix| children[ix].is_empty());
+            if let Some(ix) = hit {
+                // SAFETY: child[0] is a valid, zero-terminated ID the shell gave us.
+                children[ix] = unsafe { bytes(child[0]) };
+                found += 1;
+            }
+            // SAFETY: allocated by the shell with the COM allocator; freed once, here.
+            unsafe { CoTaskMemFree(Some(child[0].cast_const().cast())) };
+        }
+        Ok(())
+    })();
+    // SAFETY: folder_id is valid; the bytes below are a copy.
+    let folder = unsafe { bytes(folder_id) };
+    // SAFETY: allocated by the shell with the COM allocator; freed once, here.
+    unsafe { CoTaskMemFree(Some(folder_id.cast_const().cast())) };
+    walked?;
+    if let Some(ix) = children.iter().position(Vec::is_empty) {
+        return Err(PlatformError::Missing {
+            name: items[ix].name.clone(),
+        });
+    }
+    Ok(crate::types::RecycleIds { folder, children })
+}
+
+/// Drags Recycle Bin items out to other programs as the shell's own items (File Explorer's way):
+/// the bin's data object for `ids` ([`recycle_ids`]), offering a move only, since the bin has no
+/// copy. A program that takes them restores them where they were let go. UI thread (see
+/// [`drag_out`]).
+pub fn drag_out_recycled(
+    ids: &crate::types::RecycleIds,
+    image: Option<&crate::types::DragImage>,
+    after_lost_press: bool,
+) -> Result<Option<DragOutcome>, PlatformError> {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{IShellFolder, SHGetDesktopFolder};
+
+    if ids.folder.is_empty() || ids.children.is_empty() {
+        return Ok(None);
+    }
+    let folder_id = ids.folder.as_ptr().cast::<ITEMIDLIST>();
+    let children: Vec<*const ITEMIDLIST> = ids
+        .children
+        .iter()
+        .map(|child| child.as_ptr().cast::<ITEMIDLIST>())
+        .collect();
+    // SAFETY: a plain shell call with no arguments.
+    let desktop = unsafe { SHGetDesktopFolder() }?;
+    // SAFETY: folder_id is a whole, zero-terminated ID list (ITEMIDLIST is byte-aligned) that
+    // outlives the call.
+    let folder: IShellFolder = unsafe { desktop.BindToObject(folder_id, None) }?;
+    // SAFETY: the children are whole, zero-terminated ID lists relative to the folder that outlive
+    // the call; the data object keeps its own copies.
+    let data: IDataObject = unsafe { folder.GetUIObjectOf(HWND::default(), &children, None) }?;
+    drag_object_out(&data, image, after_lost_press, DROPEFFECT_MOVE)
+}
+
 /// Runs Windows' drag loop for `data`, offering `effects` to the drop target (see
 /// [`drag_out`]). UI thread, with GPUI told the modal drag loop runs.
 pub fn drag_object_out(
@@ -236,6 +380,13 @@ pub(super) fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
     rest.iter()
         .all(|p| p.parent() == Some(parent))
         .then_some(parent)
+}
+
+/// Whether Esc is down now, or was pressed since this was last asked.
+pub fn escape_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: a plain key state query.
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) != 0 }
 }
 
 /// Whether the top-level window under the cursor is another one than `home`: another program's

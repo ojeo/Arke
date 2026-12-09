@@ -497,3 +497,199 @@ fn a_name_past_the_limit_is_cut_to_fit_and_long_paths_stay_whole(cx: &mut TestAp
         shell.opened.lock().contains(&doc)
     });
 }
+
+/// #874: clicking another item while renaming commits the rename and leaves the selection on the
+/// item clicked, as in File Explorer; it used to jump back to the renamed one.
+#[gpui::test]
+fn clicking_another_item_while_renaming_selects_it(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = click_rename_setup(cx, Arc::clone(&shell));
+    let a = name_at(cx, "name:a.txt");
+    let report = name_at(cx, "name:report.docx");
+    cx.simulate_click(report, Modifiers::none());
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    assert_eq!(renaming(&view, cx).as_deref(), Some("report.docx"));
+    cx.simulate_input("notes");
+    cx.simulate_click(a, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
+    // The click takes the keyboard from the box, which commits the rename in the app; the test
+    // window sends no blur, so the box is given the keys back to commit with Enter instead, with
+    // the selection left as the click made it.
+    cx.update(|window, cx| {
+        let input = view.update(cx, |v, cx| {
+            v.renaming
+                .as_ref()
+                .map(|r| gpui::Focusable::focus_handle(r.input.read(cx), cx))
+        });
+        if let Some(input) = input {
+            window.focus(&input, cx);
+        }
+    });
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\r\report.docx"),
+            new_name: "notes.docx".into(),
+        }]
+    );
+    cx.run_until_parked();
+    assert_eq!(renaming(&view, cx), None, "committed");
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
+}
+
+/// A folder `C:\x` with the given entries, with "Show file extensions" on or off.
+fn extension_setup<'a>(
+    cx: &'a mut TestAppContext,
+    shell: &Arc<FakeShell>,
+    show_extensions: bool,
+    entries: Vec<Entry>,
+) -> (Entity<Explorer>, &'a mut VisualTestContext) {
+    let fs = FakeFs::new();
+    let dir_path = Path::new(r"C:\x");
+    fs.insert_dir(dir_path, entries);
+    apply_to_fake_fs(&fs, shell);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(shell), r"C:\x");
+    wait_until(cx, &view, "load", loaded(r"C:\x"));
+    wait_watcher(&fs, dir_path);
+    view.update(cx, |v, _| v.display.show_extensions = show_extensions);
+    (view, cx)
+}
+
+/// #663: with "Show file extensions" off the rename box holds only the stem and the extension is
+/// put back on commit; only the last extension is hidden.
+#[gpui::test]
+fn rename_with_extensions_hidden_keeps_the_extension(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(
+        cx,
+        &shell,
+        false,
+        vec![file("archive.tar.gz", 1), file("report.docx", 1)],
+    );
+    cx.simulate_keystrokes("home f2");
+    view.update(cx, |v, cx| {
+        let renaming = v.renaming.as_ref().expect("renaming");
+        assert_eq!(renaming.input.read(cx).text(), "archive.tar");
+    });
+    cx.simulate_input("bundle");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\x\archive.tar.gz"),
+            new_name: "bundle.gz".into(),
+        }]
+    );
+}
+
+/// #998: spaces typed at the end of the visible part don't stay before the hidden extension. A
+/// name that already had one and isn't edited is left alone.
+#[gpui::test]
+fn a_space_before_the_hidden_extension_goes(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(
+        cx,
+        &shell,
+        false,
+        vec![file("a .txt", 1), file("report.docx", 1)],
+    );
+    cx.simulate_keystrokes("home f2 enter");
+    cx.run_until_parked();
+    assert!(view.update(cx, |v, _| v.renaming.is_none()));
+    assert!(shell.ops().is_empty(), "nothing edited, nothing renamed");
+    cx.simulate_keystrokes("end f2 ctrl-a");
+    cx.simulate_input("notes  ");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\x\report.docx"),
+            new_name: "notes.docx".into(),
+        }]
+    );
+}
+
+/// Typing a new extension with extensions hidden gives `name.newext.oldext`, as File Explorer
+/// does; the extension is still the old one, so the "change the extension?" question isn't asked.
+#[gpui::test]
+fn typing_an_extension_while_hidden_goes_before_the_old_one(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(cx, &shell, false, vec![file("report.docx", 1)]);
+    cx.simulate_keystrokes("home f2 ctrl-a");
+    cx.simulate_input("notes.md");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert!(view.update(cx, |v, _| v.renaming.is_none()));
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\x\report.docx"),
+            new_name: "notes.md.docx".into(),
+        }]
+    );
+}
+
+/// Extensions shown: the box holds the whole name, as before.
+#[gpui::test]
+fn rename_box_holds_the_whole_name_when_extensions_are_shown(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(cx, &shell, true, vec![file("report.docx", 1)]);
+    cx.simulate_keystrokes("home f2");
+    view.update(cx, |v, cx| {
+        let renaming = v.renaming.as_ref().expect("renaming");
+        assert_eq!(renaming.input.read(cx).text(), "report.docx");
+        assert_eq!(renaming.hidden_ext, "");
+    });
+}
+
+/// Folders and files without an extension have nothing to hide.
+#[gpui::test]
+fn folders_and_extensionless_files_keep_their_whole_name_when_hidden(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(cx, &shell, false, vec![dir("photos.v2"), file("README", 1)]);
+    for (keys, name) in [("home f2", "photos.v2"), ("escape end f2", "README")] {
+        cx.simulate_keystrokes(keys);
+        view.update(cx, |v, cx| {
+            let renaming = v.renaming.as_ref().expect("renaming");
+            assert_eq!(renaming.input.read(cx).text(), name);
+            assert_eq!(renaming.hidden_ext, "");
+        });
+    }
+}
+
+/// A file made by "New file" while extensions are hidden is named by its stem alone, and the
+/// extension is put back.
+#[gpui::test]
+fn a_new_file_is_named_by_its_stem_when_extensions_are_hidden(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = extension_setup(cx, &shell, false, vec![file("a.txt", 1)]);
+    let stem = t!("ops.new_text_file_name").into_owned();
+    let made = format!("{stem}.txt");
+    view.update(cx, |v, cx| {
+        v.create_new_of_type(&stem, "txt", crate::shell::NewFill::Empty, true, cx);
+    });
+    wait_until(cx, &view, "new file in rename mode", |v| {
+        v.renaming.as_ref().is_some_and(|r| *r.name == *made)
+    });
+    view.update(cx, |v, cx| {
+        let renaming = v.renaming.as_ref().expect("renaming");
+        assert_eq!(renaming.input.read(cx).text(), stem);
+    });
+    cx.simulate_input("todo");
+    cx.simulate_keystrokes("enter");
+    wait_shell_in(cx, "the rename ran", || shell.ops().len() == 2);
+    assert_eq!(
+        shell.ops().last(),
+        Some(&FileOp::Rename {
+            path: PathBuf::from(r"C:\x").join(&made),
+            new_name: "todo.txt".into(),
+        })
+    );
+}

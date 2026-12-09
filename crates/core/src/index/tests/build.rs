@@ -22,7 +22,7 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
             link: true,
             ..listed(3, "link", DIR | 0x400, 0) // 6
         },
-        listed(3, "OneDrive-placeholder", DIR | 0x0040_0000, 0), // 7: cloud, not entered
+        listed(3, "OneDrive-placeholder", DIR | 0x0040_0000, 0), // 7: cloud, entered (#827)
         // proj's children span several batches (3 per batch): recognizing target as a build
         // folder needs Cargo.toml.
         listed(5, "src", DIR, 0),              // 8
@@ -67,6 +67,7 @@ fn builds_from_a_listing_with_the_same_rules_and_walks_the_rest() {
             r"C:\Users",
             r"C:\Users\me",
             r"C:\Users\me\OneDrive-placeholder",
+            r"C:\Users\me\OneDrive-placeholder\cloud.txt",
             r"C:\Users\me\link",
             r"C:\Users\me\proj",
             r"C:\Users\me\proj\Cargo.toml",
@@ -501,6 +502,106 @@ fn cloud_placeholders_survive_save_refresh_and_merge() {
         .unwrap()
         .index;
     assert_eq!(clouds(&merged, &none), after, "changes merged");
+}
+
+/// OneDrive and Dropbox folders are cloud placeholders. Built from the MFT listing, which
+/// fetches nothing from the cloud, the index goes into them and finds what is in them by name,
+/// online-only files included; a walk still doesn't go into them. One the listing has nothing in
+/// (an older service, or a folder the cloud hasn't filled in yet) stays a folder the index has
+/// no contents for, so what needs them walks it as before (#827).
+#[test]
+fn listing_goes_into_cloud_placeholder_folders() {
+    const DIR: u32 = 0x10;
+    const REPARSE: u32 = 0x400;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    let cloud_dir = DIR | REPARSE | RECALL_ON_DATA_ACCESS;
+    let online_only = 0x20 | REPARSE | RECALL_ON_DATA_ACCESS;
+    let listing = vec![
+        listed(LISTED_ROOT, "OneDrive", cloud_dir, 0), // 0
+        listed(LISTED_ROOT, "Unfilled", DIR | REPARSE | RECALL_ON_OPEN, 0), // 1: nothing inside
+        listed(0, "Reports", cloud_dir, 0),            // 2
+        listed(0, "budget.xlsx", online_only, 4096),   // 3
+        listed(2, "q3-summary.docx", online_only, 2048), // 4
+    ];
+    let journal = crate::journal::FakeJournal::new(1);
+    journal.set_listing(r"C:\", listing);
+    let fs = FakeFs::new();
+    let cloud = |name: &str, kind, attributes| Entry::new(name, kind, 0, None, attributes);
+    fs.insert_dir(
+        r"C:\",
+        vec![
+            cloud("OneDrive", EntryKind::Dir, cloud_dir),
+            cloud("Unfilled", EntryKind::Dir, DIR | REPARSE | RECALL_ON_OPEN),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\OneDrive",
+        vec![
+            cloud("Reports", EntryKind::Dir, cloud_dir),
+            cloud("budget.xlsx", EntryKind::File, online_only),
+        ],
+    );
+    fs.insert_dir(
+        r"C:\OneDrive\Reports",
+        vec![cloud("q3-summary.docx", EntryKind::File, online_only)],
+    );
+    let roots = [PathBuf::from(r"C:\")];
+    let cancel = AtomicBool::new(false);
+    let j = Arc::clone(&journal);
+    let index = Index::build_listed(
+        fs.as_ref(),
+        &roots,
+        2,
+        &cancel,
+        &BuildProgress::default(),
+        &|| {},
+        &BuildRules::default(),
+        &move |root, sink| j.list(root, sink),
+    );
+    assert_eq!(
+        paths(&find(&index, "q3-summary", 5, false)),
+        [r"C:\OneDrive\Reports\q3-summary.docx"]
+    );
+    assert_eq!(
+        paths(&find(&index, "budget", 5, false)),
+        [r"C:\OneDrive\budget.xlsx"]
+    );
+    let (items, unindexed) = collect_under(
+        &index,
+        Path::new(r"C:\"),
+        &Overlay::default(),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(unindexed, ["Unfilled"]);
+    let mut clouds: Vec<String> = items
+        .into_iter()
+        .filter(|(_, entry)| entry.kind == EntryKind::File && entry.is_cloud_placeholder())
+        .map(|(rel, _)| rel)
+        .collect();
+    clouds.sort();
+    assert_eq!(
+        clouds,
+        [r"OneDrive\Reports\q3-summary.docx", r"OneDrive\budget.xlsx"]
+    );
+
+    // A walk lists the folders, not what is in them.
+    let walked = Index::build(
+        fs.as_ref(),
+        &roots,
+        2,
+        &cancel,
+        &BuildProgress::default(),
+        &|| {},
+        false,
+    );
+    assert!(find(&walked, "q3-summary", 5, false).is_empty());
+    assert_eq!(
+        paths(&find(&walked, "OneDrive", 5, false)),
+        [r"C:\OneDrive"]
+    );
 }
 
 /// A single snapshot can show up outside the snapshot folder (a link on the server, which a
