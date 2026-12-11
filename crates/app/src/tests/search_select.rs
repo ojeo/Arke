@@ -137,6 +137,23 @@ fn ctrl_a_selects_every_result(cx: &mut TestAppContext) {
     assert_eq!(selected(&view, cx), rest);
 }
 
+/// D#1160: Ctrl+arrows move the cursor over the results without selecting, and Ctrl+Space picks
+/// hits that aren't next to each other.
+#[gpui::test]
+fn ctrl_arrows_move_over_results_without_selecting(cx: &mut TestAppContext) {
+    let (view, cx) = search(cx, four_hits(), Arc::default(), "_x", 4);
+    click(cx, "name:alpha_x.txt", Modifiers::none());
+    assert_eq!(selected(&view, cx), [ALPHA]);
+    cx.simulate_keystrokes("ctrl-down ctrl-down");
+    assert_eq!(selected(&view, cx), [ALPHA]);
+    assert_eq!(view.update(cx, |v, _| v.search.cursor), Some(2));
+    cx.simulate_keystrokes("ctrl-space");
+    assert_eq!(selected(&view, cx), [ALPHA, DELTA]);
+    cx.simulate_keystrokes("ctrl-end ctrl-home");
+    assert_eq!(view.update(cx, |v, _| v.search.cursor), Some(0));
+    assert_eq!(selected(&view, cx), [ALPHA, DELTA]);
+}
+
 /// Clicks with Ctrl and Shift, and Shift with the arrow keys, select as in a folder's list.
 #[gpui::test]
 fn ctrl_and_shift_clicks_select_results(cx: &mut TestAppContext) {

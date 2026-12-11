@@ -56,6 +56,49 @@ fn command(tar: &Path, archive: File) -> Command {
     cmd
 }
 
+/// tar.exe's stdout, noting whether the stream reached its end-of-archive block. The tar reader
+/// stops at a zero block (the end tar.exe writes once every entry is out) and also, without an
+/// error, at the end of the stream between two entries (tar.exe stopped early): only the first
+/// means every entry came through.
+struct Marked<R> {
+    inner: R,
+    /// How many zero bytes the stream read so far ends with (a pipe may hand a block over in
+    /// pieces).
+    trailing_zeros: usize,
+    /// A read returned nothing: the stream ended.
+    ended: bool,
+}
+
+impl<R> Marked<R> {
+    const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            trailing_zeros: 0,
+            ended: false,
+        }
+    }
+
+    /// The reader stopped at the end-of-archive block, not at the stream's end.
+    const fn whole(&self) -> bool {
+        self.trailing_zeros >= 512 && !self.ended
+    }
+}
+
+impl<R: Read> Read for Marked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let got = &buf[..n];
+        if n == 0 {
+            self.ended = !buf.is_empty();
+        } else if got.iter().all(|b| *b == 0) {
+            self.trailing_zeros += n;
+        } else {
+            self.trailing_zeros = got.iter().rev().take_while(|b| **b == 0).count();
+        }
+        Ok(n)
+    }
+}
+
 /// A running tar.exe decoding one archive. Dropping it kills the process (cancel, or enough
 /// entries listed).
 struct Decoder {
@@ -128,6 +171,62 @@ impl Decoder {
         };
         status_error(kind, code, message).map_or(Ok(()), Err)
     }
+
+    /// [`Self::finish`] after every entry came through (`whole`): a failure exit that only means
+    /// warnings is no failure then. Some tar.exe versions warn about every entry of some RAR5
+    /// archives ("Truncated write; file may have grown while being archived", worded differently
+    /// from one version to another) and exit with an error, though the stream is complete.
+    fn finish_whole(
+        self,
+        kind: ArchiveKind,
+        decode_legacy: &dyn Fn(&[u8]) -> String,
+        whole: bool,
+    ) -> Result<(), ArchiveError> {
+        match self.finish(kind, decode_legacy) {
+            Err(ArchiveError::TarFailed { source }) if whole => {
+                log::warn!(
+                    "tar.exe exited {} after a complete stream; taken as warnings: {}",
+                    source.code,
+                    source
+                        .message
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// [`Self::finish`] after our reader failed on the stream (`ours`): tar.exe's own error says
+    /// more when it crashed or can't read the archive, ours when it only warned (the stream broke
+    /// on our side, and a list of its warnings would hide where).
+    fn finish_broken(
+        self,
+        kind: ArchiveKind,
+        decode_legacy: &dyn Fn(&[u8]) -> String,
+        ours: ArchiveError,
+    ) -> ArchiveError {
+        match self.finish(kind, decode_legacy) {
+            Err(ArchiveError::TarFailed { source }) => {
+                log::warn!(
+                    "the stream from tar.exe broke ({ours}); tar.exe exited {}: {}",
+                    source.code,
+                    source
+                        .message
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+                ours
+            }
+            Err(theirs) => theirs,
+            Ok(()) => ours,
+        }
+    }
 }
 
 impl Drop for Decoder {
@@ -178,11 +277,15 @@ pub(super) fn list(
     decode_legacy: &dyn Fn(&[u8]) -> String,
 ) -> Result<ArchiveListing, ArchiveError> {
     let mut decoder = Decoder::spawn(tar, path)?;
-    match super::list_tar(&mut decoder.stdout, max, decode_legacy) {
+    let mut stdout = Marked::new(&mut decoder.stdout);
+    let listed = super::list_tar(&mut stdout, max, decode_legacy);
+    let whole = stdout.whole();
+    match listed {
         Ok(listing) if !listing.complete => Ok(listing),
-        Ok(listing) => decoder.finish(kind, decode_legacy).map(|()| listing),
-        // A broken stream usually means tar.exe failed; its message is the useful one.
-        Err(e) => Err(decoder.finish(kind, decode_legacy).err().unwrap_or(e)),
+        Ok(listing) => decoder
+            .finish_whole(kind, decode_legacy, whole)
+            .map(|()| listing),
+        Err(e) => Err(decoder.finish_broken(kind, decode_legacy, e)),
     }
 }
 
@@ -200,15 +303,20 @@ pub(super) fn extract(
         stdout, position, ..
     } = &mut decoder;
     let read = || (&*position).stream_position().unwrap_or(0);
-    match super::extract_tar_with_counter(stdout, &read, total, dest, opts) {
+    let mut stdout = Marked::new(stdout);
+    let extracted = super::extract_tar_with_counter(&mut stdout, &read, total, dest, opts);
+    let whole = stdout.whole();
+    match extracted {
         // Dropping the decoder kills tar.exe.
         Ok(summary) if summary.cancelled => Ok(summary),
-        Ok(summary) => decoder.finish(kind, opts.decode_legacy).map(|()| summary),
+        Ok(summary) => decoder
+            .finish_whole(kind, opts.decode_legacy, whole)
+            .map(|()| summary),
         Err(
             e @ (ArchiveError::NotTar { .. }
             | ArchiveError::CorruptTar { .. }
             | ArchiveError::Read { .. }),
-        ) => Err(decoder.finish(kind, opts.decode_legacy).err().unwrap_or(e)),
+        ) => Err(decoder.finish_broken(kind, opts.decode_legacy, e)),
         // Our side failed (e.g. the destination is full): stop tar.exe instead of draining it.
         Err(e) => Err(e),
     }
@@ -243,6 +351,45 @@ mod tests {
             let found = found.to_string_lossy().to_ascii_lowercase();
             assert!(found.ends_with(r"\system32\tar.exe"), "{found}");
         }
+    }
+
+    /// A stream read up to its end-of-archive block is whole; one that ends between two entries
+    /// (tar.exe stopped early) isn't, even if the reader saw no error. The end block may come in
+    /// pieces, as from a pipe.
+    #[test]
+    fn a_stream_is_whole_only_up_to_its_end_block() {
+        /// Hands the stream over 100 bytes at a time.
+        struct Pieces<'a>(&'a [u8]);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.0.len()).min(100);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut built = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_cksum();
+        built
+            .append_data(&mut header, "a.txt", &b"abc"[..])
+            .unwrap();
+        let complete = built.into_inner().unwrap();
+        let cut = complete[..1024].to_vec();
+        let names = |stream: &mut Marked<Pieces<'_>>| {
+            tar::Archive::new(stream)
+                .entries()
+                .unwrap()
+                .map(|e| e.unwrap().path().unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut whole = Marked::new(Pieces(&complete));
+        assert_eq!(names(&mut whole), ["a.txt"]);
+        assert!(whole.whole());
+        let mut early = Marked::new(Pieces(&cut));
+        assert_eq!(names(&mut early), ["a.txt"], "no error either");
+        assert!(!early.whole());
     }
 
     #[test]

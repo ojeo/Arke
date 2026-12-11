@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isDownloadAndRun, isFromStranger } from './comment-guard.mjs';
+import { isDownloadAndRun, isFromStranger, WARNING } from './comment-guard.mjs';
 
 const fence = (text) => '```powershell\n' + text + '\n```';
 
@@ -62,4 +62,12 @@ test('looks only at strangers under an issue of somebody else', () => {
   assert.equal(isFromStranger(event('Koimsurai', 'OWNER')), false);
   assert.equal(isFromStranger(event('helper', 'COLLABORATOR')), false);
   assert.equal(isFromStranger(event('github-actions[bot]', 'NONE', 'reporter', 'Bot')), false);
+});
+
+// GitHub doesn't end bold at `**` between a full-width mark and the next character (`。**如`), so
+// the Chinese warning showed its asterisks: the mark goes after the bold.
+test('the warning keeps full-width punctuation outside its bold', () => {
+  for (const bold of WARNING.match(/\*\*[^*]+\*\*/g)) {
+    assert.doesNotMatch(bold, /[　-〿＀-￯]\*\*$/u, bold);
+  }
 });

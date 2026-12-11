@@ -458,9 +458,17 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .gap(theme::s_2())
-                // Same left edge as the sidebar items below.
-                .pl(theme::s_12())
-                .child(crate::brand::sidebar_mark())
+                // The mark and the space around it drag the window too, as File Explorer's top
+                // left does: a window pushed mostly off the right edge shows only this part
+                // (#1116). Same left edge as the sidebar items below.
+                .child(
+                    super::drag_area_of("brand-mark", self.workspace.clone())
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .pl(theme::s_12())
+                        .child(crate::brand::sidebar_mark()),
+                )
                 .children(buttons)
                 .child(
                     super::drag_area_of("brand", self.workspace.clone())

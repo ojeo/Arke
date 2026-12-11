@@ -158,6 +158,14 @@ actions!(
         ExtendPageDown,
         ExtendFirst,
         ExtendLast,
+        /// Ctrl+arrows, Ctrl+Home and Ctrl+End: move the cursor and leave the selection as it is,
+        /// to pick items that aren't next to each other with Ctrl+Space (D#1160).
+        CursorPrev,
+        CursorNext,
+        CursorLeft,
+        CursorRight,
+        CursorFirst,
+        CursorLast,
         SelectAll,
         ToggleCursor,
         /// Space: Quick Look (or the external preview program), a command like the others so its
@@ -247,6 +255,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pagedown", ExtendPageDown, list),
         KeyBinding::new("shift-home", ExtendFirst, list),
         KeyBinding::new("shift-end", ExtendLast, list),
+        // Ctrl+PageUp and Ctrl+PageDown stay the tab switch.
+        KeyBinding::new("ctrl-up", CursorPrev, list),
+        KeyBinding::new("ctrl-down", CursorNext, list),
+        KeyBinding::new("ctrl-left", CursorLeft, list),
+        KeyBinding::new("ctrl-right", CursorRight, list),
+        KeyBinding::new("ctrl-home", CursorFirst, list),
+        KeyBinding::new("ctrl-end", CursorLast, list),
         KeyBinding::new("ctrl-a", SelectAll, list),
         KeyBinding::new("ctrl-space", ToggleCursor, list),
         // Where Ctrl+Space turns the Chinese input method on and off (#944).

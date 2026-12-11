@@ -87,7 +87,7 @@ export function isFromStranger(event) {
 
 export const WARNING = `⚠️ A comment here was hidden automatically: it tells you to run a command that downloads code and runs it, which is how malware gets spread. **Don't run it.** If you did, disconnect that PC, scan it, and change your passwords from another device. If this was a mistake, the maintainer will show the comment again.
 
-这里有一条留言被自动隐藏了：它让你运行一条会从网上下载并直接执行代码的命令，恶意程序常用这种方式传播。**请不要运行。**如果运行过，请先断网并全盘扫描，再用另一台设备修改密码。如果是误判，维护者会恢复显示。`;
+这里有一条留言被自动隐藏了：它让你运行一条会从网上下载并直接执行代码的命令，恶意程序常用这种方式传播。**请不要运行**。如果运行过，请先断网并全盘扫描，再用另一台设备修改密码。如果是误判，维护者会恢复显示。`;
 
 async function graphql(query, variables) {
   const response = await fetch('https://api.github.com/graphql', {

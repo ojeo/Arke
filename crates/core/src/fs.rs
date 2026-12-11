@@ -549,6 +549,66 @@ mod tests {
         }
         drop(watch);
     }
+
+    /// #1131: a watch inside a folder keeps Windows from moving the folder ("in use"), even
+    /// though its handle shares delete. Held for the move ([`crate::watches::hold`]), the folder
+    /// moves, and the watch left behind stays closed. A held folder that stays where it is is
+    /// watched again once the hold ends, and its owner is told to relist what it missed.
+    #[test]
+    fn a_held_folder_moves_and_one_that_stays_is_watched_again() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let base = tmp_dir.path().to_path_buf();
+        let folder = base.join("FolderA");
+        std::fs::create_dir_all(folder.join("dev")).unwrap();
+        let inside = RealFs
+            .watch_changes(&folder.join("dev"), Box::new(|_: ChangeEvent| {}))
+            .unwrap();
+        let done = base.join("Done");
+        assert!(
+            std::fs::rename(&folder, &done).is_err(),
+            "the watch inside keeps the folder where it is"
+        );
+        let hold = crate::watches::hold([folder.as_path()]);
+        std::fs::rename(&folder, &done).unwrap();
+        drop(hold);
+        assert!(done.join("dev").is_dir());
+        drop(inside);
+
+        let stays = done.join("dev");
+        let (tx, rx) = flume::unbounded();
+        let watch = RealFs
+            .watch_changes(
+                &stays,
+                Box::new(move |event: ChangeEvent| {
+                    let _ = tx.send(event);
+                }),
+            )
+            .unwrap();
+        let hold = crate::watches::hold([done.as_path()]);
+        std::fs::write(stays.join("while-held.txt"), b"x").unwrap();
+        drop(hold);
+        let rescanned = rx
+            .recv_timeout(WAIT)
+            .is_ok_and(|event| matches!(event, ChangeEvent::Rescan));
+        assert!(rescanned, "what changed while held is relisted");
+        std::fs::write(stays.join("after.txt"), b"y").unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = rx
+                .recv_timeout(left)
+                .expect("the folder is watched again after the hold");
+            if let ChangeEvent::Changed(changes) = event
+                && changes
+                    .iter()
+                    .any(|c| c.path().file_name() == Some(std::ffi::OsStr::new("after.txt")))
+            {
+                break;
+            }
+        }
+        drop(watch);
+    }
 }
 
 #[cfg(test)]
